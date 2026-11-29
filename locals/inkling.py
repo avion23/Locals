@@ -885,6 +885,8 @@ class FusedText(ink.TextModel):
             else:
                 msgs = None
             for i, layer in enumerate(layers):
+                if layer.is_block_boundary and visit[0]:
+                    mx.async_eval(x)
                 messages = None if bank is None else (msgs[i] if msgs is not None else mix(bank[1], bank[0], self.message_input.query[i])[0])
                 if taps is not None and visit[0] in taps.visits:
                     got[visit[0]] = x
