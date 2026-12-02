@@ -1030,9 +1030,10 @@ def test_qkv3_q8_matches_three_matmuls():
     assert float(mx.abs(got.astype(mx.float32) - want.astype(mx.float32)).max()) < 1e-2
 
 
-def test_markov_gpu_early_exit_matches_full_prefix(monkeypatch):
-    """GPU-side Markov early-exit emits exact prefix up to threshold and zeros skipped steps."""
-    monkeypatch.setitem(DRAFT, "markov_rank", 64)
+@pytest.mark.parametrize("rank", [64, 128])
+def test_markov_gpu_early_exit_matches_full_prefix(rank, monkeypatch):
+    """GPU-side Markov early-exit emits exact prefix up to threshold and zeros skipped steps (both K=64 and fast K=128 paths)."""
+    monkeypatch.setitem(DRAFT, "markov_rank", rank)
     m = _model(seed=15, experts="q", fused=False, draft=True)
     m.lm_head = nn.QuantizedLinear.from_linear(m.lm_head, group_size=32, bits=8)
     m.mtp.set_dtype(mx.bfloat16)

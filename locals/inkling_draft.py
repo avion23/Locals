@@ -28,6 +28,15 @@ _MARKOV_NSG = 8
 
 _MARKOV_HEADER = """
 #define UNROLL _Pragma("clang loop unroll(full)")
+inline float sigmoid_(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
+template <typename T> inline float4 load_f4_(const device T* p);
+template <> inline float4 load_f4_<float>(const device float* p) { return *((const device packed_float4*)p); }
+template <> inline float4 load_f4_<half>(const device half* p) { return float4(*((const device packed_half4*)p)); }
+template <> inline float4 load_f4_<bfloat16_t>(const device bfloat16_t* p) {
+    const uint2 u = *((const device packed_uint2*)p);
+    return float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xffff0000u),
+                  as_type<float>(u.y << 16), as_type<float>(u.y & 0xffff0000u));
+}
 """
 
 # Single-pass quantized vocab delta + base + fold_bias + softcap + online (max, argmax, sum_exp).
@@ -37,7 +46,7 @@ _MARKOV_STEP_SRC = """
     const uint tg = threadgroup_position_in_grid.x;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lid = thread_index_in_simdgroup;
-    if (cum_in[0] <= prm[1]) {
+    if (cum_in[0] <= 0.0f || cum_in[0] <= prm[1]) {
         if (sg == 0 && lid == 0) {
             pz[tg] = -1e30f;
             pm[tg] = -1e30f;
@@ -172,6 +181,228 @@ _MARKOV_STEP_SRC = """
     }
 """
 
+# Fast 8-bit Markov vocab kernel for K % 128 == 0: 8 lanes/row (4 rows/simdgroup), 128-bit uint4 loads,
+# 3-xor sub-simdgroup reduce, and 4x parallel tanh/exp per simdgroup.
+_MARKOV_STEP_Q8_FAST_SRC = """
+    const uint tg = threadgroup_position_in_grid.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lid = thread_index_in_simdgroup;
+    if (cum_in[0] <= 0.0f || cum_in[0] <= prm[1]) {
+        if (sg == 0 && lid == 0) { pz[tg] = -1e30f; pm[tg] = -1e30f; pv[tg] = 0; ps[tg] = 0.0f; }
+        return;
+    }
+    const int V = w_shape[0];
+    const float scap = prm[0];
+    constexpr int WROW = K / 4;
+    constexpr int GROW = K / 64;
+    constexpr int NCHUNK = WROW / 32;
+    const int r_in4 = int(lid) >> 3;
+    const int sub = int(lid) & 7;
+
+    float4 lx0[NCHUNK], lx1[NCHUNK], lx2[NCHUNK], lx3[NCHUNK];
+    float lx_sum[NCHUNK];
+    UNROLL for (int c = 0; c < NCHUNK; c++) {
+        const int k0 = c * 128 + sub * 16;
+        lx0[c] = float4(float(latent[k0 + 0]),  float(latent[k0 + 1]),  float(latent[k0 + 2]),  float(latent[k0 + 3]));
+        lx1[c] = float4(float(latent[k0 + 4]),  float(latent[k0 + 5]),  float(latent[k0 + 6]),  float(latent[k0 + 7]));
+        lx2[c] = float4(float(latent[k0 + 8]),  float(latent[k0 + 9]),  float(latent[k0 + 10]), float(latent[k0 + 11]));
+        lx3[c] = float4(float(latent[k0 + 12]), float(latent[k0 + 13]), float(latent[k0 + 14]), float(latent[k0 + 15]));
+        lx_sum[c] = (lx0[c].x + lx0[c].y + lx0[c].z + lx0[c].w) + (lx1[c].x + lx1[c].y + lx1[c].z + lx1[c].w)
+                  + (lx2[c].x + lx2[c].y + lx2[c].z + lx2[c].w) + (lx3[c].x + lx3[c].y + lx3[c].z + lx3[c].w);
+    }
+
+    float best_z = -1e30f, best_m = -1e30f, sum_e = 0.0f;
+    int best_v = 0;
+
+    const int block_stride = NG * NSG * 32;
+    const int base_start = int(tg * NSG + sg) * 32;
+    for (int v0 = base_start; v0 < V; v0 += block_stride) {
+        UNROLL for (int b = 0; b < 8; b++) {
+            const int v = v0 + b * 4 + r_in4;
+            if (v < V) {
+                const device uint* wp = w + size_t(v) * WROW + sub * 4;
+                const device ST* sp = scales + size_t(v) * GROW;
+                const device ST* bp = biases + size_t(v) * GROW;
+                float part = 0.0f;
+                UNROLL for (int c = 0; c < NCHUNK; c++) {
+                    const uint4 u = *((const device packed_uint4*)(wp + c * 32));
+                    const int g = c * 2 + (sub >> 2);
+                    const float d =
+                        fma(float(u.x & 0xffu), lx0[c].x, fma(float((u.x >> 8) & 0xffu), lx0[c].y,
+                        fma(float((u.x >> 16) & 0xffu), lx0[c].z, fma(float(u.x >> 24), lx0[c].w,
+                        fma(float(u.y & 0xffu), lx1[c].x, fma(float((u.y >> 8) & 0xffu), lx1[c].y,
+                        fma(float((u.y >> 16) & 0xffu), lx1[c].z, fma(float(u.y >> 24), lx1[c].w,
+                        fma(float(u.z & 0xffu), lx2[c].x, fma(float((u.z >> 8) & 0xffu), lx2[c].y,
+                        fma(float((u.z >> 16) & 0xffu), lx2[c].z, fma(float(u.z >> 24), lx2[c].w,
+                        fma(float(u.w & 0xffu), lx3[c].x, fma(float((u.w >> 8) & 0xffu), lx3[c].y,
+                        fma(float((u.w >> 16) & 0xffu), lx3[c].z, float(u.w >> 24) * lx3[c].w)))))))))))))));
+                    part = fma(d, float(sp[g]), fma(lx_sum[c], float(bp[g]), part));
+                }
+                part += simd_shuffle_xor(part, 4);
+                part += simd_shuffle_xor(part, 2);
+                part += simd_shuffle_xor(part, 1);
+                if (sub == 0) {
+                    const float z = float(base_row[v]) + float(fold_bias[v]) + part;
+                    const float lv = scap > 0.0f ? scap * metal::precise::tanh(z / scap) : z;
+                    if (sum_e == 0.0f || z > best_z || (z == best_z && v < best_v)) { best_z = z; best_v = v; }
+                    if (sum_e == 0.0f) { best_m = lv; sum_e = 1.0f; }
+                    else if (lv > best_m) { sum_e = fma(sum_e, metal::precise::exp(best_m - lv), 1.0f); best_m = lv; }
+                    else { sum_e += metal::precise::exp(lv - best_m); }
+                }
+            }
+        }
+    }
+    for (ushort off = 16; off >= 8; off >>= 1) {
+        const float oz = simd_shuffle_down(best_z, off), om = simd_shuffle_down(best_m, off), os = simd_shuffle_down(sum_e, off);
+        const int ov = simd_shuffle_down(best_v, off);
+        if (os > 0.0f) {
+            if (sum_e == 0.0f || oz > best_z || (oz == best_z && ov < best_v)) { best_z = oz; best_v = ov; }
+            if (sum_e == 0.0f) { best_m = om; sum_e = os; }
+            else if (om > best_m) { sum_e = fma(sum_e, metal::precise::exp(best_m - om), os); best_m = om; }
+            else { sum_e += os * metal::precise::exp(om - best_m); }
+        }
+    }
+    threadgroup float tg_z[NSG], tg_m[NSG], tg_s[NSG];
+    threadgroup int tg_v[NSG];
+    if (lid == 0) { tg_z[sg] = best_z; tg_m[sg] = best_m; tg_v[sg] = best_v; tg_s[sg] = sum_e; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lid == 0) {
+        float fz = -1e30f, fm = -1e30f, fs = 0.0f;
+        int fv = 0;
+        for (int i = 0; i < NSG; i++) {
+            const float si = tg_s[i];
+            if (si == 0.0f) continue;
+            const float zi = tg_z[i], mi = tg_m[i];
+            const int vi = tg_v[i];
+            if (fs == 0.0f || zi > fz || (zi == fz && vi < fv)) { fz = zi; fv = vi; }
+            if (fs == 0.0f) { fm = mi; fs = si; }
+            else if (mi > fm) { fs = fma(fs, metal::precise::exp(fm - mi), si); fm = mi; }
+            else { fs += si * metal::precise::exp(mi - fm); }
+        }
+        pz[tg] = fz; pm[tg] = fm; pv[tg] = fv; ps[tg] = fs;
+    }
+"""
+
+# Step-0 Markov GRU (state == 0): reads only w1[anchor] and the second half of step_w_row.
+_MARKOV_GRU_INIT_SRC = """
+    const uint tg = threadgroup_position_in_grid.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lid = thread_index_in_simdgroup;
+    const int j = int(tg * 8 + sg);
+    if (j >= K) return;
+    const int tok = prev[0];
+    const device T* emb = w1 + size_t(tok) * K;
+    const device WT* wg = sw + size_t(j) * (2 * K) + K;
+    const device WT* wc = sw + size_t(K + j) * (2 * K) + K;
+    const device WT* wo = sw + size_t(2 * K + j) * (2 * K) + K;
+    float dg = 0.0f, dc = 0.0f, do_ = 0.0f;
+    for (int i = int(lid) * 4; i < K; i += 128) {
+        const float4 e = load_f4_<T>(emb + i);
+        dg += dot(e, load_f4_<WT>(wg + i));
+        dc += dot(e, load_f4_<WT>(wc + i));
+        do_ += dot(e, load_f4_<WT>(wo + i));
+    }
+    dg = simd_sum(dg);
+    dc = simd_sum(dc);
+    do_ = simd_sum(do_);
+    if (lid == 0) {
+        const float g_raw = float(T(dg + ctx[j]));
+        const float c_raw = float(T(dc + ctx[K + j]));
+        const float o_raw = float(T(do_ + ctx[2 * K + j]));
+        const float g = float(T(sigmoid_(g_raw)));
+        const float c = float(T(metal::precise::tanh(c_raw)));
+        const float l = float(T(metal::precise::tanh(o_raw)));
+        new_state[j] = T((1.0f - g) * c);
+        latent[j] = T(l);
+    }
+"""
+
+# Multi-TG fused reduce + next-step GRU: every TG reduces the 4 KB partial buffers from cache,
+# tg 0 emits (tok, prob, cum_out), and all TGs skip the GRU on early-exit.
+_MARKOV_REDUCE_GRU_SRC = """
+    const uint tg = threadgroup_position_in_grid.x;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lid = thread_index_in_simdgroup;
+    float z = pz[tid], m = pm[tid], s = ps[tid];
+    int v = pv[tid];
+    for (ushort off = 16; off > 0; off >>= 1) {
+        const float oz = simd_shuffle_down(z, off), om = simd_shuffle_down(m, off), os = simd_shuffle_down(s, off);
+        const int ov = simd_shuffle_down(v, off);
+        if (os > 0.0f) {
+            if (s == 0.0f || oz > z || (oz == z && ov < v)) { z = oz; v = ov; }
+            if (s == 0.0f) { m = om; s = os; }
+            else if (om > m) { s = fma(s, metal::precise::exp(m - om), os); m = om; }
+            else { s += os * metal::precise::exp(om - m); }
+        }
+    }
+    threadgroup float tg_z[8], tg_m[8], tg_s[8];
+    threadgroup int tg_v[8];
+    if (lid == 0) { tg_z[sg] = z; tg_m[sg] = m; tg_v[sg] = v; tg_s[sg] = s; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup int out_tok;
+    threadgroup float out_cum;
+    if (sg == 0 && lid == 0) {
+        float fz = -1e30f, fm = -1e30f, fs = 0.0f;
+        int fv = 0;
+        for (int i = 0; i < 8; i++) {
+            const float si = tg_s[i];
+            if (si == 0.0f) continue;
+            const float zi = tg_z[i], mi = tg_m[i];
+            const int vi = tg_v[i];
+            if (fs == 0.0f || zi > fz || (zi == fz && vi < fv)) { fz = zi; fv = vi; }
+            if (fs == 0.0f) { fm = mi; fs = si; }
+            else if (mi > fm) { fs = fma(fs, metal::precise::exp(fm - mi), si); fm = mi; }
+            else { fs += si * metal::precise::exp(mi - fm); }
+        }
+        float p = 0.0f, nc = 0.0f;
+        if (fs != 0.0f) {
+            p = 1.0f / fs;
+            const float c = cum_in[0] * p;
+            nc = (p <= prm[2] || c <= prm[1]) ? 0.0f : c;
+        } else {
+            fv = 0;
+        }
+        out_tok = fv;
+        out_cum = nc;
+        if (tg == 0) {
+            tok[0] = fv;
+            prob[0] = p;
+            cum_out[0] = nc;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (out_cum <= 0.0f || out_cum <= prm[1]) return;
+    const int j = int(tg * 8 + sg);
+    if (j >= K) return;
+    const device T* emb = w1 + size_t(out_tok) * K;
+    const device WT* wg = sw + size_t(j) * (2 * K);
+    const device WT* wc = sw + size_t(K + j) * (2 * K);
+    const device WT* wo = sw + size_t(2 * K + j) * (2 * K);
+    float dg = 0.0f, dc = 0.0f, do_ = 0.0f;
+    for (int i = int(lid) * 4; i < K; i += 128) {
+        const float4 sv = load_f4_<T>(state + i);
+        const float4 ev = load_f4_<T>(emb + i);
+        dg += dot(sv, load_f4_<WT>(wg + i)) + dot(ev, load_f4_<WT>(wg + K + i));
+        dc += dot(sv, load_f4_<WT>(wc + i)) + dot(ev, load_f4_<WT>(wc + K + i));
+        do_ += dot(sv, load_f4_<WT>(wo + i)) + dot(ev, load_f4_<WT>(wo + K + i));
+    }
+    dg = simd_sum(dg);
+    dc = simd_sum(dc);
+    do_ = simd_sum(do_);
+    if (lid == 0) {
+        const float g_raw = float(T(dg + ctx_next[j]));
+        const float c_raw = float(T(dc + ctx_next[K + j]));
+        const float o_raw = float(T(do_ + ctx_next[2 * K + j]));
+        const float g = float(T(sigmoid_(g_raw)));
+        const float c = float(T(metal::precise::tanh(c_raw)));
+        const float l = float(T(metal::precise::tanh(o_raw)));
+        const float sj = float(state[j]);
+        new_state[j] = T(g * sj + (1.0f - g) * c);
+        latent[j] = T(l);
+    }
+"""
+
 _MARKOV_REDUCE_SRC = """
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -273,24 +504,58 @@ def _markov_prm(softcap: float, min_cum: float, min_p: float) -> mx.array:
     return arr
 
 
+def _markov_gru_init(prev: mx.array, w1: mx.array, sw: mx.array, ctx0: mx.array):
+    k = w1.shape[1]
+    ng = (k + 7) // 8
+    kern = _markov_kernel("markov_gru_init", ["prev", "w1", "sw", "ctx"], ["new_state", "latent"], _MARKOV_GRU_INIT_SRC)
+    return kern(
+        inputs=[prev, w1, sw, ctx0],
+        template=[("T", w1.dtype), ("WT", sw.dtype), ("K", k)],
+        grid=(ng * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1, k), (1, k)],
+        output_dtypes=[w1.dtype, w1.dtype],
+    )
+
+
 def _markov_fused_step(latent: mx.array, base_row: mx.array, fold_bias: mx.array,
                        w: mx.array, scales: mx.array, biases: mx.array,
                        bits: int, softcap: float, cum_in: mx.array,
-                       min_cum: float = 0.0, min_p: float = 0.0):
+                       min_cum: float = 0.0, min_p: float = 0.0,
+                       next_gru=None):
     k = latent.shape[-1]
     prm = _markov_prm(softcap, min_cum, min_p)
-    step = _markov_kernel("markov_step", ["latent", "base_row", "fold_bias", "w", "scales", "biases", "cum_in", "prm"],
-                          ["pz", "pm", "pv", "ps"], _MARKOV_STEP_SRC)
-    red = _markov_kernel("markov_reduce", ["pz", "pm", "pv", "ps", "cum_in", "prm"], ["tok", "prob", "cum_out"], _MARKOV_REDUCE_SRC)
+    if bits == 8 and k % 128 == 0:
+        step = _markov_kernel("markov_step_q8", ["latent", "base_row", "fold_bias", "w", "scales", "biases", "cum_in", "prm"],
+                              ["pz", "pm", "pv", "ps"], _MARKOV_STEP_Q8_FAST_SRC)
+        tmpl = [("T", latent.dtype), ("ST", scales.dtype), ("K", k), ("NG", _MARKOV_NG), ("NSG", _MARKOV_NSG)]
+    else:
+        step = _markov_kernel("markov_step", ["latent", "base_row", "fold_bias", "w", "scales", "biases", "cum_in", "prm"],
+                              ["pz", "pm", "pv", "ps"], _MARKOV_STEP_SRC)
+        tmpl = [("T", latent.dtype), ("ST", scales.dtype), ("K", k), ("BITS", bits), ("NG", _MARKOV_NG), ("NSG", _MARKOV_NSG)]
     pz, pm, pv, ps = step(
         inputs=[latent, base_row, fold_bias, w, scales, biases, cum_in, prm],
-        template=[("T", latent.dtype), ("ST", scales.dtype), ("K", k), ("BITS", bits),
-                  ("NG", _MARKOV_NG), ("NSG", _MARKOV_NSG)],
+        template=tmpl,
         grid=(_MARKOV_NG * _MARKOV_NSG * 32, 1, 1),
         threadgroup=(_MARKOV_NSG * 32, 1, 1),
         output_shapes=[(_MARKOV_NG,), (_MARKOV_NG,), (_MARKOV_NG,), (_MARKOV_NG,)],
         output_dtypes=[mx.float32, mx.float32, mx.int32, mx.float32],
     )
+    if next_gru is not None:
+        state, w1, sw, ctx_next = next_gru
+        ng = (k + 7) // 8
+        rg = _markov_kernel("markov_reduce_gru",
+                            ["pz", "pm", "pv", "ps", "cum_in", "prm", "state", "w1", "sw", "ctx_next"],
+                            ["tok", "prob", "cum_out", "new_state", "latent"], _MARKOV_REDUCE_GRU_SRC)
+        return rg(
+            inputs=[pz, pm, pv, ps, cum_in, prm, state, w1, sw, ctx_next],
+            template=[("T", state.dtype), ("WT", sw.dtype), ("K", k)],
+            grid=(ng * 256, 1, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(1,), (1,), (1,), (1, k), (1, k)],
+            output_dtypes=[mx.int32, mx.float32, mx.float32, state.dtype, state.dtype],
+        )
+    red = _markov_kernel("markov_reduce", ["pz", "pm", "pv", "ps", "cum_in", "prm"], ["tok", "prob", "cum_out"], _MARKOV_REDUCE_SRC)
     return red(
         inputs=[pz, pm, pv, ps, cum_in, prm],
         grid=(_MARKOV_NG, 1, 1),
@@ -442,15 +707,17 @@ class MarkovHead(nn.Module):
         self.rnn_proj = nn.Linear(2 * rank + 2 * h, 3 * rank)
         self.hidden_out = nn.Linear(rank, h)
         self.dflare_norm = nn.RMSNorm(h, eps=cfg["rms_norm_eps"])
-        self._ctx_w = self._step_w = self._rnn_b = self._step_fn = None
+        self._ctx_w = self._step_w = self._step_w_row = self._rnn_b = self._step_fn = None
 
     def pack(self) -> None:
         rank = self.markov_w1.weight.shape[1]
         ctx_w = self.rnn_proj.weight[:, 2 * rank :].astype(mx.float32).T
-        step_w = self.rnn_proj.weight[:, : 2 * rank].astype(mx.float32).T
+        step_w_row = mx.contiguous(self.rnn_proj.weight[:, : 2 * rank])
+        step_w = step_w_row.astype(mx.float32).T
         rnn_b = self.rnn_proj.bias.astype(mx.float32)
-        mx.eval(ctx_w, step_w, rnn_b)
+        mx.eval(ctx_w, step_w_row, step_w, rnn_b)
         object.__setattr__(self, "_ctx_w", ctx_w)
+        object.__setattr__(self, "_step_w_row", step_w_row)
         object.__setattr__(self, "_step_w", step_w)
         object.__setattr__(self, "_rnn_b", rnn_b)
         w1 = self.markov_w1.weight
@@ -522,7 +789,7 @@ class Drafter(nn.Module):
                                   group_size=head.group_size, bits=head.bits, mode=head.mode)
             w = w.astype(mx.float32)
             p = w @ proj
-            ws.append(mx.quantize(p, group_size=_FOLD_GROUP, bits=_FOLD_BITS) if quant else p.astype(dtype))
+            ws.append(mx.quantize(p.astype(dtype), group_size=_FOLD_GROUP, bits=_FOLD_BITS) if quant else p.astype(dtype))
             bs.append((w @ bias).astype(dtype))
             mx.eval(ws[-1], bs[-1])
         if quant:
@@ -587,15 +854,35 @@ class Drafter(nn.Module):
                 _ONE_F32 = mx.array([1.0], dtype=mx.float32)
             base = target.lm_head(x).astype(x.dtype)[0]
             prev, tokens, probs, cum = mx.array([anchor], dtype=mx.int32), [], [], _ONE_F32
-            for i in range(count):
-                state, latent = self.markov_head.step(state, prev, ctx[:, i])
-                step_p = max(per_step_min_p, min_p1 if i == 0 else 0.0)
-                prev, prob, cum = _markov_fused_step(
-                    latent, base[i], bias, w, scales, biases, _FOLD_BITS, float(self.softcap),
-                    cum, min_cum, step_p,
-                )
-                tokens.append(prev)
-                probs.append(prob)
+            sw = self.markov_head._step_w_row
+            w1 = self.markov_head.markov_w1.weight
+            use_fused_gru = sw is not None and w1.dtype == x.dtype and self.cfg["markov_rank"] % 8 == 0
+            if use_fused_gru:
+                state, latent = _markov_gru_init(prev, w1, sw, ctx[0, 0])
+                for i in range(count):
+                    step_p = max(per_step_min_p, min_p1 if i == 0 else 0.0)
+                    if i + 1 < count:
+                        prev, prob, cum, state, latent = _markov_fused_step(
+                            latent, base[i], bias, w, scales, biases, _FOLD_BITS, float(self.softcap),
+                            cum, min_cum, step_p, next_gru=(state, w1, sw, ctx[0, i + 1]),
+                        )
+                    else:
+                        prev, prob, cum = _markov_fused_step(
+                            latent, base[i], bias, w, scales, biases, _FOLD_BITS, float(self.softcap),
+                            cum, min_cum, step_p,
+                        )
+                    tokens.append(prev)
+                    probs.append(prob)
+            else:
+                for i in range(count):
+                    state, latent = self.markov_head.step(state, prev, ctx[:, i])
+                    step_p = max(per_step_min_p, min_p1 if i == 0 else 0.0)
+                    prev, prob, cum = _markov_fused_step(
+                        latent, base[i], bias, w, scales, biases, _FOLD_BITS, float(self.softcap),
+                        cum, min_cum, step_p,
+                    )
+                    tokens.append(prev)
+                    probs.append(prob)
             return mx.concatenate(tokens), mx.concatenate(probs)
         base = target.lm_head(x).astype(x.dtype)[0, :, : self.unpadded] + bias
         # (the recurrent head moves a position's logits by what was drafted before it, and far: applied to the 64
