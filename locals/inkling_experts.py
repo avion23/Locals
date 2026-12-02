@@ -195,8 +195,8 @@ _XMM_SCALAR_SRC = """
     }
 """
 
-# Hybrid NVFP4 kernel for M >= 3 (most=8): uniform branch on m = slot_n[s].
-# m <= 2 uses fast 32-lane scalar path; m >= 3 uses register-only simdgroup_matrix<half, 8, 8> MMA.
+# Hybrid NVFP4 kernel for M >= 2: uniform branch on m = slot_n[s].
+# m == 1 uses merged 8-row scalar path (loads x once); m >= 2 uses register-only simdgroup_matrix<half, 8, 8> MMA.
 _XMM_HYBRID_NVFP4_SRC = """
     const uint s = thread_position_in_grid.y;
     const int e = slot_e[s];
@@ -209,85 +209,39 @@ _XMM_HYBRID_NVFP4_SRC = """
     const int n0 = (int(threadgroup_position_in_grid.x) * NSG + int(sg)) * (8 * TN);
     if (n0 >= OUT) return;
 
-    if (m <= 2) {
-        const int p0 = slot_p[size_t(s) * M + 0];
-        const int p1 = slot_p[size_t(s) * M + (m > 1 ? 1 : 0)];
+    if (m == 1) {
+        const int p0 = slot_p[size_t(s) * M];
         const device T* xp0 = x + size_t(XPAIR ? p0 : p0 / K) * IN + lane * 8;
-        const device T* xp1 = x + size_t(XPAIR ? p1 : p1 / K) * IN + lane * 8;
         const float g = gs[e] * (16384.0f / 2688.0f);
-        if (m == 1) {
-            UNROLL for (int blk = 0; blk < 2 * TN; blk++) {
-                const int row0 = n0 + blk * 4;
-                const device uint* wp = w + (size_t(e) * OUT + row0) * WROW + lane;
-                const device uint8_t* sp = sc + (size_t(e) * OUT + row0) * GROW + lane / 2;
-                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                for (int k = 0; k + int(lane) * 8 < IN; k += 256) {
-                    float4 xa, xb;
-                    load8<T>(xp0 + k, xa, xb);
-                    UNROLL for (int r = 0; r < 4; r++) {
-                        const uint pack = wp[size_t(r) * WROW];
-                        const float scale = e4m3_(sp[size_t(r) * GROW]);
-                        const float2 w04 = fp4x2_(pack), w15 = fp4x2_(pack >> 4), w26 = fp4x2_(pack >> 8), w37 = fp4x2_(pack >> 12);
-                        const float4 wa = float4(w04.x, w15.x, w26.x, w37.x), wb = float4(w04.y, w15.y, w26.y, w37.y);
-                        acc[r] = fma(scale, dot(wa, xa) + dot(wb, xb), acc[r]);
-                    }
-                    wp += 32;
-                    sp += 16;
+        UNROLL for (int t = 0; t < TN; t++) {
+            const int row0 = n0 + t * 8;
+            const device uint* wp = w + (size_t(e) * OUT + row0) * WROW + lane;
+            const device uint8_t* sp = sc + (size_t(e) * OUT + row0) * GROW + lane / 2;
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            for (int k = 0; k + int(lane) * 8 < IN; k += 256) {
+                float4 xa, xb;
+                load8<T>(xp0 + k, xa, xb);
+                UNROLL for (int r = 0; r < 8; r++) {
+                    const uint pack = wp[size_t(r) * WROW];
+                    const float scale = e4m3_(sp[size_t(r) * GROW]);
+                    const float2 w04 = fp4x2_(pack), w15 = fp4x2_(pack >> 4), w26 = fp4x2_(pack >> 8), w37 = fp4x2_(pack >> 12);
+                    const float4 wa = float4(w04.x, w15.x, w26.x, w37.x), wb = float4(w04.y, w15.y, w26.y, w37.y);
+                    acc[r] = fma(scale, dot(wa, xa) + dot(wb, xb), acc[r]);
                 }
-                float v[4];
-                UNROLL for (int r = 0; r < 4; r++) v[r] = simd_sum(acc[r]) * g;
-                if (lane == 0) {
-                    if (ACT) {
-                        UNROLL for (int h = 0; h < 2; h++) {
-                            const float gt = float(T(v[2 * h])), up = float(T(v[2 * h + 1]));
-                            y[size_t(p0) * (OUT / 2) + row0 / 2 + h] =
-                                T(metal::precise::tanh(gt / prm[0]) * prm[0] * sigmoid_(gt) * metal::precise::tanh(up / prm[1]) * prm[1]);
-                        }
-                    } else {
-                        UNROLL for (int r = 0; r < 4; r++) y[size_t(p0) * OUT + row0 + r] = T(v[r]);
-                    }
-                }
+                wp += 32;
+                sp += 16;
             }
-        } else {
-            UNROLL for (int blk = 0; blk < 2 * TN; blk++) {
-                const int row0 = n0 + blk * 4;
-                const device uint* wp = w + (size_t(e) * OUT + row0) * WROW + lane;
-                const device uint8_t* sp = sc + (size_t(e) * OUT + row0) * GROW + lane / 2;
-                float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                for (int k = 0; k + int(lane) * 8 < IN; k += 256) {
-                    float4 xa0, xb0, xa1, xb1;
-                    load8<T>(xp0 + k, xa0, xb0);
-                    load8<T>(xp1 + k, xa1, xb1);
-                    UNROLL for (int r = 0; r < 4; r++) {
-                        const uint pack = wp[size_t(r) * WROW];
-                        const float scale = e4m3_(sp[size_t(r) * GROW]);
-                        const float2 w04 = fp4x2_(pack), w15 = fp4x2_(pack >> 4), w26 = fp4x2_(pack >> 8), w37 = fp4x2_(pack >> 12);
-                        const float4 wa = float4(w04.x, w15.x, w26.x, w37.x), wb = float4(w04.y, w15.y, w26.y, w37.y);
-                        acc0[r] = fma(scale, dot(wa, xa0) + dot(wb, xb0), acc0[r]);
-                        acc1[r] = fma(scale, dot(wa, xa1) + dot(wb, xb1), acc1[r]);
+            float v[8];
+            UNROLL for (int r = 0; r < 8; r++) v[r] = simd_sum(acc[r]) * g;
+            if (lane == 0) {
+                if (ACT) {
+                    UNROLL for (int h = 0; h < 4; h++) {
+                        const float gt = float(T(v[2 * h])), up = float(T(v[2 * h + 1]));
+                        y[size_t(p0) * (OUT / 2) + row0 / 2 + h] =
+                            T(metal::precise::tanh(gt / prm[0]) * prm[0] * sigmoid_(gt) * metal::precise::tanh(up / prm[1]) * prm[1]);
                     }
-                    wp += 32;
-                    sp += 16;
-                }
-                float v0[4], v1[4];
-                UNROLL for (int r = 0; r < 4; r++) { v0[r] = simd_sum(acc0[r]) * g; v1[r] = simd_sum(acc1[r]) * g; }
-                if (lane == 0) {
-                    if (ACT) {
-                        UNROLL for (int h = 0; h < 2; h++) {
-                            const float gt0 = float(T(v0[2 * h])), up0 = float(T(v0[2 * h + 1]));
-                            y[size_t(p0) * (OUT / 2) + row0 / 2 + h] =
-                                T(metal::precise::tanh(gt0 / prm[0]) * prm[0] * sigmoid_(gt0) * metal::precise::tanh(up0 / prm[1]) * prm[1]);
-                            const float gt1 = float(T(v1[2 * h])), up1 = float(T(v1[2 * h + 1]));
-                            y[size_t(p1) * (OUT / 2) + row0 / 2 + h] =
-                                T(metal::precise::tanh(gt1 / prm[0]) * prm[0] * sigmoid_(gt1) * metal::precise::tanh(up1 / prm[1]) * prm[1]);
-                        }
-                    } else {
-                        UNROLL for (int r = 0; r < 4; r++) {
-                            y[size_t(p0) * OUT + row0 + r] = T(v0[r]);
-                            y[size_t(p1) * OUT + row0 + r] = T(v1[r]);
-                        }
-                    }
+                } else {
+                    UNROLL for (int r = 0; r < 8; r++) y[size_t(p0) * OUT + row0 + r] = T(v[r]);
                 }
             }
         }
@@ -374,8 +328,8 @@ _XMM_HYBRID_NVFP4_SRC = """
     }
 """
 
-# Hybrid MXFP8 read-once kernel (bits=8, group_size=32, E4M3FN weights + E8M0 scales).
-_XMM_HYBRID_MXFP8_SRC = """
+# MXFP8 read-once scalar kernel (M=1 or float32/unaligned test shapes).
+_XMM_SCALAR_MXFP8_SRC = """
     const uint s = thread_position_in_grid.y;
     const int e = slot_e[s];
     if (e < 0) return;
@@ -387,109 +341,120 @@ _XMM_HYBRID_MXFP8_SRC = """
     const int n0 = (int(threadgroup_position_in_grid.x) * NSG + int(sg)) * (8 * TN);
     if (n0 >= OUT) return;
 
-    if (m <= 2 || !USE_MMA) {
-        const int p0 = slot_p[size_t(s) * M + 0];
-        const int p1 = slot_p[size_t(s) * M + (m > 1 ? 1 : 0)];
-        const device T* xp0 = x + size_t(XPAIR ? p0 : p0 / K) * IN + lane * 8;
-        const device T* xp1 = x + size_t(XPAIR ? p1 : p1 / K) * IN + lane * 8;
-        if (m == 1) {
-            UNROLL for (int blk = 0; blk < 2 * TN; blk++) {
-                const int row0 = n0 + blk * 4;
-                const device uint* wp = w + (size_t(e) * OUT + row0) * WROW + lane * 2;
-                const device uint8_t* sp = sc + (size_t(e) * OUT + row0) * GROW + lane / 4;
-                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                for (int k = 0; k + int(lane) * 8 < IN; k += 256) {
-                    float4 xa, xb;
-                    load8<T>(xp0 + k, xa, xb);
-                    UNROLL for (int r = 0; r < 4; r++) {
-                        const uint2 u = *((const device uint2*)(wp + size_t(r) * WROW));
-                        const float scale = e8m0_x256_f_(sp[size_t(r) * GROW]);
-                        const float4 wa = float4(
-                            float(fp8_e4m3_x256inv_h_(uint8_t(u.x))),
-                            float(fp8_e4m3_x256inv_h_(uint8_t(u.x >> 8))),
-                            float(fp8_e4m3_x256inv_h_(uint8_t(u.x >> 16))),
-                            float(fp8_e4m3_x256inv_h_(uint8_t(u.x >> 24)))
-                        );
-                        const float4 wb = float4(
-                            float(fp8_e4m3_x256inv_h_(uint8_t(u.y))),
-                            float(fp8_e4m3_x256inv_h_(uint8_t(u.y >> 8))),
-                            float(fp8_e4m3_x256inv_h_(uint8_t(u.y >> 16))),
-                            float(fp8_e4m3_x256inv_h_(uint8_t(u.y >> 24)))
-                        );
-                        acc[r] = fma(scale, dot(wa, xa) + dot(wb, xb), acc[r]);
-                    }
-                    wp += 64;
-                    sp += 8;
+    const int p0 = slot_p[size_t(s) * M + 0];
+    const int p1 = slot_p[size_t(s) * M + (m > 1 ? 1 : 0)];
+    const device T* xp0 = x + size_t(XPAIR ? p0 : p0 / K) * IN + lane * 8;
+    const device T* xp1 = x + size_t(XPAIR ? p1 : p1 / K) * IN + lane * 8;
+    if (m == 1) {
+        UNROLL for (int blk = 0; blk < 2 * TN; blk++) {
+            const int row0 = n0 + blk * 4;
+            const device uint* wp = w + (size_t(e) * OUT + row0) * WROW + lane * 2;
+            const device uint8_t* sp = sc + (size_t(e) * OUT + row0) * GROW + lane / 4;
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int k = 0; k + int(lane) * 8 < IN; k += 256) {
+                float4 xa, xb;
+                load8<T>(xp0 + k, xa, xb);
+                UNROLL for (int r = 0; r < 4; r++) {
+                    const uint2 u = *((const device uint2*)(wp + size_t(r) * WROW));
+                    const float scale = e8m0_x256_f_(sp[size_t(r) * GROW]);
+                    const float4 wa = float4(
+                        float(fp8_e4m3_x256inv_h_(uint8_t(u.x))),
+                        float(fp8_e4m3_x256inv_h_(uint8_t(u.x >> 8))),
+                        float(fp8_e4m3_x256inv_h_(uint8_t(u.x >> 16))),
+                        float(fp8_e4m3_x256inv_h_(uint8_t(u.x >> 24)))
+                    );
+                    const float4 wb = float4(
+                        float(fp8_e4m3_x256inv_h_(uint8_t(u.y))),
+                        float(fp8_e4m3_x256inv_h_(uint8_t(u.y >> 8))),
+                        float(fp8_e4m3_x256inv_h_(uint8_t(u.y >> 16))),
+                        float(fp8_e4m3_x256inv_h_(uint8_t(u.y >> 24)))
+                    );
+                    acc[r] = fma(scale, dot(wa, xa) + dot(wb, xb), acc[r]);
                 }
-                float v[4];
-                UNROLL for (int r = 0; r < 4; r++) v[r] = simd_sum(acc[r]);
-                if (lane == 0) {
-                    if (ACT) {
-                        UNROLL for (int h = 0; h < 2; h++) {
-                            const float gt = float(T(v[2 * h])), up = float(T(v[2 * h + 1]));
-                            y[size_t(p0) * (OUT / 2) + row0 / 2 + h] =
-                                T(metal::precise::tanh(gt / prm[0]) * prm[0] * sigmoid_(gt) * metal::precise::tanh(up / prm[1]) * prm[1]);
-                        }
-                    } else {
-                        UNROLL for (int r = 0; r < 4; r++) y[size_t(p0) * OUT + row0 + r] = T(v[r]);
+                wp += 64;
+                sp += 8;
+            }
+            float v[4];
+            UNROLL for (int r = 0; r < 4; r++) v[r] = simd_sum(acc[r]);
+            if (lane == 0) {
+                if (ACT) {
+                    UNROLL for (int h = 0; h < 2; h++) {
+                        const float gt = float(T(v[2 * h])), up = float(T(v[2 * h + 1]));
+                        y[size_t(p0) * (OUT / 2) + row0 / 2 + h] =
+                            T(metal::precise::tanh(gt / prm[0]) * prm[0] * sigmoid_(gt) * metal::precise::tanh(up / prm[1]) * prm[1]);
                     }
+                } else {
+                    UNROLL for (int r = 0; r < 4; r++) y[size_t(p0) * OUT + row0 + r] = T(v[r]);
                 }
             }
-        } else {
-            UNROLL for (int blk = 0; blk < 2 * TN; blk++) {
-                const int row0 = n0 + blk * 4;
-                const device uint* wp = w + (size_t(e) * OUT + row0) * WROW + lane * 2;
-                const device uint8_t* sp = sc + (size_t(e) * OUT + row0) * GROW + lane / 4;
-                float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                for (int k = 0; k + int(lane) * 8 < IN; k += 256) {
-                    float4 xa0, xb0, xa1, xb1;
-                    load8<T>(xp0 + k, xa0, xb0);
-                    load8<T>(xp1 + k, xa1, xb1);
-                    UNROLL for (int r = 0; r < 4; r++) {
-                        const uint2 u = *((const device uint2*)(wp + size_t(r) * WROW));
-                        const float scale = e8m0_x256_f_(sp[size_t(r) * GROW]);
-                        const float4 wa = float4(
-                            float(fp8_e4m3_x256inv_h_(uint8_t(u.x))),
-                            float(fp8_e4m3_x256inv_h_(uint8_t(u.x >> 8))),
-                            float(fp8_e4m3_x256inv_h_(uint8_t(u.x >> 16))),
-                            float(fp8_e4m3_x256inv_h_(uint8_t(u.x >> 24)))
-                        );
-                        const float4 wb = float4(
-                            float(fp8_e4m3_x256inv_h_(uint8_t(u.y))),
-                            float(fp8_e4m3_x256inv_h_(uint8_t(u.y >> 8))),
-                            float(fp8_e4m3_x256inv_h_(uint8_t(u.y >> 16))),
-                            float(fp8_e4m3_x256inv_h_(uint8_t(u.y >> 24)))
-                        );
-                        acc0[r] = fma(scale, dot(wa, xa0) + dot(wb, xb0), acc0[r]);
-                        acc1[r] = fma(scale, dot(wa, xa1) + dot(wb, xb1), acc1[r]);
-                    }
-                    wp += 64;
-                    sp += 8;
+        }
+    } else {
+        UNROLL for (int blk = 0; blk < 2 * TN; blk++) {
+            const int row0 = n0 + blk * 4;
+            const device uint* wp = w + (size_t(e) * OUT + row0) * WROW + lane * 2;
+            const device uint8_t* sp = sc + (size_t(e) * OUT + row0) * GROW + lane / 4;
+            float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int k = 0; k + int(lane) * 8 < IN; k += 256) {
+                float4 xa0, xb0, xa1, xb1;
+                load8<T>(xp0 + k, xa0, xb0);
+                load8<T>(xp1 + k, xa1, xb1);
+                UNROLL for (int r = 0; r < 4; r++) {
+                    const uint2 u = *((const device uint2*)(wp + size_t(r) * WROW));
+                    const float scale = e8m0_x256_f_(sp[size_t(r) * GROW]);
+                    const float4 wa = float4(
+                        float(fp8_e4m3_x256inv_h_(uint8_t(u.x))),
+                        float(fp8_e4m3_x256inv_h_(uint8_t(u.x >> 8))),
+                        float(fp8_e4m3_x256inv_h_(uint8_t(u.x >> 16))),
+                        float(fp8_e4m3_x256inv_h_(uint8_t(u.x >> 24)))
+                    );
+                    const float4 wb = float4(
+                        float(fp8_e4m3_x256inv_h_(uint8_t(u.y))),
+                        float(fp8_e4m3_x256inv_h_(uint8_t(u.y >> 8))),
+                        float(fp8_e4m3_x256inv_h_(uint8_t(u.y >> 16))),
+                        float(fp8_e4m3_x256inv_h_(uint8_t(u.y >> 24)))
+                    );
+                    acc0[r] = fma(scale, dot(wa, xa0) + dot(wb, xb0), acc0[r]);
+                    acc1[r] = fma(scale, dot(wa, xa1) + dot(wb, xb1), acc1[r]);
                 }
-                float v0[4], v1[4];
-                UNROLL for (int r = 0; r < 4; r++) { v0[r] = simd_sum(acc0[r]); v1[r] = simd_sum(acc1[r]); }
-                if (lane == 0) {
-                    if (ACT) {
-                        UNROLL for (int h = 0; h < 2; h++) {
-                            const float gt0 = float(T(v0[2 * h])), up0 = float(T(v0[2 * h + 1]));
-                            y[size_t(p0) * (OUT / 2) + row0 / 2 + h] =
-                                T(metal::precise::tanh(gt0 / prm[0]) * prm[0] * sigmoid_(gt0) * metal::precise::tanh(up0 / prm[1]) * prm[1]);
-                            const float gt1 = float(T(v1[2 * h])), up1 = float(T(v1[2 * h + 1]));
-                            y[size_t(p1) * (OUT / 2) + row0 / 2 + h] =
-                                T(metal::precise::tanh(gt1 / prm[0]) * prm[0] * sigmoid_(gt1) * metal::precise::tanh(up1 / prm[1]) * prm[1]);
-                        }
-                    } else {
-                        UNROLL for (int r = 0; r < 4; r++) {
-                            y[size_t(p0) * OUT + row0 + r] = T(v0[r]);
-                            y[size_t(p1) * OUT + row0 + r] = T(v1[r]);
-                        }
+                wp += 64;
+                sp += 8;
+            }
+            float v0[4], v1[4];
+            UNROLL for (int r = 0; r < 4; r++) { v0[r] = simd_sum(acc0[r]); v1[r] = simd_sum(acc1[r]); }
+            if (lane == 0) {
+                if (ACT) {
+                    UNROLL for (int h = 0; h < 2; h++) {
+                        const float gt0 = float(T(v0[2 * h])), up0 = float(T(v0[2 * h + 1]));
+                        y[size_t(p0) * (OUT / 2) + row0 / 2 + h] =
+                            T(metal::precise::tanh(gt0 / prm[0]) * prm[0] * sigmoid_(gt0) * metal::precise::tanh(up0 / prm[1]) * prm[1]);
+                        const float gt1 = float(T(v1[2 * h])), up1 = float(T(v1[2 * h + 1]));
+                        y[size_t(p1) * (OUT / 2) + row0 / 2 + h] =
+                            T(metal::precise::tanh(gt1 / prm[0]) * prm[0] * sigmoid_(gt1) * metal::precise::tanh(up1 / prm[1]) * prm[1]);
+                    }
+                } else {
+                    UNROLL for (int r = 0; r < 4; r++) {
+                        y[size_t(p0) * OUT + row0 + r] = T(v0[r]);
+                        y[size_t(p1) * OUT + row0 + r] = T(v1[r]);
                     }
                 }
             }
         }
-        return;
     }
+"""
+
+# Pure MMA MXFP8 read-once kernel for M >= 2 (zero scalar branch bloat; 2x uint4 loads, -36% at M=8).
+_XMM_MMA_MXFP8_SRC = """
+    const uint s = thread_position_in_grid.y;
+    const int e = slot_e[s];
+    if (e < 0) return;
+    const int m = slot_n[s];
+    const ushort lane = thread_index_in_simdgroup;
+    const ushort sg = simdgroup_index_in_threadgroup;
+    constexpr int WROW = IN / 4;
+    constexpr int GROW = IN / 32;
+    const int n0 = (int(threadgroup_position_in_grid.x) * NSG + int(sg)) * (8 * TN);
+    if (n0 >= OUT) return;
 
     const short qid = lane / 4;
     const short fm = (qid & 4) + ((lane / 2) % 4);
@@ -600,8 +565,8 @@ def slots(inds: mx.array, experts: int, most: int):
 
 
 def can_mma(experts, dtype, M: int) -> bool:
-    """Whether both gate_up_proj and down_proj satisfy the hybrid MMA alignment/dtype contract for most=8."""
-    if dtype == mx.float32 or M < 3:
+    """Whether both gate_up_proj and down_proj satisfy the MMA alignment/dtype contract for M >= 2."""
+    if dtype == mx.float32 or M < 2:
         return False
     for lin in (experts.gate_up_proj, experts.down_proj):
         in_mul = 4 if getattr(lin, "mode", "nvfp4") == "mxfp8" else 8
@@ -623,20 +588,28 @@ def xmm(lin, x: mx.array, table, pairs: int, k: int, per_pair: bool, caps: Optio
 
     if mode == "mxfp8":
         IN = wrow * 4
-        use_mma = x.dtype != mx.float32 and M >= 3 and IN % 128 == 0 and OUT % 8 == 0
+        use_mma = x.dtype != mx.float32 and M >= 2 and IN % 128 == 0 and OUT % 32 == 0
         assert M <= 2 or use_mma, f"MXFP8 xmm with M={M} requires MMA-aligned dims (IN={IN}, OUT={OUT}, dtype={x.dtype})"
-        nsg = 4 if (OUT % 32 == 0 and M >= 3) else 2
-        tn = 2 if (M == 1 and OUT % 32 == 0) else 1
+        if use_mma:
+            nsg, tn = 4, 1
+            n_tg = (OUT + 8 * tn * nsg - 1) // (8 * tn * nsg)
+            return _kernel("xmm_mma_mxfp8", ["w", "sc", "x", "slot_e", "slot_n", "slot_p", "prm"], ["y"], _XMM_MMA_MXFP8_SRC)(
+                inputs=[lin.weight, lin.scales, x, slot_e, slot_n, slot_p, prm],
+                template=[("T", x.dtype), ("IN", IN), ("OUT", OUT), ("M", M), ("K", k),
+                          ("XPAIR", per_pair), ("ACT", act), ("NSG", nsg), ("TN", tn)],
+                grid=(n_tg * nsg * 32, slot_e.shape[0], 1), threadgroup=(nsg * 32, 1, 1),
+                output_shapes=out_shape, output_dtypes=[x.dtype])[0]
+        nsg, tn = 2, (2 if (M == 1 and OUT % 32 == 0) else 1)
         n_tg = (OUT + 8 * tn * nsg - 1) // (8 * tn * nsg)
-        return _kernel("xmm_mxfp8", ["w", "sc", "x", "slot_e", "slot_n", "slot_p", "prm"], ["y"], _XMM_HYBRID_MXFP8_SRC)(
+        return _kernel("xmm_sc_mxfp8", ["w", "sc", "x", "slot_e", "slot_n", "slot_p", "prm"], ["y"], _XMM_SCALAR_MXFP8_SRC)(
             inputs=[lin.weight, lin.scales, x, slot_e, slot_n, slot_p, prm],
             template=[("T", x.dtype), ("IN", IN), ("OUT", OUT), ("M", M), ("K", k),
-                      ("XPAIR", per_pair), ("ACT", act), ("NSG", nsg), ("TN", tn), ("USE_MMA", use_mma)],
+                      ("XPAIR", per_pair), ("ACT", act), ("NSG", nsg), ("TN", tn)],
             grid=(n_tg * nsg * 32, slot_e.shape[0], 1), threadgroup=(nsg * 32, 1, 1),
             output_shapes=out_shape, output_dtypes=[x.dtype])[0]
 
     IN = wrow * 8
-    if x.dtype != mx.float32 and M >= 3 and IN % 128 == 0 and OUT % 32 == 0:
+    if x.dtype != mx.float32 and M >= 2 and IN % 128 == 0 and OUT % 32 == 0:
         nsg, tn = 4, 1
         n_tg = (OUT + 8 * tn * nsg - 1) // (8 * tn * nsg)
         return _kernel("xmm_hyb_nvfp4", ["w", "sc", "gs", "x", "slot_e", "slot_n", "slot_p", "prm"], ["y"], _XMM_HYBRID_NVFP4_SRC)(
