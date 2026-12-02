@@ -845,6 +845,7 @@ class Drafter(nn.Module):
         for i, (layer, entry) in enumerate(zip(self.layers, cache)):
             x, residual = layer(x, residual, entry, slice(1, count + 1) if i == last else None)
         x = self.norm(x.astype(mx.float32) + residual.astype(mx.float32)).astype(embed.dtype)
+        mx.async_eval(x)
         ctx = self.markov_head.context(x, self.mix(feats[:, -1:], -1, self.markov_head.dflare_norm))
         state = mx.zeros((1, self.cfg["markov_rank"]), x.dtype)
         w, scales, biases, bias = self._fold
@@ -853,6 +854,7 @@ class Drafter(nn.Module):
             if _ONE_F32 is None:
                 _ONE_F32 = mx.array([1.0], dtype=mx.float32)
             base = target.lm_head(x).astype(x.dtype)[0]
+            mx.async_eval(ctx, base)
             prev, tokens, probs, cum = mx.array([anchor], dtype=mx.int32), [], [], _ONE_F32
             sw = self.markov_head._step_w_row
             w1 = self.markov_head.markov_w1.weight

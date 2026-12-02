@@ -1307,7 +1307,7 @@ class FusedText(ink.TextModel):
             else:
                 msgs = None
             for i, layer in enumerate(layers):
-                if layer.is_block_boundary and visit[0]:
+                if (layer.is_block_boundary or visit[0] == 1) and visit[0]:
                     mx.async_eval(x)
                 if taps is not None and visit[0] in taps.visits:
                     got[visit[0]] = x
