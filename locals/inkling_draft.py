@@ -124,7 +124,7 @@ _MARKOV_STEP_SRC = """
         const float dot = simd_sum(part);
         if (lid == 0) {
             const float z = float(base_row[v]) + float(fold_bias[v]) + dot;
-            const float lv = scap > 0.0f ? scap * metal::precise::tanh(z / scap) : z;
+            const float lv = scap > 0.0f ? scap * metal::fast::tanh(z / scap) : z;
             if (sum_e == 0.0f || z > best_z || (z == best_z && v < best_v)) {
                 best_z = z;
                 best_v = v;
@@ -135,8 +135,8 @@ _MARKOV_STEP_SRC = """
             } else if (lv > best_m) {
                 sum_e = fma(sum_e, metal::precise::exp(best_m - lv), 1.0f);
                 best_m = lv;
-            } else {
-                sum_e += metal::precise::exp(lv - best_m);
+            } else if (lv > best_m - 18.0f) {
+                sum_e += metal::fast::exp(lv - best_m);
             }
         }
     }
@@ -243,11 +243,11 @@ _MARKOV_STEP_Q8_FAST_SRC = """
                 part += simd_shuffle_xor(part, 1);
                 if (sub == 0) {
                     const float z = float(base_row[v]) + float(fold_bias[v]) + part;
-                    const float lv = scap > 0.0f ? scap * metal::precise::tanh(z / scap) : z;
+                    const float lv = scap > 0.0f ? scap * metal::fast::tanh(z / scap) : z;
                     if (sum_e == 0.0f || z > best_z || (z == best_z && v < best_v)) { best_z = z; best_v = v; }
                     if (sum_e == 0.0f) { best_m = lv; sum_e = 1.0f; }
                     else if (lv > best_m) { sum_e = fma(sum_e, metal::precise::exp(best_m - lv), 1.0f); best_m = lv; }
-                    else { sum_e += metal::precise::exp(lv - best_m); }
+                    else if (lv > best_m - 18.0f) { sum_e += metal::fast::exp(lv - best_m); }
                 }
             }
         }
@@ -683,12 +683,53 @@ class DraftLayer(nn.Module):
             setattr(self, name, nn.RMSNorm(cfg["hidden_size"], eps=cfg["rms_norm_eps"]))
         self.self_attn = DraftAttention(cfg, index in cfg["local_layer_ids"])
         self.mlp = DraftMLP(cfg)
+        self._pre_fn = self._post_fn = None
 
     def pack(self, quant_bits: int = 0) -> None:
         self.self_attn.pack(quant_bits)
         self.mlp.pack(quant_bits)
+        sa, mlp = self.self_attn, self.mlp
+        nq, nkv = sa.heads * sa.head_dim, sa.kv_heads * sa.head_dim
+
+        @mx.compile
+        def pre_fn(x, res):
+            summed = x if res is None else x.astype(mx.float32) + res.astype(mx.float32)
+            res_out = summed.astype(x.dtype)
+            xn = self.input_layernorm(summed).astype(x.dtype)
+            qkv = _call_packed(xn, sa._qkv)
+            q = sa.q_norm(sa._split(qkv[..., :nq], sa.heads))
+            k = sa.k_norm(sa._split(qkv[..., nq : nq + nkv], sa.kv_heads))
+            v = sa._split(qkv[..., nq + nkv :], sa.kv_heads)
+            return q, k, v, res_out
+
+        @mx.compile
+        def post_fn(aout, res, sl_start: int = 0, sl_stop: int = 0):
+            flat = aout.transpose(0, 2, 1, 3).reshape(aout.shape[0], aout.shape[2], -1)
+            x = _call_packed(flat, sa._o)
+            summed = x.astype(mx.float32) + res.astype(mx.float32)
+            if sl_stop:
+                summed = summed[:, sl_start:sl_stop]
+            xn = self.post_attention_layernorm(summed).astype(x.dtype)
+            gu = _call_packed(xn, mlp._gu).astype(mx.float32)
+            gate, up = gu[..., : mlp._m], gu[..., mlp._m :]
+            out = _call_packed((nn.silu(gate) * up).astype(x.dtype), mlp._dn)
+            return out, summed.astype(x.dtype)
+
+        object.__setattr__(self, "_pre_fn", pre_fn)
+        object.__setattr__(self, "_post_fn", post_fn)
 
     def __call__(self, x, residual, cache, mlp_slice: Optional[slice] = None):
+        if self._pre_fn is not None and (mlp_slice is None or (mlp_slice.step is None and mlp_slice.start is not None and mlp_slice.stop is not None)):
+            sa = self.self_attn
+            q, k_new, v_new, residual = self._pre_fn(x, residual)
+            k_old, v_old = _stored(cache)
+            off = cache.offset
+            k = mx.concatenate([k_old, sa.rope(k_new, off)], axis=2)
+            v = mx.concatenate([v_old, v_new], axis=2)
+            aout = mx.fast.scaled_dot_product_attention(sa.rope(q, off), k, v, scale=sa.head_dim**-0.5, mask=None)
+            if mlp_slice is not None:
+                return self._post_fn(aout, residual, mlp_slice.start, mlp_slice.stop)
+            return self._post_fn(aout, residual, 0, 0)
         # (the sums in float32, the residual stream kept in the model's type)
         summed = x if residual is None else x.astype(mx.float32) + residual.astype(mx.float32)
         residual = summed.astype(x.dtype)
