@@ -54,6 +54,14 @@ _HEADER = """
     threadgroup_barrier(mem_flags::mem_threadgroup); \\
     for (int i_ = 0; i_ < (n); i_++) (tots)[i_] = red[i_];
 inline float sigmoid_(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
+template <typename T> inline float4 load_f4_(const device T* p);
+template <> inline float4 load_f4_<float>(const device float* p) { return *((const device packed_float4*)p); }
+template <> inline float4 load_f4_<half>(const device half* p) { return float4(*((const device packed_half4*)p)); }
+template <> inline float4 load_f4_<bfloat16_t>(const device bfloat16_t* p) {
+    const uint2 u = *((const device packed_uint2*)p);
+    return float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xffff0000u),
+                  as_type<float>(u.y << 16), as_type<float>(u.y & 0xffff0000u));
+}
 """
 
 # A GPU thread takes 25 to 45 ns an iteration of a loop, and a step is one chain of kernels, each waiting for the
@@ -147,7 +155,7 @@ _MIX_SRC = """
         two[0] = 0.0f; two[1] = 0.0f;
         for (int c = 0; c < DPT; c++) {
             const int d = tid + c * TG;
-            mm[c] = d < D ? messages[(size_t(row) * 4 + MOFF + j) * D + d] : 0.0f;
+            mm[c] = d < D ? messages[(size_t(row) * MSTRIDE + MOFF + j) * D + d] : 0.0f;
             two[0] += o[c] * o[c]; two[1] += mm[c] * mm[c];
         }
         REDUCE2(2, two, tt)
@@ -174,7 +182,7 @@ _MIX_SRC = """
             if (d >= D) continue;
             const size_t fb = (size_t(j) * D + d) * RANK;
             float f = 0.0f, gn = 0.0f;
-            for (int k = 0; k < RANK; k++) { f += forget[fb + k] * low[k]; gn += gain[fb + k] * low[k]; }
+            for (int k = 0; k < RANK; k++) { f += float(forget[fb + k]) * low[k]; gn += float(gain[fb + k]) * low[k]; }
             o[c] = (1.0f - metal::precise::tanh(f)) * o[c] + metal::precise::tanh(gn) * mm[c];
         }
     }
@@ -378,21 +386,23 @@ _ATTEND_SRC = """
 """
 
 _ROUTE_SRC = """
-    constexpr int CHUNK = (D + PARTS - 1) / PARTS;
+    constexpr int D4 = D / 4;
     const uint row = threadgroup_position_in_grid.x;
     const uint tid = thread_position_in_threadgroup.x;
     const int e = tid / PARTS, part = tid % PARTS;
-    threadgroup float partial[E * PARTS];
     threadgroup float score[E];
     threadgroup float chosen[K];
-    float dot = 0.0f;  // an expert's score, PARTS threads to it
-    for (int d = part * CHUNK; d < min(D, (part + 1) * CHUNK); d++) dot += float(x[size_t(row) * D + d]) * w[size_t(e) * D + d];
-    partial[tid] = dot;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (part == 0) {
-        for (int i = 1; i < PARTS; i++) dot += partial[e * PARTS + i];
-        score[e] = sigmoid_(dot);
+    const device T* xp = x + size_t(row) * D;
+    const device WT* wp = w + size_t(e) * D;
+    float dot_v = 0.0f;
+    for (int i = part; i < D4; i += PARTS) {
+        dot_v += dot(load_f4_<T>(xp + i * 4), load_f4_<WT>(wp + i * 4));
     }
+    if (PARTS >= 16) dot_v += simd_shuffle_xor(dot_v, 8);
+    if (PARTS >= 8) dot_v += simd_shuffle_xor(dot_v, 4);
+    if (PARTS >= 4) dot_v += simd_shuffle_xor(dot_v, 2);
+    if (PARTS >= 2) dot_v += simd_shuffle_xor(dot_v, 1);
+    if (part == 0) score[e] = sigmoid_(dot_v);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (part == 0) {  // its place among score + bias (the lower expert first at a tie); the K first are chosen
         const float mine = score[e] + bias[e];
@@ -408,6 +418,45 @@ _ROUTE_SRC = """
         float sum = 0.0f;
         for (int k = 0; k < K; k++) sum += chosen[k];
         weights[size_t(row) * K + tid] = chosen[tid] / (sum + 1e-20f) * prm[0];
+    }
+"""
+
+# Fused 3-input 8-bit affine QMV over c.stack (q/r/gate from xq, k from xk, v from xv) at M=1.
+_QKV3_Q8_SRC = """
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lid = thread_index_in_simdgroup;
+    const int row0 = int(threadgroup_position_in_grid.x * NSG + sg) * 4;
+    if (row0 >= N) return;
+    constexpr int WROW = K / 4;
+    constexpr int GROW = K / 64;
+    const device T* xp = (row0 < N1 ? xq : (row0 < N2 ? xk : xv)) + lid * 8;
+    const device uint* wp = w + size_t(row0) * WROW + lid * 2;
+    const device ST* sp = sc + size_t(row0) * GROW + lid / 8;
+    const device ST* bp = bi + size_t(row0) * GROW + lid / 8;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int k = 0; k + int(lid) * 8 < K; k += 256) {
+        const float4 xa = load_f4_<T>(xp + k);
+        const float4 xb = load_f4_<T>(xp + k + 4);
+        const float xsum = (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w);
+        for (int r = 0; r < 4; r++) {
+            const uint2 u = *((const device uint2*)(wp + size_t(r) * WROW));
+            const float d = fma(float(u.x & 0xffu), xa.x,
+                            fma(float((u.x >> 8) & 0xffu), xa.y,
+                            fma(float((u.x >> 16) & 0xffu), xa.z,
+                            fma(float(u.x >> 24), xa.w,
+                            fma(float(u.y & 0xffu), xb.x,
+                            fma(float((u.y >> 8) & 0xffu), xb.y,
+                            fma(float((u.y >> 16) & 0xffu), xb.z,
+                                float(u.y >> 24) * xb.w)))))));
+            acc[r] = fma(d, float(sp[size_t(r) * GROW]), fma(xsum, float(bp[size_t(r) * GROW]), acc[r]));
+        }
+        wp += 64;
+        sp += 4;
+        bp += 4;
+    }
+    for (int r = 0; r < 4; r++) {
+        const float v = simd_sum(acc[r]);
+        if (lid == 0) out[row0 + r] = T(v);
     }
 """
 
@@ -567,16 +616,17 @@ def mix(x: mx.array, blocks: mx.array, queries: mx.array, *, norm_w: Optional[mx
     TG = 1024 if D >= 1024 else 256 if D >= 256 else 32
     assert TG % rank == 0, (TG, rank)
     state, taps, res = conv if conv is not None else (_zero(_F32), _zero(_F32), None)
-    down, forget, gain = gates if gate else (_zero(x.dtype), _zero(_F32), _zero(_F32))
+    down, forget, gain = gates if gate else (_zero(x.dtype), _zero(x.dtype), _zero(x.dtype))
     T, OT = x.dtype, x.dtype if norm_w is not None else _F32
+    mstride = messages.shape[1] if gate else 4
     out = _kernel("mix", ["x", "blocks", "queries", "state", "taps", "res", "messages", "down", "forget", "gain", "norm_w", "prm"],
                   ["out", "partial", "resid", "new_state"], _MIX_SRC)(
         inputs=[x, blocks, queries, state, taps, res if res is not None else _zero(T), messages if gate else _zero(_F32),
                 down, forget, gain, norm_w if norm_w is not None else _zero(T), _f(eps)],
         template=[("T", T), ("OT", OT), ("GT", down.dtype), ("D", D), ("K", K), ("Q", Q), ("QO", QO),
                   ("QN", norm_w.shape[0] if norm_w is not None else 1), ("TG", TG), ("CONV", conv is not None),
-                  ("ADD", res is not None), ("GATE", gate), ("NORM", norm_w is not None), ("MOFF", moff), ("RANK", rank),
-                  ("NRED", max(K + 1, 2)), ("SEQ", seq)],
+                  ("ADD", res is not None), ("GATE", gate), ("NORM", norm_w is not None), ("MOFF", moff),
+                  ("MSTRIDE", mstride), ("RANK", rank), ("NRED", max(K + 1, 2)), ("SEQ", seq)],
         grid=(QO * TG, M, 1), threadgroup=(TG, 1, 1),
         output_shapes=[shape or (M, QO, D), (M, D), (M, D) if conv is not None else (1,),
                        (M, 3, D) if conv is not None else (1,)],
@@ -732,11 +782,26 @@ def route(x, weight, bias, k: int, route_scale: float):
     their weights (the scores, normalized to sum to ``route_scale``)."""
     E, D = weight.shape
     M = x.size // D
-    parts = max(1, min(8, 1024 // E))
+    parts = 1
+    while parts * 2 <= 8 and E * parts * 2 <= 1024:
+        parts *= 2
     return _kernel("route", ["x", "w", "bias", "prm"], ["inds", "weights"], _ROUTE_SRC)(
-        inputs=[x, weight, bias, _f(route_scale)], template=[("T", x.dtype), ("D", D), ("E", E), ("K", k), ("PARTS", parts)],
+        inputs=[x, weight, bias, _f(route_scale)],
+        template=[("T", x.dtype), ("WT", weight.dtype), ("D", D), ("E", E), ("K", k), ("PARTS", parts)],
         grid=(M * E * parts, 1, 1), threadgroup=(E * parts, 1, 1), output_shapes=[(M, k), (M, k)],
         output_dtypes=[mx.uint32, _F32])
+
+
+def _qkv3_q8(xq, xk, xv, stack, n1: int, n2: int) -> mx.array:
+    w, sc, bi, _gs, _bits = stack
+    N, K = w.shape[0], xq.shape[-1]
+    nsg = 4
+    n_tg = (N + 4 * nsg - 1) // (4 * nsg)
+    return _kernel("qkv3_q8", ["xq", "xk", "xv", "w", "sc", "bi"], ["out"], _QKV3_Q8_SRC)(
+        inputs=[xq, xk, xv, w, sc, bi],
+        template=[("T", xq.dtype), ("ST", sc.dtype), ("K", K), ("N", N), ("N1", n1), ("N2", n2), ("NSG", nsg)],
+        grid=(n_tg * nsg * 32, 1, 1), threadgroup=(nsg * 32, 1, 1),
+        output_shapes=[(1, N)], output_dtypes=[xq.dtype])[0]
 
 
 def act(gate_up, gate_cap: float, up_cap: float):
@@ -806,11 +871,12 @@ class _Consts:
         self.attn_gates = self.mlp_gates = None
         if hasattr(layer, "q_message_gate"):
             def stack(gates):
-                return (mx.stack([g.down_proj.weight for g in gates]), mx.stack([f32(g.forget_gate_proj.weight) for g in gates]),
-                        mx.stack([f32(g.message_gate_proj.weight) for g in gates]))
+                return (mx.stack([g.down_proj.weight for g in gates]), mx.stack([g.forget_gate_proj.weight for g in gates]),
+                        mx.stack([g.message_gate_proj.weight for g in gates]))
             self.attn_gates = stack((layer.q_message_gate, layer.k_message_gate, layer.v_message_gate))
             self.mlp_gates = stack((layer.mlp_message_gate,))
-        self.router_w, self.router_b = f32(layer.mlp.gate.weight), f32(layer.mlp.gate.e_score_correction_bias)
+        w_dt = layer.input_layernorm.weight.dtype if layer.sliding else layer.q_input_layernorm.weight.dtype
+        self.router_w, self.router_b = layer.mlp.gate.weight.astype(w_dt), f32(layer.mlp.gate.e_score_correction_bias)
         self.sink_w = A.sink_proj.weight
         self.kdyn_w = self.vdyn_w = None
         if not layer.sliding:
@@ -882,20 +948,20 @@ class FusedText(ink.TextModel):
         got, visit = {}, [0]
 
         def run(first, layers, x, blocks, bank=None):
-            if bank is not None and bank[1].shape[0] == 1:
+            if bank is not None:
                 D = bank[1].shape[1]
                 msgs = mix(bank[1], bank[0], self.message_input.query.reshape(-1, D),
-                           shape=(len(layers), 1, 4, D))[0]
+                           shape=(bank[1].shape[0], len(layers) * 4, D))[0]
             else:
                 msgs = None
             for i, layer in enumerate(layers):
                 if layer.is_block_boundary and visit[0]:
                     mx.async_eval(x)
-                messages = None if bank is None else (msgs[i] if msgs is not None else mix(bank[1], bank[0], self.message_input.query[i])[0])
                 if taps is not None and visit[0] in taps.visits:
                     got[visit[0]] = x
                 visit[0] += 1
-                x, blocks = self._visit(layer, consts[first + i], x, blocks, next(caches), next(caches), messages, seq)
+                x, blocks = self._visit(layer, consts[first + i], x, blocks, next(caches), next(caches), msgs, seq,
+                                        msg_off=i * 4 if msgs is not None else 0)
             return x, blocks
 
         start = run(0, self.layers[: core.start], x, None)
@@ -913,7 +979,7 @@ class FusedText(ink.TextModel):
             taps.leave([got[v].reshape(h.shape).astype(h.dtype) for v in taps.visits[:-1]] + [out], cache, 2 * visit[0])
         return out
 
-    def _visit(self, layer, c: _Consts, x, blocks, kv, conv, messages, seq: bool = False):
+    def _visit(self, layer, c: _Consts, x, blocks, kv, conv, messages, seq: bool = False, msg_off: int = 0):
         """One visit of the rows ``x`` (M, D), a token of each text or (``seq``) one text's consecutive tokens: the
         output (M, D) and the block states after."""
         args, A = self.args, layer.self_attn
@@ -926,7 +992,7 @@ class FusedText(ink.TextModel):
         else:
             gated = messages is not None
             out, normed = mix(x, blocks, c.attn_query, norm_w=c.attn_norm, eps=args.rms_norm_eps, messages=messages,
-                              gates=c.attn_gates if gated else None, outputs=3 if gated else 0,
+                              gates=c.attn_gates if gated else None, moff=msg_off, outputs=3 if gated else 0,
                               shape=(M, D) if layer.sliding and not gated else None)
             xq, xk, xv = (out,) * 3 if out.ndim == 2 else (out[:, 0], out[:, 1], out[:, 2])
         tau = None
@@ -941,6 +1007,9 @@ class FusedText(ink.TextModel):
         if c.stack is not None and xk is xq and xv is xq:  # one input: every projection in one read
             w, sc, bi, gs, bits = c.stack
             q = r = k = v = gate = mx.quantized_matmul(xq, w, scales=sc, biases=bi, transpose=True, group_size=gs, bits=bits)
+            at, gate_at = (c.at[0], c.at[1], c.at[3], c.at[4]), c.at[2]
+        elif c.stack is not None and M == 1 and c.stack[3] == 64 and c.stack[4] == 8 and D % 64 == 0 and c.stack[0].shape[0] % 16 == 0:
+            q = r = k = v = gate = _qkv3_q8(xq, xk, xv, c.stack, c.at[3], c.at[4])
             at, gate_at = (c.at[0], c.at[1], c.at[3], c.at[4]), c.at[2]
         elif c.stack is not None:
             w, sc, bi, gs, bits = c.head
@@ -978,7 +1047,7 @@ class FusedText(ink.TextModel):
         gated = messages is not None
         mlp_in, _, resid, cs = mix(a, blocks, c.mlp_query, norm_w=c.mlp_norm, eps=args.rms_norm_eps,
                                    conv=(st[2], c.attn_taps, None if boundary else x), messages=messages,
-                                   gates=c.mlp_gates if gated else None, moff=3, shape=(M, 1, 1, D), seq=seq)
+                                   gates=c.mlp_gates if gated else None, moff=msg_off + 3, shape=(M, 1, 1, D), seq=seq)
         E = layer.mlp.experts
         inds, weights = route(mlp_in, c.router_w, c.router_b, layer.mlp.gate.top_k, layer.mlp.gate.route_scale)
         if _read_once(E) and M <= ONCE_MAX:
