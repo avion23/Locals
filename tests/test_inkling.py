@@ -1146,3 +1146,19 @@ def test_inplace_sliding_ring_update_and_rewind_across_wraparound(monkeypatch):
     extracted = [c.extract(0) if hasattr(c, "extract") else c for c in c_fused]
     tail = mx.array([[12, 34, 56, 78]], dtype=mx.int32)
     assert _close(ref(tail, cache=extracted), ref(tail, cache=c_ref))
+
+
+def test_quantized_sink_and_dynamic_conv_weights_match_reference():
+    """Models with quantized sink_proj and dynamic k/v conv weight_proj (e.g. 4-bit MLX quants) dequantize in _Consts."""
+    ref = _model(loop=False, seed=29, experts="", fused=False)
+    fused = _model(loop=False, seed=29, experts="", fused=False)
+    pred = lambda p, mod: isinstance(mod, nn.Linear) and p.endswith(("sink_proj", "weight_proj"))
+    nn.quantize(ref, group_size=64, bits=4, class_predicate=pred)
+    nn.quantize(fused, group_size=64, bits=4, class_predicate=pred)
+    mx.eval(ref.parameters(), fused.parameters())
+    assert inkling.fuse(fused) == TEXT["num_hidden_layers"]
+    toks = mx.random.randint(0, 120, (1, 14), key=mx.random.key(61))
+    c_r, c_f = ref.make_cache(), fused.make_cache()
+    assert _close(fused(toks[:, :10], cache=c_f), ref(toks[:, :10], cache=c_r))
+    for i in range(10, 14):
+        assert _close(fused(toks[:, i : i + 1], cache=c_f), ref(toks[:, i : i + 1], cache=c_r)), i

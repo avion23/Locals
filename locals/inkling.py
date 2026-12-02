@@ -1161,20 +1161,27 @@ class _Consts:
             self.v_taps = f32(A.v_sconv.conv1d.weight).reshape(-1, args.sconv_kernel_size)
         else:
             self.k_taps, self.v_taps = A.k_sconv.static_weight, A.v_sconv.static_weight
+        def _dense(m):
+            if "scales" in m:
+                return mx.dequantize(m.weight, m.scales, m.biases if "biases" in m else None,
+                                     group_size=m.group_size, bits=m.bits, mode=getattr(m, "mode", "affine"))
+            return m.weight
+
         self.attn_gates = self.mlp_gates = None
         if hasattr(layer, "q_message_gate"):
             def stack(gates):
-                gt = gates[0].down_proj.weight.dtype
-                return (mx.stack([g.down_proj.weight for g in gates]),
-                        mx.contiguous(mx.stack([g.forget_gate_proj.weight.astype(gt).T for g in gates])),
-                        mx.contiguous(mx.stack([g.message_gate_proj.weight.astype(gt).T for g in gates])))
+                ds = [_dense(g.down_proj) for g in gates]
+                gt = ds[0].dtype
+                return (mx.stack(ds),
+                        mx.contiguous(mx.stack([_dense(g.forget_gate_proj).astype(gt).T for g in gates])),
+                        mx.contiguous(mx.stack([_dense(g.message_gate_proj).astype(gt).T for g in gates])))
             self.attn_gates = stack((layer.q_message_gate, layer.k_message_gate, layer.v_message_gate))
             self.mlp_gates = stack((layer.mlp_message_gate,))
-        self.router_w, self.router_b = f32(layer.mlp.gate.weight), f32(layer.mlp.gate.e_score_correction_bias)
-        self.sink_w = A.sink_proj.weight
+        self.router_w, self.router_b = f32(_dense(layer.mlp.gate)), f32(layer.mlp.gate.e_score_correction_bias)
+        self.sink_w = _dense(A.sink_proj)
         self.kdyn_w = self.vdyn_w = None
         if not layer.sliding:
-            self.kdyn_w, self.vdyn_w = A.k_sconv.weight_proj.weight, A.v_sconv.weight_proj.weight
+            self.kdyn_w, self.vdyn_w = _dense(A.k_sconv.weight_proj), _dense(A.v_sconv.weight_proj)
         # the projections of the queries' input (queries, relative, gate), then keys and values, as one quantized
         # matrix: one read where there were five (a sliding layer's keys and values have the queries' input, but
         # for the loop's later passes). Each layer's own arrays become rows of it, so nothing is held twice
