@@ -195,6 +195,51 @@ _XMM_SCALAR_SRC = """
     }
 """
 
+# Fast M=1 merged 8-row NVFP4 scalar kernel (4 simdgroups/TG, reads x once per 8 rows).
+_XMM_M1_NVFP4_SRC = """
+    const uint s = thread_position_in_grid.y;
+    const int e = slot_e[s];
+    if (e < 0) return;
+    const ushort lane = thread_index_in_simdgroup;
+    const ushort sg = simdgroup_index_in_threadgroup;
+    constexpr int WROW = IN / 8;
+    constexpr int GROW = IN / 16;
+    const int row0 = (int(threadgroup_position_in_grid.x) * NSG + int(sg)) * 8;
+    if (row0 >= OUT) return;
+    const int p0 = slot_p[s];
+    const device T* xp0 = x + size_t(XPAIR ? p0 : p0 / K) * IN + lane * 8;
+    const device uint* wp = w + (size_t(e) * OUT + row0) * WROW + lane;
+    const device uint8_t* sp = sc + (size_t(e) * OUT + row0) * GROW + lane / 2;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int k = 0; k + int(lane) * 8 < IN; k += 256) {
+        float4 xa, xb;
+        load8<T>(xp0 + k, xa, xb);
+        UNROLL for (int r = 0; r < 8; r++) {
+            const uint pack = wp[size_t(r) * WROW];
+            const float scale = e4m3_(sp[size_t(r) * GROW]);
+            const float2 w04 = fp4x2_(pack), w15 = fp4x2_(pack >> 4), w26 = fp4x2_(pack >> 8), w37 = fp4x2_(pack >> 12);
+            const float4 wa = float4(w04.x, w15.x, w26.x, w37.x), wb = float4(w04.y, w15.y, w26.y, w37.y);
+            acc[r] = fma(scale, dot(wa, xa) + dot(wb, xb), acc[r]);
+        }
+        wp += 32;
+        sp += 16;
+    }
+    const float g = gs[e] * (16384.0f / 2688.0f);
+    float v[8];
+    UNROLL for (int r = 0; r < 8; r++) v[r] = simd_sum(acc[r]) * g;
+    if (lane == 0) {
+        if (ACT) {
+            UNROLL for (int h = 0; h < 4; h++) {
+                const float gt = float(T(v[2 * h])), up = float(T(v[2 * h + 1]));
+                y[size_t(p0) * (OUT / 2) + row0 / 2 + h] =
+                    T(metal::precise::tanh(gt / prm[0]) * prm[0] * sigmoid_(gt) * metal::precise::tanh(up / prm[1]) * prm[1]);
+            }
+        } else {
+            UNROLL for (int r = 0; r < 8; r++) y[size_t(p0) * OUT + row0 + r] = T(v[r]);
+        }
+    }
+"""
+
 # Hybrid NVFP4 kernel for M >= 2: uniform branch on m = slot_n[s].
 # m == 1 uses merged 8-row scalar path (loads x once); m >= 2 uses register-only simdgroup_matrix<half, 8, 8> MMA.
 _XMM_HYBRID_NVFP4_SRC = """
@@ -616,6 +661,15 @@ def xmm(lin, x: mx.array, table, pairs: int, k: int, per_pair: bool, caps: Optio
             inputs=[lin.weight, lin.scales, lin.global_scale, x, slot_e, slot_n, slot_p, prm],
             template=[("T", x.dtype), ("IN", IN), ("OUT", OUT), ("M", M), ("K", k),
                       ("XPAIR", per_pair), ("ACT", act), ("NSG", nsg), ("TN", tn)],
+            grid=(n_tg * nsg * 32, slot_e.shape[0], 1), threadgroup=(nsg * 32, 1, 1),
+            output_shapes=out_shape, output_dtypes=[x.dtype])[0]
+    if x.dtype != mx.float32 and M == 1 and IN % 128 == 0 and OUT % 32 == 0:
+        nsg = 4
+        n_tg = (OUT + 8 * nsg - 1) // (8 * nsg)
+        return _kernel("xmm_m1_nvfp4", ["w", "sc", "gs", "x", "slot_e", "slot_p", "prm"], ["y"], _XMM_M1_NVFP4_SRC)(
+            inputs=[lin.weight, lin.scales, lin.global_scale, x, slot_e, slot_p.reshape(-1), prm],
+            template=[("T", x.dtype), ("IN", IN), ("OUT", OUT), ("K", k),
+                      ("XPAIR", per_pair), ("ACT", act), ("NSG", nsg)],
             grid=(n_tg * nsg * 32, slot_e.shape[0], 1), threadgroup=(nsg * 32, 1, 1),
             output_shapes=out_shape, output_dtypes=[x.dtype])[0]
 
