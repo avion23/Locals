@@ -124,7 +124,7 @@ _MARKOV_STEP_SRC = """
         const float dot = simd_sum(part);
         if (lid == 0) {
             const float z = float(base_row[v]) + float(fold_bias[v]) + dot;
-            const float lv = scap > 0.0f ? scap * metal::fast::tanh(z / scap) : z;
+            const float lv = scap > 0.0f ? scap * metal::fast::tanh(clamp(z / scap, -10.0f, 10.0f)) : z;
             if (sum_e == 0.0f || z > best_z || (z == best_z && v < best_v)) {
                 best_z = z;
                 best_v = v;
@@ -243,7 +243,7 @@ _MARKOV_STEP_Q8_FAST_SRC = """
                 part += simd_shuffle_xor(part, 1);
                 if (sub == 0) {
                     const float z = float(base_row[v]) + float(fold_bias[v]) + part;
-                    const float lv = scap > 0.0f ? scap * metal::fast::tanh(z / scap) : z;
+                    const float lv = scap > 0.0f ? scap * metal::fast::tanh(clamp(z / scap, -10.0f, 10.0f)) : z;
                     if (sum_e == 0.0f || z > best_z || (z == best_z && v < best_v)) { best_z = z; best_v = v; }
                     if (sum_e == 0.0f) { best_m = lv; sum_e = 1.0f; }
                     else if (lv > best_m) { sum_e = fma(sum_e, metal::precise::exp(best_m - lv), 1.0f); best_m = lv; }

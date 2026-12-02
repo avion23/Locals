@@ -320,7 +320,7 @@ _MIX_PREP_SRC = """
 
 _GATE_DOWN_SRC = """
     constexpr int D2 = 2 * D;
-    constexpr int D2_4 = D2 / 4;
+    constexpr int D4 = D / 4;
     const uint idx = threadgroup_position_in_grid.x;
     const uint mb = threadgroup_position_in_grid.y;
     const uint lane = thread_index_in_simdgroup;
@@ -331,9 +331,10 @@ _GATE_DOWN_SRC = """
     if constexpr (SINGLE) {
         const auto xp = on_mn + size_t(j) * D2;
         float a0 = 0.0f;
-        for (int i = int(lane); i < D2_4; i += 32) {
+        for (int i = int(lane); i < D4; i += 32) {
             const int d = i * 4;
-            a0 += dot(load_f4_(wp + d), load_f4_(xp + d));
+            a0 += dot(load_f4_(wp + d), load_f4_(xp + d))
+                + dot(load_f4_(wp + D + d), load_f4_(xp + D + d));
         }
         a0 = simd_sum(a0);
         if (lane == 0) low[size_t(j) * RANK + r] = float(GT(a0));
@@ -343,11 +344,12 @@ _GATE_DOWN_SRC = """
         const auto xp0 = on_mn + (size_t(m0) * QO + j) * D2;
         const auto xp1 = on_mn + (size_t(m1) * QO + j) * D2;
         float a0 = 0.0f, a1 = 0.0f;
-        for (int i = int(lane); i < D2_4; i += 32) {
+        for (int i = int(lane); i < D4; i += 32) {
             const int d = i * 4;
-            const float4 wv = load_f4_(wp + d);
-            a0 += dot(wv, load_f4_(xp0 + d));
-            a1 += dot(wv, load_f4_(xp1 + d));
+            const float4 w0 = load_f4_(wp + d);
+            const float4 w1 = load_f4_(wp + D + d);
+            a0 += dot(w0, load_f4_(xp0 + d)) + dot(w1, load_f4_(xp0 + D + d));
+            a1 += dot(w0, load_f4_(xp1 + d)) + dot(w1, load_f4_(xp1 + D + d));
         }
         a0 = simd_sum(a0);
         a1 = simd_sum(a1);
