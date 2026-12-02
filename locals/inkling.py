@@ -40,6 +40,7 @@ SEQ_MAX = 32  # tokens of one text a pass takes in kernels (a forced span, a dra
 
 # Sums over a threadgroup: each lane's value summed over its simdgroup, the simdgroups' sums added by every thread.
 _HEADER = """
+#define UNROLL _Pragma("clang loop unroll(full)")
 #define REDUCE(n, vals, tots) \\
     threadgroup_barrier(mem_flags::mem_threadgroup); \\
     for (int i_ = 0; i_ < (n); i_++) { const float s_ = simd_sum((vals)[i_]); if (lane == 0) buf[i_][sg] = s_; } \\
@@ -71,7 +72,7 @@ template <typename T> inline float4 load_f4_(const constant T* p) {
 # one before: a kernel whose threads loop 2000 times costs 70 us however little it computes. So the work is spread
 # over a threadgroup of 1024 (the most there is), a few hundred iterations a thread at most.
 
-_MIX_SRC = """
+_MIX_HEAD = """
     constexpr int NS = TG / 32;
     constexpr int DPT = (D + TG - 1) / TG;
     constexpr int NSRC = K + 1;
@@ -83,7 +84,7 @@ _MIX_SRC = """
     const int M = x_shape[0];
     const float eps = prm[0];
     const int moff_rt = int(prm[1]);
-    const int jq = Q == 1 ? 0 : j;
+    const int jq = Q == 1 ? 0 : int(j);
     threadgroup float buf[NRED][NS];
     threadgroup float red[NRED];
 
@@ -94,10 +95,10 @@ _MIX_SRC = """
         float val = 0.0f;
         if (d < D) {
             val = float(x[size_t(row) * D + d]);
-            if (CONV) {
+            if constexpr (CONV) {
                 const size_t so = size_t(row) * 3 * D + d, to = size_t(d) * 4;
                 float s0, s1, s2;
-                if (SEQ) {  // rows are one text's tokens: a token's earlier inputs are the rows before it
+                if constexpr (SEQ) {  // rows are one text's tokens: a token's earlier inputs are the rows before it
                     const int r = int(row);
                     s0 = r >= 3 ? float(x[size_t(r - 3) * D + d]) : state[size_t(r) * D + d];
                     s1 = r >= 2 ? float(x[size_t(r - 2) * D + d]) : state[size_t(r + 1) * D + d];
@@ -139,14 +140,17 @@ _MIX_SRC = """
     float mw = -INFINITY, zw = 0.0f;
     for (int i = 0; i < NSRC; i++) mw = max(mw, w[i] * sc);
     for (int i = 0; i < NSRC; i++) { w[i] = metal::precise::exp(w[i] * sc - mw); zw += w[i]; }
+    for (int i = 0; i < NSRC; i++) w[i] /= zw;
     float o[DPT];
     for (int c = 0; c < DPT; c++) {
         const int d = tid + c * TG;
         float s = 0.0f;
-        if (d < D) for (int i = 0; i < NSRC; i++) s += w[i] / zw * (i < K ? blocks[(size_t(i) * M + row) * D + d] : v[c]);
+        if (d < D) for (int i = 0; i < NSRC; i++) s += w[i] * (i < K ? blocks[(size_t(i) * M + row) * D + d] : v[c]);
         o[c] = s;
     }
+"""
 
+_MIX_SRC = _MIX_HEAD + """
     // the loop's gate: some of the state forgotten, some of the pass before's message added
     if constexpr (GATE) {
         constexpr int D4 = D / 4;
@@ -196,7 +200,7 @@ _MIX_SRC = """
         }
     }
 
-    if (NORM) {
+    if constexpr (NORM) {
         float n2[1], nt[1];
         n2[0] = 0.0f;
         for (int c = 0; c < DPT; c++) n2[0] += o[c] * o[c];
@@ -214,79 +218,11 @@ _MIX_SRC = """
     }
 """
 
-_MIX_PREP_SRC = """
-    constexpr int NS = TG / 32;
-    constexpr int DPT = (D + TG - 1) / TG;
-    constexpr int NSRC = K + 1;
-    const uint j = threadgroup_position_in_grid.x;
-    const uint row = threadgroup_position_in_grid.y;
-    const uint tid = thread_position_in_threadgroup.x;
-    const uint lane = thread_index_in_simdgroup;
-    const uint sg = simdgroup_index_in_threadgroup;
-    const int M = x_shape[0];
-    const int moff_rt = int(prm[1]);
-    threadgroup float buf[NRED][NS];
-    threadgroup float red[NRED];
-
-    float v[DPT];
+_MIX_PREP_SRC = _MIX_HEAD + """
     for (int c = 0; c < DPT; c++) {
         const int d = tid + c * TG;
-        float val = 0.0f;
-        if (d < D) {
-            val = float(x[size_t(row) * D + d]);
-            if constexpr (CONV) {
-                const size_t so = size_t(row) * 3 * D + d, to = size_t(d) * 4;
-                float s0, s1, s2;
-                if constexpr (SEQ) {
-                    const int r = int(row);
-                    s0 = r >= 3 ? float(x[size_t(r - 3) * D + d]) : state[size_t(r) * D + d];
-                    s1 = r >= 2 ? float(x[size_t(r - 2) * D + d]) : state[size_t(r + 1) * D + d];
-                    s2 = r >= 1 ? float(x[size_t(r - 1) * D + d]) : state[size_t(r + 2) * D + d];
-                } else {
-                    s0 = state[so]; s1 = state[so + D]; s2 = state[so + 2 * D];
-                }
-                float h = (taps[to] * s0 + taps[to + 1] * s1 + taps[to + 2] * s2 + taps[to + 3] * val + val) * 0.4472135955f;
-                h = float(T(h));
-                new_state[so] = s1; new_state[so + D] = s2; new_state[so + 2 * D] = val;
-                val = ADD ? float(res[size_t(row) * D + d]) + h : h;
-                resid[size_t(row) * D + d] = val;
-            }
-        }
-        v[c] = val;
+        if (d < D) o_out[(size_t(row) * Q + j) * D + d] = o[c];
     }
-    float one[1], tot1[1];
-    one[0] = 0.0f;
-    for (int c = 0; c < DPT; c++) one[0] += v[c] * v[c];
-    REDUCE2(1, one, tot1)
-    const float inv = metal::precise::rsqrt(tot1[0] / D + 1e-6f);
-    for (int c = 0; c < DPT; c++) {
-        const int d = tid + c * TG;
-        v[c] *= inv;
-        if (d < D && j == 0) partial[size_t(row) * D + d] = v[c];
-    }
-
-    float acc[NSRC], w[NSRC];
-    for (int i = 0; i < NSRC; i++) acc[i] = 0.0f;
-    for (int c = 0; c < DPT; c++) {
-        const int d = tid + c * TG;
-        if (d >= D) continue;
-        const float qv = queries[size_t(j) * D + d];
-        for (int i = 0; i < NSRC; i++) acc[i] += (i < K ? blocks[(size_t(i) * M + row) * D + d] : v[c]) * qv;
-    }
-    REDUCE2(NSRC, acc, w)
-    const float sc = metal::precise::rsqrt(float(D));
-    float mw = -INFINITY, zw = 0.0f;
-    for (int i = 0; i < NSRC; i++) mw = max(mw, w[i] * sc);
-    for (int i = 0; i < NSRC; i++) { w[i] = metal::precise::exp(w[i] * sc - mw); zw += w[i]; }
-    float o[DPT];
-    for (int c = 0; c < DPT; c++) {
-        const int d = tid + c * TG;
-        float s = 0.0f;
-        if (d < D) for (int i = 0; i < NSRC; i++) s += w[i] / zw * (i < K ? blocks[(size_t(i) * M + row) * D + d] : v[c]);
-        o[c] = s;
-        if (d < D) o_out[(size_t(row) * Q + j) * D + d] = s;
-    }
-
     constexpr int NM = (Q == 1) ? QO : 1;
     float rv[NM + 1], rt[NM + 1];
     rv[0] = 0.0f;
@@ -327,36 +263,23 @@ _GATE_DOWN_SRC = """
     const int j = int(idx) / RANK;
     const int r = int(idx) % RANK;
     const int M = on_mn_shape[0];
+    const int m0 = int(mb) * NB;
     const auto wp = down + size_t(idx) * D2;
-    if constexpr (SINGLE) {
-        const auto xp = on_mn + size_t(j) * D2;
-        float a0 = 0.0f;
-        for (int i = int(lane); i < D4; i += 32) {
-            const int d = i * 4;
-            a0 += dot(load_f4_(wp + d), load_f4_(xp + d))
-                + dot(load_f4_(wp + D + d), load_f4_(xp + D + d));
+    float a[NB];
+    UNROLL for (int b = 0; b < NB; b++) a[b] = 0.0f;
+    for (int i = int(lane); i < D4; i += 32) {
+        const int d = i * 4;
+        const float4 w0 = load_f4_(wp + d);
+        const float4 w1 = load_f4_(wp + D + d);
+        UNROLL for (int b = 0; b < NB; b++) {
+            const int mb_i = min(m0 + b, M - 1);
+            const auto xp = on_mn + (size_t(mb_i) * QO + j) * D2;
+            a[b] += dot(w0, load_f4_(xp + d)) + dot(w1, load_f4_(xp + D + d));
         }
-        a0 = simd_sum(a0);
-        if (lane == 0) low[size_t(j) * RANK + r] = float(GT(a0));
-    } else {
-        const int m0 = int(mb) * 2;
-        const int m1 = min(m0 + 1, M - 1);
-        const auto xp0 = on_mn + (size_t(m0) * QO + j) * D2;
-        const auto xp1 = on_mn + (size_t(m1) * QO + j) * D2;
-        float a0 = 0.0f, a1 = 0.0f;
-        for (int i = int(lane); i < D4; i += 32) {
-            const int d = i * 4;
-            const float4 w0 = load_f4_(wp + d);
-            const float4 w1 = load_f4_(wp + D + d);
-            a0 += dot(w0, load_f4_(xp0 + d)) + dot(w1, load_f4_(xp0 + D + d));
-            a1 += dot(w0, load_f4_(xp1 + d)) + dot(w1, load_f4_(xp1 + D + d));
-        }
-        a0 = simd_sum(a0);
-        a1 = simd_sum(a1);
-        if (lane == 0) {
-            low[(size_t(m0) * QO + j) * RANK + r] = float(GT(a0));
-            if (m0 + 1 < M) low[(size_t(m0 + 1) * QO + j) * RANK + r] = float(GT(a1));
-        }
+    }
+    UNROLL for (int b = 0; b < NB; b++) {
+        const float s = simd_sum(a[b]);
+        if (lane == 0 && m0 + b < M) low[(size_t(m0 + b) * QO + j) * RANK + r] = float(GT(s));
     }
 """
 
@@ -369,79 +292,50 @@ _GATE_UP_SRC = """
     const uint sg = simdgroup_index_in_threadgroup;
     const int d = int(tile * TG + tid);
     const int M = o_in_shape[0];
+    const int m0 = int(mb) * NB;
     const int moff_rt = int(prm[1]);
     const int jq = Q == 1 ? 0 : int(j);
     constexpr int NS = TG / 32;
-    if constexpr (SINGLE) {
-        threadgroup float low_s[RANK];
-        for (int r = int(tid); r < RANK; r += TG) low_s[r] = low[size_t(j) * RANK + r];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sq = 0.0f;
-        if (d < D) {
-            const size_t jbase = size_t(j) * RANK * D + d;
-            float f = 0.0f, gn = 0.0f;
-            for (int k = 0; k < RANK; k++) {
-                const float lk = low_s[k];
-                const size_t idx = jbase + size_t(k) * D;
-                f = fma(float(forget[idx]), lk, f);
-                gn = fma(float(gain[idx]), lk, gn);
-            }
-            const float ov = o_in[size_t(jq) * D + d];
-            const float mv = messages[size_t(moff_rt + j) * D + d];
-            const float go = (1.0f - metal::precise::tanh(f)) * ov + metal::precise::tanh(gn) * mv;
-            go_out[size_t(j) * D + d] = go;
-            sq = go * go;
-        }
-        threadgroup float sbuf[NS];
-        const float ss = simd_sum(sq);
-        if (lane == 0) sbuf[sg] = ss;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0 && lane == 0) {
-            float tot = 0.0f;
-            for (int g = 0; g < NS; g++) tot += sbuf[g];
-            part_sq[size_t(j) * NTILES + tile] = tot;
-        }
-    } else {
-        const int m0 = int(mb) * 2;
-        const int m1 = min(m0 + 1, M - 1);
-        threadgroup float low0[RANK], low1[RANK];
-        for (int r = int(tid); r < RANK; r += TG) {
-            low0[r] = low[(size_t(m0) * QO + j) * RANK + r];
-            low1[r] = low[(size_t(m1) * QO + j) * RANK + r];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sq0 = 0.0f, sq1 = 0.0f;
-        if (d < D) {
-            const size_t jbase = size_t(j) * RANK * D + d;
-            float f0 = 0.0f, gn0 = 0.0f, f1 = 0.0f, gn1 = 0.0f;
-            for (int k = 0; k < RANK; k++) {
-                const size_t idx = jbase + size_t(k) * D;
-                const float fw = float(forget[idx]), gw = float(gain[idx]);
-                const float lk0 = low0[k], lk1 = low1[k];
-                f0 = fma(fw, lk0, f0); gn0 = fma(gw, lk0, gn0);
-                f1 = fma(fw, lk1, f1); gn1 = fma(gw, lk1, gn1);
-            }
-            const float go0 = (1.0f - metal::precise::tanh(f0)) * o_in[(size_t(m0) * Q + jq) * D + d]
-                            + metal::precise::tanh(gn0) * messages[(size_t(m0) * MSTRIDE + moff_rt + j) * D + d];
-            go_out[(size_t(m0) * QO + j) * D + d] = go0;
-            sq0 = go0 * go0;
-            if (m0 + 1 < M) {
-                const float go1 = (1.0f - metal::precise::tanh(f1)) * o_in[(size_t(m1) * Q + jq) * D + d]
-                                + metal::precise::tanh(gn1) * messages[(size_t(m1) * MSTRIDE + moff_rt + j) * D + d];
-                go_out[(size_t(m1) * QO + j) * D + d] = go1;
-                sq1 = go1 * go1;
+    threadgroup float low_s[NB][RANK];
+    for (int r = int(tid); r < RANK; r += TG) {
+        UNROLL for (int b = 0; b < NB; b++) low_s[b][r] = low[(size_t(min(m0 + b, M - 1)) * QO + j) * RANK + r];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sq[NB];
+    UNROLL for (int b = 0; b < NB; b++) sq[b] = 0.0f;
+    if (d < D) {
+        const size_t jbase = size_t(j) * RANK * D + d;
+        float f[NB], gn[NB];
+        UNROLL for (int b = 0; b < NB; b++) { f[b] = 0.0f; gn[b] = 0.0f; }
+        for (int k = 0; k < RANK; k++) {
+            const size_t idx = jbase + size_t(k) * D;
+            const float fw = float(forget[idx]), gw = float(gain[idx]);
+            UNROLL for (int b = 0; b < NB; b++) {
+                const float lk = low_s[b][k];
+                f[b] = fma(fw, lk, f[b]);
+                gn[b] = fma(gw, lk, gn[b]);
             }
         }
-        threadgroup float sbuf[2][NS];
-        const float ss0 = simd_sum(sq0), ss1 = simd_sum(sq1);
-        if (lane == 0) { sbuf[0][sg] = ss0; sbuf[1][sg] = ss1; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0 && lane < 2) {
-            float tot = 0.0f;
-            for (int g = 0; g < NS; g++) tot += sbuf[lane][g];
-            if (lane == 0) part_sq[(size_t(m0) * QO + j) * NTILES + tile] = tot;
-            else if (m0 + 1 < M) part_sq[(size_t(m1) * QO + j) * NTILES + tile] = tot;
+        UNROLL for (int b = 0; b < NB; b++) {
+            if (m0 + b < M) {
+                const int mi = m0 + b;
+                const float go = (1.0f - metal::precise::tanh(f[b])) * o_in[(size_t(mi) * Q + jq) * D + d]
+                               + metal::precise::tanh(gn[b]) * messages[(size_t(mi) * MSTRIDE + moff_rt + j) * D + d];
+                go_out[(size_t(mi) * QO + j) * D + d] = go;
+                sq[b] = go * go;
+            }
         }
+    }
+    threadgroup float sbuf[NB][NS];
+    UNROLL for (int b = 0; b < NB; b++) {
+        const float ss = simd_sum(sq[b]);
+        if (lane == 0) sbuf[b][sg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && int(lane) < NB) {
+        float tot = 0.0f;
+        for (int g = 0; g < NS; g++) tot += sbuf[lane][g];
+        if (m0 + int(lane) < M) part_sq[(size_t(m0 + int(lane)) * QO + j) * NTILES + tile] = tot;
     }
 """
 
@@ -885,13 +779,14 @@ _ATTEND_SEQ_S1_SRC = """
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    simdgroup_matrix<half, 8, 8> qm[16];
-    UNROLL for (int b = 0; b < 16; b++) {
+    constexpr int NB = HD / 8;
+    simdgroup_matrix<half, 8, 8> qm[NB];
+    UNROLL for (int b = 0; b < NB; b++) {
         simdgroup_load(qm[b], &qtmp[g][0][b * 8], HD);
     }
 
-    simdgroup_matrix<float, 8, 8> om[16];
-    UNROLL for (int b = 0; b < 16; b++) om[b] = simdgroup_matrix<float, 8, 8>(0);
+    simdgroup_matrix<float, 8, 8> om[NB];
+    UNROLL for (int b = 0; b < NB; b++) om[b] = simdgroup_matrix<float, 8, 8>(0);
 
     threadgroup half kt[8][HD];
     threadgroup half vt[8][HD];
@@ -930,7 +825,7 @@ _ATTEND_SEQ_S1_SRC = """
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         simdgroup_matrix<float, 8, 8> sc_mat(0);
-        UNROLL for (int b = 0; b < 16; b++) {
+        UNROLL for (int b = 0; b < NB; b++) {
             simdgroup_matrix<half, 8, 8> km;
             simdgroup_load(km, &kt[0][b * 8], HD, ulong2(0, 0), true);
             simdgroup_multiply_accumulate(sc_mat, qm[b], km, sc_mat);
@@ -973,13 +868,13 @@ _ATTEND_SEQ_S1_SRC = """
         simdgroup_barrier(mem_flags::mem_threadgroup);
 
         const float af = row_alpha[g][fm];
-        UNROLL for (int b = 0; b < 16; b++) {
+        UNROLL for (int b = 0; b < NB; b++) {
             om[b].thread_elements()[0] *= af;
             om[b].thread_elements()[1] *= af;
         }
         simdgroup_matrix<half, 8, 8> pmat;
         simdgroup_load(pmat, &pm[g][0][0], 8);
-        UNROLL for (int b = 0; b < 16; b++) {
+        UNROLL for (int b = 0; b < NB; b++) {
             simdgroup_matrix<half, 8, 8> vm;
             simdgroup_load(vm, &vt[0][b * 8], HD);
             simdgroup_multiply_accumulate(om[b], pmat, vm, om[b]);
@@ -990,7 +885,7 @@ _ATTEND_SEQ_S1_SRC = """
     const short fn = (qid & 2) * 2 + (lane % 2) * 2;
     if (int(fm) < M) {
         const size_t obase = (size_t(sp * M + fm) * HQ + h_abs) * HD;
-        UNROLL for (int b = 0; b < 16; b++) {
+        UNROLL for (int b = 0; b < NB; b++) {
             const auto ev = om[b].thread_elements();
             part_o[obase + b * 8 + fn] = ev[0];
             part_o[obase + b * 8 + fn + 1] = ev[1];
@@ -1113,12 +1008,12 @@ def mix(x: mx.array, blocks: mx.array, queries: mx.array, *, norm_w: Optional[mx
             output_shapes=[(M, Q, D), (M, QO, 2 * D), (M, D), (M, D) if conv is not None else (1,),
                            (M, 3, D) if conv is not None else (1,)],
             output_dtypes=[_F32, down.dtype, _F32, _F32, _F32])
-        single = M == 1
-        nb = 1 if single else (M + 1) // 2
+        nb_row = 1 if M == 1 else 2
+        nb_grid = (M + nb_row - 1) // nb_row
         low = _kernel("gate_down", ["on_mn", "down"], ["low"], _GATE_DOWN_SRC)(
             inputs=[on_mn, down],
-            template=[("GT", down.dtype), ("D", D), ("QO", QO), ("RANK", rank), ("SINGLE", single)],
-            grid=(QO * rank * 32, nb, 1), threadgroup=(32, 1, 1),
+            template=[("GT", down.dtype), ("D", D), ("QO", QO), ("RANK", rank), ("NB", nb_row)],
+            grid=(QO * rank * 32, nb_grid, 1), threadgroup=(32, 1, 1),
             output_shapes=[(M, QO, rank)], output_dtypes=[_F32])[0]
         tg_up = 64
         ntiles = (D + tg_up - 1) // tg_up
@@ -1126,8 +1021,8 @@ def mix(x: mx.array, blocks: mx.array, queries: mx.array, *, norm_w: Optional[mx
                                   ["go_out", "part_sq"], _GATE_UP_SRC)(
             inputs=[o_out, messages, low, forget, gain, prm],
             template=[("D", D), ("Q", Q), ("QO", QO), ("RANK", rank), ("MSTRIDE", mstride),
-                      ("TG", tg_up), ("NTILES", ntiles), ("SINGLE", single)],
-            grid=(ntiles * tg_up, QO, nb), threadgroup=(tg_up, 1, 1),
+                      ("TG", tg_up), ("NTILES", ntiles), ("NB", nb_row)],
+            grid=(ntiles * tg_up, QO, nb_grid), threadgroup=(tg_up, 1, 1),
             output_shapes=[(M, QO, D), (M, QO, ntiles)], output_dtypes=[_F32, _F32])
         out = _kernel("gate_norm", ["go_in", "part_sq", "norm_w", "prm"], ["out"], _GATE_NORM_SRC)(
             inputs=[go_out, part_sq, norm_w, prm],
@@ -1207,41 +1102,8 @@ def attend(q, keys, values, bias, sinks, gate, idx: int, counts, scale: float, g
         grid=(keys.shape[1] * TG, M, 1), threadgroup=(TG, 1, 1), output_shapes=[(M, heads * hd)], output_dtypes=[T])[0]
 
 
-_MMA_PROBE_SRC = """
-    const uint lane = thread_index_in_simdgroup;
-    threadgroup float buf[64];
-    if (lane < 32) { buf[lane] = float(lane); buf[lane + 32] = float(lane + 32); }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-    simdgroup_matrix<float, 8, 8> m;
-    simdgroup_load(m, buf, 8);
-    const short qid = lane / 4;
-    const short fm = (qid & 4) + ((lane / 2) % 4);
-    const short fn = (qid & 2) * 2 + (lane % 2) * 2;
-    const auto ev = m.thread_elements();
-    out[fm * 8 + fn] = ev[0];
-    out[fm * 8 + fn + 1] = ev[1];
-"""
-
-_MMA_LAYOUT_OK: Optional[bool] = None
+_mma_layout_ok = once.mma_layout_ok
 _GPU_TIER_TGS: Optional[int] = None
-
-
-def _mma_layout_ok() -> bool:
-    """One-time runtime probe verifying this Metal GPU's simdgroup_matrix<float, 8, 8> thread_elements() lane map."""
-    global _MMA_LAYOUT_OK
-    if _MMA_LAYOUT_OK is None:
-        if not mx.metal.is_available():
-            _MMA_LAYOUT_OK = False
-        else:
-            try:
-                got = _kernel("mma_probe", ["dummy"], ["out"], _MMA_PROBE_SRC, True, _MMA_HEADER)(
-                    inputs=[_zero(_F32)], grid=(32, 1, 1), threadgroup=(32, 1, 1),
-                    output_shapes=[(64,)], output_dtypes=[_F32])[0]
-                mx.eval(got)
-                _MMA_LAYOUT_OK = got.tolist() == [float(i) for i in range(64)]
-            except Exception:  # noqa: BLE001
-                _MMA_LAYOUT_OK = False
-    return _MMA_LAYOUT_OK
 
 
 def _mma_nsplit(eff: int, kv_heads: int) -> int:
@@ -1264,14 +1126,16 @@ def attend_seq_mma(q, keys, values, bias, sinks, gate, idx: int, counts, scale: 
     Reads each key/value tile once for all M queries and all G query heads per KV head via simdgroup_matrix MMA."""
     M, heads, hd = q.shape
     kv_heads, S = keys.shape[1], keys.shape[2]
+    assert hd == 128 and heads % kv_heads == 0, f"attend_seq_mma requires hd==128 and heads%kv_heads==0 (got hd={hd}, heads={heads}, kv_heads={kv_heads})"
     G = heads // kv_heads
+    assert 1 <= G <= 4, f"attend_seq_mma requires 1 <= G <= 4 for 32 KB tgmem budget (got G={G})"
     T = q.dtype
     eff = S if window_size == 0 else min(S, window_size + M - 1)
     nsplit = _mma_nsplit(eff, kv_heads)
     po, pm, pl = _kernel("attend_seq_s1", ["q", "keys", "values", "bias", "meta", "counts", "prm"],
                          ["part_o", "part_m", "part_l"], _ATTEND_SEQ_S1_SRC, False, _MMA_HEADER)(
         inputs=[q, keys, values, bias, _small(mx.int32, (idx,)), counts, _f(scale)],
-        template=[("T", T), ("HQ", heads), ("HKV", kv_heads), ("G", G), ("HD", hd), ("R", bias.shape[-1]),
+        template=[("T", T), ("HQ", heads), ("G", G), ("HD", hd), ("R", bias.shape[-1]),
                   ("WINDOW", window_size), ("NSPLIT", nsplit)],
         grid=(kv_heads * nsplit * G * 32, 1, 1), threadgroup=(G * 32, 1, 1),
         output_shapes=[(nsplit * M, heads * hd), (nsplit * M, heads), (nsplit * M, heads)],
