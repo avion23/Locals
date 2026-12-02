@@ -1180,6 +1180,7 @@ _SOFT_SRC = """
 
 
 PAST = os.environ.get("LOCALS_INKLING_PAST", "1") != "0"  # (0: the reference's pass, as before attend_past)
+ATTEND_MMA = os.environ.get("LOCALS_INKLING_ATTEND_MMA", "1") != "0"  # (0: disable attend_seq_mma)
 PAST_MAX = 16  # tokens of a pass attend_past takes: its time grows with the queries, the reference's pass's hardly
 PAST_QUERIES = 4  # queries a call of MLX's attention: what its one-query kernel takes, the one a step already uses
 
@@ -1560,7 +1561,7 @@ class FusedText(ink.TextModel):
         else:
             keys, values = kv.update_and_fetch(ko, vo)
         S = keys.shape[2]
-        use_seq_mma = (seq and 2 <= M <= 8 and S >= M and qo.shape[-1] == 128
+        use_seq_mma = (ATTEND_MMA and seq and 2 <= M <= 8 and S >= M and qo.shape[-1] == 128
                        and qo.dtype in (mx.bfloat16, mx.float16)
                        and A.n_heads % A.n_kv_heads == 0 and 1 <= A.n_heads // A.n_kv_heads <= 4
                        and _mma_layout_ok())
