@@ -37,6 +37,15 @@ _MARKOV_STEP_SRC = """
     const uint tg = threadgroup_position_in_grid.x;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lid = thread_index_in_simdgroup;
+    if (cum_in[0] <= prm[1]) {
+        if (sg == 0 && lid == 0) {
+            pz[tg] = -1e30f;
+            pm[tg] = -1e30f;
+            pv[tg] = 0;
+            ps[tg] = 0.0f;
+        }
+        return;
+    }
     const int V = w_shape[0];
     const float scap = prm[0];
     constexpr int GROW = K / 64;
@@ -225,13 +234,23 @@ _MARKOV_REDUCE_SRC = """
                 fs += si * metal::precise::exp(mi - fm);
             }
         }
-        tok[0] = fv;
-        prob[0] = 1.0f / fs;
+        if (fs == 0.0f) {
+            tok[0] = 0;
+            prob[0] = 0.0f;
+            cum_out[0] = 0.0f;
+        } else {
+            const float p = 1.0f / fs;
+            const float nc = cum_in[0] * p;
+            tok[0] = fv;
+            prob[0] = p;
+            cum_out[0] = (p <= prm[2] || nc <= prm[1]) ? 0.0f : nc;
+        }
     }
 """
 
 _MARKOV_KERNELS: dict = {}
-_SCAP_CACHE: dict = {}
+_PRM_CACHE: dict = {}
+_ONE_F32 = None
 
 
 def _markov_kernel(name: str, inputs: list, outputs: list, src: str):
@@ -246,18 +265,25 @@ def _markov_kernel(name: str, inputs: list, outputs: list, src: str):
     return _MARKOV_KERNELS[name]
 
 
+def _markov_prm(softcap: float, min_cum: float, min_p: float) -> mx.array:
+    key = (softcap, min_cum, min_p)
+    arr = _PRM_CACHE.get(key)
+    if arr is None:
+        arr = _PRM_CACHE[key] = mx.array([softcap, min_cum, min_p], dtype=mx.float32)
+    return arr
+
+
 def _markov_fused_step(latent: mx.array, base_row: mx.array, fold_bias: mx.array,
                        w: mx.array, scales: mx.array, biases: mx.array,
-                       bits: int, softcap: float):
+                       bits: int, softcap: float, cum_in: mx.array,
+                       min_cum: float = 0.0, min_p: float = 0.0):
     k = latent.shape[-1]
-    prm = _SCAP_CACHE.get(softcap)
-    if prm is None:
-        prm = _SCAP_CACHE[softcap] = mx.array([softcap], dtype=mx.float32)
-    step = _markov_kernel("markov_step", ["latent", "base_row", "fold_bias", "w", "scales", "biases", "prm"],
+    prm = _markov_prm(softcap, min_cum, min_p)
+    step = _markov_kernel("markov_step", ["latent", "base_row", "fold_bias", "w", "scales", "biases", "cum_in", "prm"],
                           ["pz", "pm", "pv", "ps"], _MARKOV_STEP_SRC)
-    red = _markov_kernel("markov_reduce", ["pz", "pm", "pv", "ps"], ["tok", "prob"], _MARKOV_REDUCE_SRC)
+    red = _markov_kernel("markov_reduce", ["pz", "pm", "pv", "ps", "cum_in", "prm"], ["tok", "prob", "cum_out"], _MARKOV_REDUCE_SRC)
     pz, pm, pv, ps = step(
-        inputs=[latent, base_row, fold_bias, w, scales, biases, prm],
+        inputs=[latent, base_row, fold_bias, w, scales, biases, cum_in, prm],
         template=[("T", latent.dtype), ("ST", scales.dtype), ("K", k), ("BITS", bits),
                   ("NG", _MARKOV_NG), ("NSG", _MARKOV_NSG)],
         grid=(_MARKOV_NG * _MARKOV_NSG * 32, 1, 1),
@@ -266,11 +292,11 @@ def _markov_fused_step(latent: mx.array, base_row: mx.array, fold_bias: mx.array
         output_dtypes=[mx.float32, mx.float32, mx.int32, mx.float32],
     )
     return red(
-        inputs=[pz, pm, pv, ps],
+        inputs=[pz, pm, pv, ps, cum_in, prm],
         grid=(_MARKOV_NG, 1, 1),
         threadgroup=(_MARKOV_NG, 1, 1),
-        output_shapes=[(1,), (1,)],
-        output_dtypes=[mx.int32, mx.float32],
+        output_shapes=[(1,), (1,), (1,)],
+        output_dtypes=[mx.int32, mx.float32, mx.float32],
     )
 
 
@@ -530,9 +556,12 @@ class Drafter(nn.Module):
             layer.self_attn.absorb(self.mix(feats, i, layer.dflare_norm), entry)
         cache[0].ink_feats = feats  # (the last token's, for the recurrent head: locals.inkling.rewind cuts it too)
 
-    def draft(self, anchor: int, cache: list, count: Optional[int] = None):
+    def draft(self, anchor: int, cache: list, count: Optional[int] = None,
+              min_p1: float = 0.0, min_cum: float = 0.0, per_step_min_p: float = 0.0):
         """``count`` tokens after ``anchor`` (the token the target reads next; at most 7), greedy, and each one's
-        probability under the draft model; None where the caches hold no pass to draft from. One text."""
+        probability under the draft model; None where the caches hold no pass to draft from. One text.
+        When ``min_p1`` / ``min_cum`` / ``per_step_min_p`` are set, steps after the confidence drops below threshold
+        early-exit on GPU (emitting prob 0.0) without reading ``_fold``."""
         count = self.block - 1 if count is None else count
         feats = getattr(cache[0], "ink_feats", None)
         if feats is None or feats.shape[0] != 1 or feats.shape[1] < 1 or not 0 < count < self.block:
@@ -549,11 +578,18 @@ class Drafter(nn.Module):
         state = mx.zeros((1, self.cfg["markov_rank"]), x.dtype)
         w, scales, biases, bias = self._fold
         if scales is not None and mx.metal.is_available():
+            global _ONE_F32
+            if _ONE_F32 is None:
+                _ONE_F32 = mx.array([1.0], dtype=mx.float32)
             base = target.lm_head(x).astype(x.dtype)[0]
-            prev, tokens, probs = mx.array([anchor], dtype=mx.int32), [], []
+            prev, tokens, probs, cum = mx.array([anchor], dtype=mx.int32), [], [], _ONE_F32
             for i in range(count):
                 state, latent = self.markov_head.step(state, prev, ctx[:, i])
-                prev, prob = _markov_fused_step(latent, base[i], bias, w, scales, biases, _FOLD_BITS, float(self.softcap))
+                step_p = max(per_step_min_p, min_p1 if i == 0 else 0.0)
+                prev, prob, cum = _markov_fused_step(
+                    latent, base[i], bias, w, scales, biases, _FOLD_BITS, float(self.softcap),
+                    cum, min_cum, step_p,
+                )
                 tokens.append(prev)
                 probs.append(prob)
             return mx.concatenate(tokens), mx.concatenate(probs)

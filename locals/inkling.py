@@ -875,8 +875,7 @@ class _Consts:
                         mx.stack([g.message_gate_proj.weight for g in gates]))
             self.attn_gates = stack((layer.q_message_gate, layer.k_message_gate, layer.v_message_gate))
             self.mlp_gates = stack((layer.mlp_message_gate,))
-        w_dt = layer.input_layernorm.weight.dtype if layer.sliding else layer.q_input_layernorm.weight.dtype
-        self.router_w, self.router_b = layer.mlp.gate.weight.astype(w_dt), f32(layer.mlp.gate.e_score_correction_bias)
+        self.router_w, self.router_b = f32(layer.mlp.gate.weight), f32(layer.mlp.gate.e_score_correction_bias)
         self.sink_w = A.sink_proj.weight
         self.kdyn_w = self.vdyn_w = None
         if not layer.sliding:
@@ -1127,7 +1126,7 @@ def fuse(model) -> int:
     # A pass over n tokens of one text takes about 25 + 6 n ms where a step takes 28 (attention's weights and the
     # output layer are read once, and so is an expert, for the tokens that share it: 12 n with MLX's gather): a
     # drafted token costs a quarter of a step, and a draft may be as long as a pass in kernels.
-    object.__setattr__(model, "draft_token_cost", 0.25)
+    object.__setattr__(model, "draft_token_cost", 0.12)
     object.__setattr__(model, "draft_max", SEQ_MAX - 1)
     # The server keeps a prompt's prefixes to start later requests from (the system part, the conversation before
     # the last message, where the reply starts) only from 1,024 tokens: shorter ones are cheaper to read again on
@@ -1146,9 +1145,9 @@ def fuse(model) -> int:
             object.__setattr__(model, "draft_off", True)
         else:
             model.mtp.bind(model)
-            # (a draft costs a quarter of a step; its tokens are tried from this probability: hybrid_batch._model_draft_seen)
-            object.__setattr__(model, "draft_model_cost", float(os.environ.get("LOCALS_INKLING_DRAFT_COST", "0.25")))
-            object.__setattr__(model, "draft_min_p", float(os.environ.get("LOCALS_INKLING_DRAFT_P", "0.8")))
+            object.__setattr__(model, "draft_model_cost", float(os.environ.get("LOCALS_INKLING_DRAFT_COST", "0.20")))
+            object.__setattr__(model, "draft_min_p", float(os.environ.get("LOCALS_INKLING_DRAFT_P", "0.52")))
+            object.__setattr__(model, "draft_min_cum", float(os.environ.get("LOCALS_INKLING_DRAFT_CUM", "0.30")))
     return len(text.layers)
 
 
