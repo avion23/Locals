@@ -817,7 +817,7 @@ def mix(x: mx.array, blocks: mx.array, queries: mx.array, *, norm_w: Optional[mx
     TG = 1024 if D >= 1024 else 256 if D >= 256 else 32
     assert TG % rank == 0, (TG, rank)
     state, taps, res = conv if conv is not None else (_zero(_F32), _zero(_F32), None)
-    down, forget, gain = gates if gate else (_zero(x.dtype), _zero(x.dtype), _zero(x.dtype))
+    down, forget, gain = gates if gate else (_zero(x.dtype), _zero(_F32), _zero(_F32))
     T, OT = x.dtype, x.dtype if norm_w is not None else _F32
     mstride = messages.shape[1] if gate else 4
     out = _kernel("mix", ["x", "blocks", "queries", "state", "taps", "res", "messages", "down", "forget", "gain", "norm_w", "prm"],
@@ -890,6 +890,58 @@ def attend(q, keys, values, bias, sinks, gate, idx: int, counts, scale: float, g
         grid=(keys.shape[1] * TG, M, 1), threadgroup=(TG, 1, 1), output_shapes=[(M, heads * hd)], output_dtypes=[T])[0]
 
 
+_MMA_PROBE_SRC = """
+    const uint lane = thread_index_in_simdgroup;
+    threadgroup float buf[64];
+    if (lane < 32) { buf[lane] = float(lane); buf[lane + 32] = float(lane + 32); }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_matrix<float, 8, 8> m;
+    simdgroup_load(m, buf, 8);
+    const short qid = lane / 4;
+    const short fm = (qid & 4) + ((lane / 2) % 4);
+    const short fn = (qid & 2) * 2 + (lane % 2) * 2;
+    const auto ev = m.thread_elements();
+    out[fm * 8 + fn] = ev[0];
+    out[fm * 8 + fn + 1] = ev[1];
+"""
+
+_MMA_LAYOUT_OK: Optional[bool] = None
+_GPU_TIER_TGS: Optional[int] = None
+
+
+def _mma_layout_ok() -> bool:
+    """One-time runtime probe verifying this Metal GPU's simdgroup_matrix<float, 8, 8> thread_elements() lane map."""
+    global _MMA_LAYOUT_OK
+    if _MMA_LAYOUT_OK is None:
+        if not mx.metal.is_available():
+            _MMA_LAYOUT_OK = False
+        else:
+            try:
+                got = _kernel("mma_probe", ["dummy"], ["out"], _MMA_PROBE_SRC, True, _MMA_HEADER)(
+                    inputs=[_zero(_F32)], grid=(32, 1, 1), threadgroup=(32, 1, 1),
+                    output_shapes=[(64,)], output_dtypes=[_F32])[0]
+                mx.eval(got)
+                _MMA_LAYOUT_OK = got.tolist() == [float(i) for i in range(64)]
+            except Exception:  # noqa: BLE001
+                _MMA_LAYOUT_OK = False
+    return _MMA_LAYOUT_OK
+
+
+def _mma_nsplit(eff: int, kv_heads: int) -> int:
+    """Choose split-K count from effective key span and probed Apple Silicon GPU tier."""
+    global _GPU_TIER_TGS
+    if _GPU_TIER_TGS is None:
+        name = str(mx.device_info().get("device_name", "")) if hasattr(mx, "device_info") else ""
+        _GPU_TIER_TGS = 128 if ("Ultra" in name or "Max" in name) else 64 if "Pro" in name else 32
+    if eff <= 32:
+        return 1
+    if eff <= 512:
+        return max(1, min(8, _GPU_TIER_TGS // max(1, kv_heads)))
+    if eff <= 4096:
+        return max(1, min(16, _GPU_TIER_TGS // max(1, kv_heads)))
+    return max(1, min(32, (2 * _GPU_TIER_TGS) // max(1, kv_heads)))
+
+
 def attend_seq_mma(q, keys, values, bias, sinks, gate, idx: int, counts, scale: float, gate_at: int = 0, window_size: int = 0):
     """Multi-query split-K FlashAttention over one text's KV cache (2 <= M <= 8, hd == 128, half/bf16).
     Reads each key/value tile once for all M queries and all G query heads per KV head via simdgroup_matrix MMA."""
@@ -898,7 +950,7 @@ def attend_seq_mma(q, keys, values, bias, sinks, gate, idx: int, counts, scale: 
     G = heads // kv_heads
     T = q.dtype
     eff = S if window_size == 0 else min(S, window_size + M - 1)
-    nsplit = 1 if eff <= 32 else 8 if eff <= 512 else 16 if eff <= 4096 else 32
+    nsplit = _mma_nsplit(eff, kv_heads)
     po, pm, pl = _kernel("attend_seq_s1", ["q", "keys", "values", "bias", "meta", "counts", "prm"],
                          ["part_o", "part_m", "part_l"], _ATTEND_SEQ_S1_SRC, False, _MMA_HEADER)(
         inputs=[q, keys, values, bias, _small(mx.int32, (idx,)), counts, _f(scale)],
@@ -1170,11 +1222,10 @@ class _Consts:
         self.attn_gates = self.mlp_gates = None
         if hasattr(layer, "q_message_gate"):
             def stack(gates):
-                ds = [_dense(g.down_proj) for g in gates]
-                gt = ds[0].dtype
-                return (mx.stack(ds),
-                        mx.contiguous(mx.stack([_dense(g.forget_gate_proj).astype(gt).T for g in gates])),
-                        mx.contiguous(mx.stack([_dense(g.message_gate_proj).astype(gt).T for g in gates])))
+                # Keep forget/gain in float32 (matching inkling2_loop.cast_predicate), transposed to (n, rank, D).
+                return (mx.stack([_dense(g.down_proj) for g in gates]),
+                        mx.contiguous(mx.stack([f32(_dense(g.forget_gate_proj)).T for g in gates])),
+                        mx.contiguous(mx.stack([f32(_dense(g.message_gate_proj)).T for g in gates])))
             self.attn_gates = stack((layer.q_message_gate, layer.k_message_gate, layer.v_message_gate))
             self.mlp_gates = stack((layer.mlp_message_gate,))
         self.router_w, self.router_b = f32(_dense(layer.mlp.gate)), f32(layer.mlp.gate.e_score_correction_bias)
@@ -1332,7 +1383,8 @@ class FusedText(ink.TextModel):
         S = keys.shape[2]
         use_seq_mma = (seq and 2 <= M <= 8 and S >= M and qo.shape[-1] == 128
                        and qo.dtype in (mx.bfloat16, mx.float16)
-                       and A.n_heads % A.n_kv_heads == 0 and 1 <= A.n_heads // A.n_kv_heads <= 4)
+                       and A.n_heads % A.n_kv_heads == 0 and 1 <= A.n_heads // A.n_kv_heads <= 4
+                       and _mma_layout_ok())
         if S <= window(qo.shape[-1]) or (layer.sliding and A.window <= window(qo.shape[-1])):
             idx = (kv._idx % S) if isinstance(kv, (RotatingKVCache, BatchRotatingKVCache)) else 0
             counts = mx.minimum(kv.offset, S) if batch else _small(mx.int32, (S,) * (1 if seq else M))
