@@ -22,11 +22,279 @@ from mlx_lm.models.cache import KVCache, RotatingKVCache
 
 _FOLD_GROUP = 64
 _FOLD_BITS = 8
+_LAYER_QUANT_MIN_H = 256
+_MARKOV_NG = 256
+_MARKOV_NSG = 8
+
+_MARKOV_HEADER = """
+#define UNROLL _Pragma("clang loop unroll(full)")
+"""
+
+# Single-pass quantized vocab delta + base + fold_bias + softcap + online (max, argmax, sum_exp).
+# Argmax is tracked on raw pre-softcap float32 logits (strictly monotone under tanh, immune to saturation ties);
+# softmax normalization is tracked in float32 on softcapped logits via online logsumexp.
+_MARKOV_STEP_SRC = """
+    const uint tg = threadgroup_position_in_grid.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lid = thread_index_in_simdgroup;
+    const int V = w_shape[0];
+    const float scap = prm[0];
+    constexpr int GROW = K / 64;
+    constexpr int WROW = BITS == 8 ? (K / 4) : (K / 8);
+    constexpr int NW = (WROW + 31) / 32;
+
+    float4 lx0[NW];
+    float4 lx1[NW];
+    float lx_sum[NW];
+    UNROLL for (int c = 0; c < NW; c++) {
+        const int wi = c * 32 + int(lid);
+        if (wi < WROW) {
+            if (BITS == 8) {
+                const int k0 = wi * 4;
+                lx0[c] = float4(float(latent[k0]), float(latent[k0 + 1]), float(latent[k0 + 2]), float(latent[k0 + 3]));
+                lx_sum[c] = lx0[c].x + lx0[c].y + lx0[c].z + lx0[c].w;
+            } else {
+                const int k0 = wi * 8;
+                lx0[c] = float4(float(latent[k0]), float(latent[k0 + 1]), float(latent[k0 + 2]), float(latent[k0 + 3]));
+                lx1[c] = float4(float(latent[k0 + 4]), float(latent[k0 + 5]), float(latent[k0 + 6]), float(latent[k0 + 7]));
+                lx_sum[c] = (lx0[c].x + lx0[c].y + lx0[c].z + lx0[c].w)
+                          + (lx1[c].x + lx1[c].y + lx1[c].z + lx1[c].w);
+            }
+        } else {
+            lx0[c] = float4(0.0f);
+            lx1[c] = float4(0.0f);
+            lx_sum[c] = 0.0f;
+        }
+    }
+
+    float best_z = -1e30f;
+    float best_m = -1e30f;
+    int best_v = 0;
+    float sum_e = 0.0f;
+
+    const int stride = NG * NSG;
+    for (int v = int(tg * NSG + sg); v < V; v += stride) {
+        const device uint* wp = w + size_t(v) * WROW;
+        const device ST* sp = scales + size_t(v) * GROW;
+        const device ST* bp = biases + size_t(v) * GROW;
+        float part = 0.0f;
+        UNROLL for (int c = 0; c < NW; c++) {
+            const int wi = c * 32 + int(lid);
+            if (wi < WROW) {
+                const uint u = wp[wi];
+                if (BITS == 8) {
+                    const int g = wi >> 4;
+                    const float d4 = fma(float(u & 0xffu), lx0[c].x,
+                                     fma(float((u >> 8) & 0xffu), lx0[c].y,
+                                     fma(float((u >> 16) & 0xffu), lx0[c].z,
+                                         float(u >> 24) * lx0[c].w)));
+                    part = fma(d4, float(sp[g]), fma(lx_sum[c], float(bp[g]), part));
+                } else {
+                    const int g = wi >> 3;
+                    const float d0 = fma(float(u & 0xfu), lx0[c].x,
+                                     fma(float((u >> 4) & 0xfu), lx0[c].y,
+                                     fma(float((u >> 8) & 0xfu), lx0[c].z,
+                                         float((u >> 12) & 0xfu) * lx0[c].w)));
+                    const float d1 = fma(float((u >> 16) & 0xfu), lx1[c].x,
+                                     fma(float((u >> 20) & 0xfu), lx1[c].y,
+                                     fma(float((u >> 24) & 0xfu), lx1[c].z,
+                                         float((u >> 28) & 0xfu) * lx1[c].w)));
+                    part = fma(d0 + d1, float(sp[g]), fma(lx_sum[c], float(bp[g]), part));
+                }
+            }
+        }
+        const float dot = simd_sum(part);
+        if (lid == 0) {
+            const float z = float(base_row[v]) + float(fold_bias[v]) + dot;
+            const float lv = scap > 0.0f ? scap * metal::precise::tanh(z / scap) : z;
+            if (sum_e == 0.0f || z > best_z || (z == best_z && v < best_v)) {
+                best_z = z;
+                best_v = v;
+            }
+            if (sum_e == 0.0f) {
+                best_m = lv;
+                sum_e = 1.0f;
+            } else if (lv > best_m) {
+                sum_e = fma(sum_e, metal::precise::exp(best_m - lv), 1.0f);
+                best_m = lv;
+            } else {
+                sum_e += metal::precise::exp(lv - best_m);
+            }
+        }
+    }
+
+    threadgroup float tg_z[NSG];
+    threadgroup float tg_m[NSG];
+    threadgroup int tg_v[NSG];
+    threadgroup float tg_s[NSG];
+    if (lid == 0) {
+        tg_z[sg] = best_z;
+        tg_m[sg] = best_m;
+        tg_v[sg] = best_v;
+        tg_s[sg] = sum_e;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lid == 0) {
+        float fz = -1e30f, fm = -1e30f, fs = 0.0f;
+        int fv = 0;
+        for (int i = 0; i < NSG; i++) {
+            const float si = tg_s[i];
+            if (si == 0.0f) continue;
+            const float zi = tg_z[i], mi = tg_m[i];
+            const int vi = tg_v[i];
+            if (fs == 0.0f || zi > fz || (zi == fz && vi < fv)) {
+                fz = zi;
+                fv = vi;
+            }
+            if (fs == 0.0f) {
+                fm = mi;
+                fs = si;
+            } else if (mi > fm) {
+                fs = fma(fs, metal::precise::exp(fm - mi), si);
+                fm = mi;
+            } else {
+                fs += si * metal::precise::exp(mi - fm);
+            }
+        }
+        pz[tg] = fz;
+        pm[tg] = fm;
+        pv[tg] = fv;
+        ps[tg] = fs;
+    }
+"""
+
+_MARKOV_REDUCE_SRC = """
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lid = thread_index_in_simdgroup;
+    float z = pz[tid];
+    float m = pm[tid];
+    int v = pv[tid];
+    float s = ps[tid];
+    for (ushort off = 16; off > 0; off >>= 1) {
+        const float oz = simd_shuffle_down(z, off);
+        const float om = simd_shuffle_down(m, off);
+        const int ov = simd_shuffle_down(v, off);
+        const float os = simd_shuffle_down(s, off);
+        if (os > 0.0f) {
+            if (s == 0.0f || oz > z || (oz == z && ov < v)) {
+                z = oz;
+                v = ov;
+            }
+            if (s == 0.0f) {
+                m = om;
+                s = os;
+            } else if (om > m) {
+                s = fma(s, metal::precise::exp(m - om), os);
+                m = om;
+            } else {
+                s += os * metal::precise::exp(om - m);
+            }
+        }
+    }
+    threadgroup float tg_z[8];
+    threadgroup float tg_m[8];
+    threadgroup int tg_v[8];
+    threadgroup float tg_s[8];
+    if (lid == 0) {
+        tg_z[sg] = z;
+        tg_m[sg] = m;
+        tg_v[sg] = v;
+        tg_s[sg] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lid == 0) {
+        float fz = -1e30f, fm = -1e30f, fs = 0.0f;
+        int fv = 0;
+        for (int i = 0; i < 8; i++) {
+            const float si = tg_s[i];
+            if (si == 0.0f) continue;
+            const float zi = tg_z[i], mi = tg_m[i];
+            const int vi = tg_v[i];
+            if (fs == 0.0f || zi > fz || (zi == fz && vi < fv)) {
+                fz = zi;
+                fv = vi;
+            }
+            if (fs == 0.0f) {
+                fm = mi;
+                fs = si;
+            } else if (mi > fm) {
+                fs = fma(fs, metal::precise::exp(fm - mi), si);
+                fm = mi;
+            } else {
+                fs += si * metal::precise::exp(mi - fm);
+            }
+        }
+        tok[0] = fv;
+        prob[0] = 1.0f / fs;
+    }
+"""
+
+_MARKOV_KERNELS: dict = {}
+_SCAP_CACHE: dict = {}
+
+
+def _markov_kernel(name: str, inputs: list, outputs: list, src: str):
+    if name not in _MARKOV_KERNELS:
+        _MARKOV_KERNELS[name] = mx.fast.metal_kernel(
+            name="locals_dspark_" + name,
+            input_names=inputs,
+            output_names=outputs,
+            source=src,
+            header=_MARKOV_HEADER,
+        )
+    return _MARKOV_KERNELS[name]
+
+
+def _markov_fused_step(latent: mx.array, base_row: mx.array, fold_bias: mx.array,
+                       w: mx.array, scales: mx.array, biases: mx.array,
+                       bits: int, softcap: float):
+    k = latent.shape[-1]
+    prm = _SCAP_CACHE.get(softcap)
+    if prm is None:
+        prm = _SCAP_CACHE[softcap] = mx.array([softcap], dtype=mx.float32)
+    step = _markov_kernel("markov_step", ["latent", "base_row", "fold_bias", "w", "scales", "biases", "prm"],
+                          ["pz", "pm", "pv", "ps"], _MARKOV_STEP_SRC)
+    red = _markov_kernel("markov_reduce", ["pz", "pm", "pv", "ps"], ["tok", "prob"], _MARKOV_REDUCE_SRC)
+    pz, pm, pv, ps = step(
+        inputs=[latent, base_row, fold_bias, w, scales, biases, prm],
+        template=[("T", latent.dtype), ("ST", scales.dtype), ("K", k), ("BITS", bits),
+                  ("NG", _MARKOV_NG), ("NSG", _MARKOV_NSG)],
+        grid=(_MARKOV_NG * _MARKOV_NSG * 32, 1, 1),
+        threadgroup=(_MARKOV_NSG * 32, 1, 1),
+        output_shapes=[(_MARKOV_NG,), (_MARKOV_NG,), (_MARKOV_NG,), (_MARKOV_NG,)],
+        output_dtypes=[mx.float32, mx.float32, mx.int32, mx.float32],
+    )
+    return red(
+        inputs=[pz, pm, pv, ps],
+        grid=(_MARKOV_NG, 1, 1),
+        threadgroup=(_MARKOV_NG, 1, 1),
+        output_shapes=[(1,), (1,)],
+        output_dtypes=[mx.int32, mx.float32],
+    )
 
 
 def _stored(cache):
     """The keys and values written to ``cache`` (excludes unwritten padding rows)."""
     return cache.keys_and_values()
+
+
+def _pack_linear(mods: list, quant_bits: int = 0, group_size: int = 64):
+    """Concatenate linear weights vertically and optionally quantize for fast small-M reads."""
+    w = mx.concatenate([m.weight for m in mods], axis=0) if len(mods) > 1 else mods[0].weight
+    if quant_bits and w.shape[1] % group_size == 0:
+        qw, sc, bi = mx.quantize(w, group_size=group_size, bits=quant_bits)
+        mx.eval(qw, sc, bi)
+        return (qw, sc, bi, group_size, quant_bits)
+    mx.eval(w)
+    return (w, None, None, 0, 0)
+
+
+def _call_packed(x: mx.array, packed):
+    w, sc, bi, gs, bits = packed
+    if sc is not None:
+        return mx.quantized_matmul(x, w, sc, bi, transpose=True, group_size=gs, bits=bits)
+    return x @ w.T
 
 
 class DraftAttention(nn.Module):
@@ -42,6 +310,15 @@ class DraftAttention(nn.Module):
         self.o_proj = nn.Linear(self.heads * self.head_dim, h, bias=False)
         for name in ("q_norm", "k_norm", "k_norm_ctx"):
             setattr(self, name, nn.RMSNorm(self.head_dim, eps=cfg["rms_norm_eps"]))
+        self._qkv = self._kv_ctx = self._o = None
+
+    def pack(self, quant_bits: int = 0) -> None:
+        object.__setattr__(self, "_qkv", _pack_linear([self.q_proj, self.k_proj, self.v_proj], quant_bits))
+        object.__setattr__(self, "_kv_ctx", _pack_linear([self.k_proj_ctx, self.v_proj_ctx], quant_bits))
+        object.__setattr__(self, "_o", _pack_linear([self.o_proj], quant_bits))
+        if quant_bits:
+            for name in ("q_proj", "k_proj", "v_proj", "k_proj_ctx", "v_proj_ctx", "o_proj"):
+                setattr(self, name, None)
 
     def _split(self, x, heads):
         return x.reshape(*x.shape[:2], heads, self.head_dim).transpose(0, 2, 1, 3)
@@ -52,18 +329,32 @@ class DraftAttention(nn.Module):
     def absorb(self, context: mx.array, cache) -> None:
         """The context's keys and values into the cache, at the positions of its tokens (a row's own count: the
         cache's offset, one per row in a batch)."""
-        k = self.k_norm_ctx(self._split(self.k_proj_ctx(context), self.kv_heads))
-        cache.update_and_fetch(self.rope(k, cache.offset), self._split(self.v_proj_ctx(context), self.kv_heads))
+        if self._kv_ctx is not None:
+            kv = _call_packed(context, self._kv_ctx)
+            c = self.kv_heads * self.head_dim
+            k_raw, v_raw = kv[..., :c], kv[..., c:]
+        else:
+            k_raw, v_raw = self.k_proj_ctx(context), self.v_proj_ctx(context)
+        k = self.k_norm_ctx(self._split(k_raw, self.kv_heads))
+        cache.update_and_fetch(self.rope(k, cache.offset), self._split(v_raw, self.kv_heads))
 
     def __call__(self, x: mx.array, cache) -> mx.array:
         """The block ``x`` over the cache's context and itself; the block's keys and values are not kept."""
         k, v = _stored(cache)
         offset = cache.offset
-        q = self.rope(self.q_norm(self._split(self.q_proj(x), self.heads)), offset)
-        k = mx.concatenate([k, self.rope(self.k_norm(self._split(self.k_proj(x), self.kv_heads)), offset)], axis=2)
-        v = mx.concatenate([v, self._split(self.v_proj(x), self.kv_heads)], axis=2)
+        if self._qkv is not None:
+            qkv = _call_packed(x, self._qkv)
+            nq = self.heads * self.head_dim
+            nkv = self.kv_heads * self.head_dim
+            q_raw, k_raw, v_raw = qkv[..., :nq], qkv[..., nq : nq + nkv], qkv[..., nq + nkv :]
+        else:
+            q_raw, k_raw, v_raw = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        q = self.rope(self.q_norm(self._split(q_raw, self.heads)), offset)
+        k = mx.concatenate([k, self.rope(self.k_norm(self._split(k_raw, self.kv_heads)), offset)], axis=2)
+        v = mx.concatenate([v, self._split(v_raw, self.kv_heads)], axis=2)
         out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.head_dim**-0.5, mask=None)
-        return self.o_proj(out.transpose(0, 2, 1, 3).reshape(*x.shape[:2], -1))
+        flat = out.transpose(0, 2, 1, 3).reshape(*x.shape[:2], -1)
+        return _call_packed(flat, self._o) if self._o is not None else self.o_proj(flat)
 
 
 class DraftMLP(nn.Module):
@@ -71,8 +362,21 @@ class DraftMLP(nn.Module):
         super().__init__()
         h, m = cfg["hidden_size"], cfg["intermediate_size"]
         self.gate_proj, self.up_proj, self.down_proj = nn.Linear(h, m, bias=False), nn.Linear(h, m, bias=False), nn.Linear(m, h, bias=False)
+        self._m = m
+        self._gu = self._dn = None
+
+    def pack(self, quant_bits: int = 0) -> None:
+        object.__setattr__(self, "_gu", _pack_linear([self.gate_proj, self.up_proj], quant_bits))
+        object.__setattr__(self, "_dn", _pack_linear([self.down_proj], quant_bits))
+        if quant_bits:
+            for name in ("gate_proj", "up_proj", "down_proj"):
+                setattr(self, name, None)
 
     def __call__(self, x: mx.array) -> mx.array:
+        if self._gu is not None:
+            gu = _call_packed(x, self._gu).astype(mx.float32)
+            gate, up = gu[..., : self._m], gu[..., self._m :]
+            return _call_packed((nn.silu(gate) * up).astype(x.dtype), self._dn)
         gate, up = self.gate_proj(x).astype(mx.float32), self.up_proj(x).astype(mx.float32)
         return self.down_proj((nn.silu(gate) * up).astype(x.dtype))
 
@@ -85,12 +389,18 @@ class DraftLayer(nn.Module):
         self.self_attn = DraftAttention(cfg, index in cfg["local_layer_ids"])
         self.mlp = DraftMLP(cfg)
 
-    def __call__(self, x, residual, cache):
+    def pack(self, quant_bits: int = 0) -> None:
+        self.self_attn.pack(quant_bits)
+        self.mlp.pack(quant_bits)
+
+    def __call__(self, x, residual, cache, mlp_slice: Optional[slice] = None):
         # (the sums in float32, the residual stream kept in the model's type)
         summed = x if residual is None else x.astype(mx.float32) + residual.astype(mx.float32)
         residual = summed.astype(x.dtype)
         x = self.self_attn(self.input_layernorm(summed).astype(x.dtype), cache)
         summed = x.astype(mx.float32) + residual.astype(mx.float32)
+        if mlp_slice is not None:
+            summed = summed[:, mlp_slice]
         return self.mlp(self.post_attention_layernorm(summed).astype(x.dtype)), summed.astype(x.dtype)
 
 
@@ -102,15 +412,42 @@ class MarkovHead(nn.Module):
         self.rnn_proj = nn.Linear(2 * rank + 2 * h, 3 * rank)
         self.hidden_out = nn.Linear(rank, h)
         self.dflare_norm = nn.RMSNorm(h, eps=cfg["rms_norm_eps"])
+        self._ctx_w = self._step_w = self._rnn_b = self._step_fn = None
+
+    def pack(self) -> None:
+        rank = self.markov_w1.weight.shape[1]
+        ctx_w = self.rnn_proj.weight[:, 2 * rank :].astype(mx.float32).T
+        step_w = self.rnn_proj.weight[:, : 2 * rank].astype(mx.float32).T
+        rnn_b = self.rnn_proj.bias.astype(mx.float32)
+        mx.eval(ctx_w, step_w, rnn_b)
+        object.__setattr__(self, "_ctx_w", ctx_w)
+        object.__setattr__(self, "_step_w", step_w)
+        object.__setattr__(self, "_rnn_b", rnn_b)
+        w1 = self.markov_w1.weight
+
+        @mx.compile
+        def step_fn(state, prev, ctx):
+            inputs = mx.concatenate([state, w1[prev]], axis=-1)
+            raw = (inputs.astype(mx.float32) @ step_w + ctx).astype(state.dtype)
+            gate, cand, out = mx.split(raw, 3, axis=-1)
+            gate = mx.sigmoid(gate.astype(mx.float32)).astype(state.dtype)
+            cand = mx.tanh(cand.astype(mx.float32)).astype(state.dtype)
+            return gate * state + (1 - gate) * cand, mx.tanh(out.astype(mx.float32)).astype(state.dtype)
+
+        object.__setattr__(self, "_step_fn", step_fn)
 
     def context(self, hidden: mx.array, f_rnn: mx.array) -> mx.array:
-        rank = self.markov_w1.weight.shape[1]
         inputs = mx.concatenate([hidden, mx.broadcast_to(f_rnn, hidden.shape)], axis=-1)
-        return inputs.astype(mx.float32) @ self.rnn_proj.weight[:, 2 * rank:].astype(mx.float32).T + self.rnn_proj.bias.astype(mx.float32)
+        if self._ctx_w is not None:
+            return inputs.astype(mx.float32) @ self._ctx_w + self._rnn_b
+        rank = self.markov_w1.weight.shape[1]
+        return inputs.astype(mx.float32) @ self.rnn_proj.weight[:, 2 * rank :].astype(mx.float32).T + self.rnn_proj.bias.astype(mx.float32)
 
     def step(self, state: mx.array, previous: mx.array, context: mx.array):
         """The state after ``previous``, and what the head adds to the hidden state of the position (rank-256 latent
         through ``hidden_out``; the caller takes it through the output layer, or through the two folded: Drafter)."""
+        if self._step_fn is not None:
+            return self._step_fn(state, previous, context)
         rank = state.shape[-1]
         inputs = mx.concatenate([state, self.markov_w1(previous)], axis=-1)
         raw = (inputs.astype(mx.float32) @ self.rnn_proj.weight[:, : 2 * rank].astype(mx.float32).T + context).astype(state.dtype)
@@ -131,6 +468,7 @@ class Drafter(nn.Module):
         self.fuse_weight = mx.zeros((cfg["num_hidden_layers"] + 1, len(cfg["target_layer_ids"])))
         self.mask_embed = mx.zeros((cfg["hidden_size"],))
         self._fold = None
+        self._alpha = None
 
     @property
     def visits(self) -> List[int]:
@@ -163,6 +501,14 @@ class Drafter(nn.Module):
             fold = (mx.concatenate(ws), None, None, mx.concatenate(bs))
         mx.eval(*(a for a in fold if a is not None))
         object.__setattr__(self, "_fold", fold)
+        alpha = mx.softmax(self.fuse_weight.astype(mx.float32), axis=-1).astype(dtype).astype(mx.float32)
+        mx.eval(alpha)
+        object.__setattr__(self, "_alpha", alpha)
+        self.markov_head.pack()
+        h, m = self.cfg["hidden_size"], self.cfg["intermediate_size"]
+        layer_bits = 8 if (h >= _LAYER_QUANT_MIN_H and h % 64 == 0 and m % 64 == 0) else 0
+        for layer in self.layers:
+            layer.pack(quant_bits=layer_bits)
         return self
 
     def make_cache(self) -> list:
@@ -171,11 +517,10 @@ class Drafter(nn.Module):
     def mix(self, feats: mx.array, row: int, norm) -> mx.array:
         """The context a draft layer (or the head, row -1) reads: the tapped states weighted and normalized.
         ``feats``: (1, n, taps, hidden)."""
-        alpha = mx.softmax(self.fuse_weight.astype(mx.float32), axis=-1).astype(feats.dtype)[row]
-        f = feats.astype(mx.float32)
-        mixed = mx.zeros_like(f[:, :, 0])
-        for i in range(f.shape[2]):
-            mixed = mixed + f[:, :, i] * alpha[i].astype(mx.float32)
+        alpha = self._alpha
+        if alpha is None:
+            alpha = mx.softmax(self.fuse_weight.astype(mx.float32), axis=-1).astype(feats.dtype).astype(mx.float32)
+        mixed = mx.sum(feats.astype(mx.float32) * alpha[row][None, None, :, None], axis=2)
         return norm(mixed).astype(feats.dtype)
 
     def absorb(self, feats: mx.array, cache: list) -> None:
@@ -196,12 +541,22 @@ class Drafter(nn.Module):
         embed = target.model.language_model.embed(mx.array([[anchor]], dtype=mx.int32))
         masks = mx.broadcast_to(self.mask_embed.astype(embed.dtype), (1, self.block - 1, embed.shape[-1]))
         x, residual = mx.concatenate([embed, masks], axis=1), None  # (the whole trained block, whatever the count)
-        for layer, entry in zip(self.layers, cache):
-            x, residual = layer(x, residual, entry)
-        x = self.norm(x.astype(mx.float32) + residual.astype(mx.float32)).astype(embed.dtype)[:, 1: count + 1]
+        last = len(self.layers) - 1
+        for i, (layer, entry) in enumerate(zip(self.layers, cache)):
+            x, residual = layer(x, residual, entry, slice(1, count + 1) if i == last else None)
+        x = self.norm(x.astype(mx.float32) + residual.astype(mx.float32)).astype(embed.dtype)
         ctx = self.markov_head.context(x, self.mix(feats[:, -1:], -1, self.markov_head.dflare_norm))
         state = mx.zeros((1, self.cfg["markov_rank"]), x.dtype)
         w, scales, biases, bias = self._fold
+        if scales is not None and mx.metal.is_available():
+            base = target.lm_head(x).astype(x.dtype)[0]
+            prev, tokens, probs = mx.array([anchor], dtype=mx.int32), [], []
+            for i in range(count):
+                state, latent = self.markov_head.step(state, prev, ctx[:, i])
+                prev, prob = _markov_fused_step(latent, base[i], bias, w, scales, biases, _FOLD_BITS, float(self.softcap))
+                tokens.append(prev)
+                probs.append(prob)
+            return mx.concatenate(tokens), mx.concatenate(probs)
         base = target.lm_head(x).astype(x.dtype)[0, :, : self.unpadded] + bias
         # (the recurrent head moves a position's logits by what was drafted before it, and far: applied to the 64
         # tokens the block favours alone, the target kept 3.5 of 7 tokens where it keeps 6.2)
