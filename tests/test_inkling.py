@@ -955,3 +955,110 @@ def test_m1_step_skips_slots_with_exact_parity(monkeypatch):
     assert seen == []
     assert _close(fused(mx.array([[40, 50]]), cache=b), ref(mx.array([[40, 50]]), cache=a))
     assert len(seen) > 0
+
+
+def test_parallel_slots_partitions_all_pairs():
+    """Parallel threadgroup slots (E=128) groups every (token, expert) pair exactly once."""
+    mx.random.seed(99)
+    inds = mx.array([[0, 5, 12, 33, 47, 64, 91, 127],
+                     [0, 5, 12, 33, 48, 65, 92, 127],
+                     [0, 5, 12, 34, 49, 66, 93, 127],
+                     [0, 5, 13, 35, 50, 67, 94, 127]], dtype=mx.uint32)
+    slot_e, slot_n, slot_p = inkling.once.slots(inds, 128, 8)
+    mx.eval(slot_e, slot_n, slot_p)
+    seen = []
+    flat = inds.reshape(-1).tolist()
+    for e, n, ps in zip(slot_e.tolist(), slot_n.tolist(), slot_p.tolist()):
+        if e < 0:
+            assert n == 0
+            continue
+        assert 1 <= n <= 8
+        for p in ps[:n]:
+            assert flat[p] == e
+            seen.append(p)
+    assert sorted(seen) == list(range(inds.size))
+
+
+@pytest.mark.parametrize("mode", ["nvfp4", "mxfp8"])
+def test_hybrid_moe_mma_matches_reference(mode):
+    """Hybrid NVFP4 and MXFP8 kernels (most=8, MMA for m>=3 and scalar for m<=2) match MLX SwitchLinear."""
+    from mlx_lm.models.switch_layers import QuantizedSwitchLinear, SwitchLinear
+
+    mx.random.seed(17 if mode == "nvfp4" else 19)
+    E, IN, OUT, M, K = 32, 128, 128, 6, 4
+    lin = SwitchLinear(IN, OUT, E, bias=False)
+    lin.weight = (mx.random.normal((E, OUT, IN)) * 0.1).astype(mx.bfloat16)
+    if mode == "nvfp4":
+        q = lin.to_quantized(group_size=16, bits=4, mode="nvfp4")
+        q.global_scale = mx.ones((E,), dtype=mx.float32) * 2688.0
+    else:
+        q = lin.to_quantized(group_size=32, bits=8, mode="mxfp8")
+    x = (mx.random.normal((M, IN)) * 0.1).astype(mx.bfloat16)
+    # Include experts with multiplicity 1, 2, 3, and 6 in the same pass
+    inds = mx.array([[0, 1, 2, 3], [0, 1, 2, 4], [0, 1, 2, 5], [0, 6, 7, 8], [0, 6, 9, 10], [0, 11, 12, 13]], dtype=mx.uint32)
+    mx.eval(q.parameters(), x, inds)
+    tbl = inkling.once.slots(inds, E, 8)
+    got_act = inkling.once.xmm(q, x, tbl, inds.size, K, False, (4.0, 25.0))
+    got_lin = inkling.once.xmm(q, x, tbl, inds.size, K, False, None)
+    ref_raw = q(x.reshape(M, 1, 1, IN), inds).reshape(M * K, OUT)
+    if mode == "nvfp4":
+        ref_raw = ref_raw * (q.global_scale[inds.reshape(-1)][:, None] / 2688.0).astype(mx.bfloat16)
+    ref_lin = ref_raw
+    ref_act = inkling.act(ref_lin, 4.0, 25.0)
+    mx.eval(got_act, got_lin, ref_act, ref_lin)
+    assert float(mx.abs(got_lin.astype(mx.float32) - ref_lin.astype(mx.float32)).max()) < 2e-2
+    assert float(mx.abs(got_act.astype(mx.float32) - ref_act.astype(mx.float32)).max()) < 2e-2
+
+
+def test_qkv3_q8_matches_three_matmuls():
+    """Fused 3-input 8-bit QKV kernel matches three separate QuantizedLinear projections."""
+    mx.random.seed(23)
+    D, n1, n2, N = 128, 64, 96, 128
+    w_f = (mx.random.normal((N, D)) * 0.1).astype(mx.bfloat16)
+    qw, sc, bi = mx.quantize(w_f, group_size=64, bits=8)
+    xq = (mx.random.normal((1, D)) * 0.1).astype(mx.bfloat16)
+    xk = (mx.random.normal((1, D)) * 0.1).astype(mx.bfloat16)
+    xv = (mx.random.normal((1, D)) * 0.1).astype(mx.bfloat16)
+    mx.eval(qw, sc, bi, xq, xk, xv)
+    got = inkling._qkv3_q8(xq, xk, xv, (qw, sc, bi, 64, 8), n1, n2)
+    want = mx.concatenate([
+        mx.quantized_matmul(xq, qw[:n1], sc[:n1], bi[:n1], transpose=True, group_size=64, bits=8),
+        mx.quantized_matmul(xk, qw[n1:n2], sc[n1:n2], bi[n1:n2], transpose=True, group_size=64, bits=8),
+        mx.quantized_matmul(xv, qw[n2:], sc[n2:], bi[n2:], transpose=True, group_size=64, bits=8),
+    ], axis=-1)
+    mx.eval(got, want)
+    assert float(mx.abs(got.astype(mx.float32) - want.astype(mx.float32)).max()) < 1e-2
+
+
+def test_markov_gpu_early_exit_matches_full_prefix(monkeypatch):
+    """GPU-side Markov early-exit emits exact prefix up to threshold and zeros skipped steps."""
+    monkeypatch.setitem(DRAFT, "markov_rank", 64)
+    m = _model(seed=15, experts="q", fused=False, draft=True)
+    m.lm_head = nn.QuantizedLinear.from_linear(m.lm_head, group_size=32, bits=8)
+    m.mtp.set_dtype(mx.bfloat16)
+    mx.eval(m.parameters())
+    assert inkling.fuse(m) == TEXT["num_hidden_layers"]
+    cache = _batch_of_one(m, [int(t) for t in mx.random.randint(0, 120, (14,), key=mx.random.key(12)).tolist()])
+    mx.eval(m(mx.array([[9]]), cache=cache))
+    own = cache[len(cache) - 3:]
+    full_t, full_p = m.mtp.draft(7, own)
+    mx.eval(full_t, full_p)
+    ft, fp = full_t.tolist(), full_p.tolist()
+    # Set min_p1=0.0, min_cum slightly below p0*p1 so it must stop after step 1 or 2
+    min_cum = fp[0] * fp[1] * 0.999 if len(fp) >= 2 else 0.5
+    early_t, early_p = m.mtp.draft(7, own, min_p1=0.0, min_cum=min_cum)
+    mx.eval(early_t, early_p)
+    et, ep = early_t.tolist(), early_p.tolist()
+    cum = 1.0
+    for i, (t0, p0) in enumerate(zip(ft, fp)):
+        assert et[i] == t0 and abs(ep[i] - p0) < 1e-4
+        cum *= p0
+        if cum <= min_cum:
+            assert all(p == 0.0 for p in ep[i + 1:])
+            break
+    # Impossible min_p1=0.999999 must skip steps 1..6
+    abort_t, abort_p = m.mtp.draft(7, own, min_p1=0.999999, min_cum=0.0)
+    mx.eval(abort_t, abort_p)
+    ap = abort_p.tolist()
+    if fp[0] <= 0.999999:
+        assert abs(ap[0] - fp[0]) < 1e-4 and all(p == 0.0 for p in ap[1:])

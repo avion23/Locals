@@ -339,6 +339,8 @@ class DraftAttention(nn.Module):
         self._qkv = self._kv_ctx = self._o = None
 
     def pack(self, quant_bits: int = 0) -> None:
+        if self._qkv is not None:
+            return
         object.__setattr__(self, "_qkv", _pack_linear([self.q_proj, self.k_proj, self.v_proj], quant_bits))
         object.__setattr__(self, "_kv_ctx", _pack_linear([self.k_proj_ctx, self.v_proj_ctx], quant_bits))
         object.__setattr__(self, "_o", _pack_linear([self.o_proj], quant_bits))
@@ -392,6 +394,8 @@ class DraftMLP(nn.Module):
         self._gu = self._dn = None
 
     def pack(self, quant_bits: int = 0) -> None:
+        if self._gu is not None:
+            return
         object.__setattr__(self, "_gu", _pack_linear([self.gate_proj, self.up_proj], quant_bits))
         object.__setattr__(self, "_dn", _pack_linear([self.down_proj], quant_bits))
         if quant_bits:

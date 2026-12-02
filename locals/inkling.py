@@ -81,6 +81,7 @@ _MIX_SRC = """
     const uint sg = simdgroup_index_in_threadgroup;
     const int M = x_shape[0];
     const float eps = prm[0];
+    const int moff_rt = int(prm[1]);
     const int jq = Q == 1 ? 0 : j;
     threadgroup float buf[NRED][NS];
     threadgroup float red[NRED];
@@ -155,7 +156,7 @@ _MIX_SRC = """
         two[0] = 0.0f; two[1] = 0.0f;
         for (int c = 0; c < DPT; c++) {
             const int d = tid + c * TG;
-            mm[c] = d < D ? messages[(size_t(row) * MSTRIDE + MOFF + j) * D + d] : 0.0f;
+            mm[c] = d < D ? messages[(size_t(row) * MSTRIDE + moff_rt + j) * D + d] : 0.0f;
             two[0] += o[c] * o[c]; two[1] += mm[c] * mm[c];
         }
         REDUCE2(2, two, tt)
@@ -398,6 +399,9 @@ _ROUTE_SRC = """
     for (int i = part; i < D4; i += PARTS) {
         dot_v += dot(load_f4_<T>(xp + i * 4), load_f4_<WT>(wp + i * 4));
     }
+    for (int d = D4 * 4 + part; d < D; d += PARTS) {
+        dot_v += float(xp[d]) * float(wp[d]);
+    }
     if (PARTS >= 16) dot_v += simd_shuffle_xor(dot_v, 8);
     if (PARTS >= 8) dot_v += simd_shuffle_xor(dot_v, 4);
     if (PARTS >= 4) dot_v += simd_shuffle_xor(dot_v, 2);
@@ -622,10 +626,10 @@ def mix(x: mx.array, blocks: mx.array, queries: mx.array, *, norm_w: Optional[mx
     out = _kernel("mix", ["x", "blocks", "queries", "state", "taps", "res", "messages", "down", "forget", "gain", "norm_w", "prm"],
                   ["out", "partial", "resid", "new_state"], _MIX_SRC)(
         inputs=[x, blocks, queries, state, taps, res if res is not None else _zero(T), messages if gate else _zero(_F32),
-                down, forget, gain, norm_w if norm_w is not None else _zero(T), _f(eps)],
+                down, forget, gain, norm_w if norm_w is not None else _zero(T), _f(eps, float(moff))],
         template=[("T", T), ("OT", OT), ("GT", down.dtype), ("D", D), ("K", K), ("Q", Q), ("QO", QO),
                   ("QN", norm_w.shape[0] if norm_w is not None else 1), ("TG", TG), ("CONV", conv is not None),
-                  ("ADD", res is not None), ("GATE", gate), ("NORM", norm_w is not None), ("MOFF", moff),
+                  ("ADD", res is not None), ("GATE", gate), ("NORM", norm_w is not None),
                   ("MSTRIDE", mstride), ("RANK", rank), ("NRED", max(K + 1, 2)), ("SEQ", seq)],
         grid=(QO * TG, M, 1), threadgroup=(TG, 1, 1),
         output_shapes=[shape or (M, QO, D), (M, D), (M, D) if conv is not None else (1,),
@@ -1007,7 +1011,8 @@ class FusedText(ink.TextModel):
             w, sc, bi, gs, bits = c.stack
             q = r = k = v = gate = mx.quantized_matmul(xq, w, scales=sc, biases=bi, transpose=True, group_size=gs, bits=bits)
             at, gate_at = (c.at[0], c.at[1], c.at[3], c.at[4]), c.at[2]
-        elif c.stack is not None and M == 1 and c.stack[3] == 64 and c.stack[4] == 8 and D % 64 == 0 and c.stack[0].shape[0] % 16 == 0:
+        elif (c.stack is not None and M == 1 and c.stack[3] == 64 and c.stack[4] == 8 and D % 64 == 0
+              and c.stack[0].shape[0] % 16 == 0 and c.at[3] % 4 == 0 and c.at[4] % 4 == 0):
             q = r = k = v = gate = _qkv3_q8(xq, xk, xv, c.stack, c.at[3], c.at[4])
             at, gate_at = (c.at[0], c.at[1], c.at[3], c.at[4]), c.at[2]
         elif c.stack is not None:
@@ -1056,11 +1061,7 @@ class FusedText(ink.TextModel):
                 k = inds.shape[-1]
                 table = (inds.reshape(-1).astype(mx.int32), _small(mx.int32, (1,) * k), _small(mx.int32, tuple((i,) for i in range(k))))
             else:
-                in_mul = 4 if getattr(E.down_proj, "mode", "nvfp4") == "mxfp8" else 8
-                use_mma = (mlp_in.dtype != mx.float32 and M >= 3
-                           and (E.down_proj.weight.shape[2] * in_mul) % 128 == 0
-                           and E.gate_up_proj.weight.shape[1] % 32 == 0)
-                most = 8 if use_mma else 2
+                most = 8 if once.can_mma(E, mlp_in.dtype, M) else 2
                 table = once.slots(inds, E.gate_up_proj.weight.shape[0], most)
             hidden = once.xmm(E.gate_up_proj, mlp_in.reshape(M, D), table, inds.size, inds.shape[-1], False, (E.gate_softcap, E.up_softcap))
             ys = once.xmm(E.down_proj, hidden, table, inds.size, inds.shape[-1], True)

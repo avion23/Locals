@@ -79,8 +79,6 @@ template <> inline half4 load_h4<bfloat16_t>(const device bfloat16_t* p) {
     );
 }
 inline float sigmoid_(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
-inline float sigmoid_fast_(float x) { return 1.0f / (1.0f + metal::exp(-x)); }
-inline float tanh_fast_(float x) { return metal::tanh(x); }
 """
 
 _SLOTS_SERIAL_SRC = """
@@ -243,7 +241,7 @@ _XMM_HYBRID_NVFP4_SRC = """
                         UNROLL for (int h = 0; h < 2; h++) {
                             const float gt = float(T(v[2 * h])), up = float(T(v[2 * h + 1]));
                             y[size_t(p0) * (OUT / 2) + row0 / 2 + h] =
-                                T(tanh_fast_(gt / prm[0]) * prm[0] * sigmoid_fast_(gt) * tanh_fast_(up / prm[1]) * prm[1]);
+                                T(metal::precise::tanh(gt / prm[0]) * prm[0] * sigmoid_(gt) * metal::precise::tanh(up / prm[1]) * prm[1]);
                         }
                     } else {
                         UNROLL for (int r = 0; r < 4; r++) y[size_t(p0) * OUT + row0 + r] = T(v[r]);
@@ -279,10 +277,10 @@ _XMM_HYBRID_NVFP4_SRC = """
                         UNROLL for (int h = 0; h < 2; h++) {
                             const float gt0 = float(T(v0[2 * h])), up0 = float(T(v0[2 * h + 1]));
                             y[size_t(p0) * (OUT / 2) + row0 / 2 + h] =
-                                T(tanh_fast_(gt0 / prm[0]) * prm[0] * sigmoid_fast_(gt0) * tanh_fast_(up0 / prm[1]) * prm[1]);
+                                T(metal::precise::tanh(gt0 / prm[0]) * prm[0] * sigmoid_(gt0) * metal::precise::tanh(up0 / prm[1]) * prm[1]);
                             const float gt1 = float(T(v1[2 * h])), up1 = float(T(v1[2 * h + 1]));
                             y[size_t(p1) * (OUT / 2) + row0 / 2 + h] =
-                                T(tanh_fast_(gt1 / prm[0]) * prm[0] * sigmoid_fast_(gt1) * tanh_fast_(up1 / prm[1]) * prm[1]);
+                                T(metal::precise::tanh(gt1 / prm[0]) * prm[0] * sigmoid_(gt1) * metal::precise::tanh(up1 / prm[1]) * prm[1]);
                         }
                     } else {
                         UNROLL for (int r = 0; r < 4; r++) {
@@ -361,12 +359,12 @@ _XMM_HYBRID_NVFP4_SRC = """
                 if (int(fn) < m) {
                     const float gt = float(T(v0)), up = float(T(u0));
                     y[size_t(p0) * (OUT / 2) + row / 2] =
-                        T(tanh_fast_(gt / prm[0]) * prm[0] * sigmoid_fast_(gt) * tanh_fast_(up / prm[1]) * prm[1]);
+                        T(metal::precise::tanh(gt / prm[0]) * prm[0] * sigmoid_(gt) * metal::precise::tanh(up / prm[1]) * prm[1]);
                 }
                 if (int(fn) + 1 < m) {
                     const float gt = float(T(v1)), up = float(T(u1));
                     y[size_t(p1) * (OUT / 2) + row / 2] =
-                        T(tanh_fast_(gt / prm[0]) * prm[0] * sigmoid_fast_(gt) * tanh_fast_(up / prm[1]) * prm[1]);
+                        T(metal::precise::tanh(gt / prm[0]) * prm[0] * sigmoid_(gt) * metal::precise::tanh(up / prm[1]) * prm[1]);
                 }
             }
         } else {
@@ -430,7 +428,7 @@ _XMM_HYBRID_MXFP8_SRC = """
                         UNROLL for (int h = 0; h < 2; h++) {
                             const float gt = float(T(v[2 * h])), up = float(T(v[2 * h + 1]));
                             y[size_t(p0) * (OUT / 2) + row0 / 2 + h] =
-                                T(tanh_fast_(gt / prm[0]) * prm[0] * sigmoid_fast_(gt) * tanh_fast_(up / prm[1]) * prm[1]);
+                                T(metal::precise::tanh(gt / prm[0]) * prm[0] * sigmoid_(gt) * metal::precise::tanh(up / prm[1]) * prm[1]);
                         }
                     } else {
                         UNROLL for (int r = 0; r < 4; r++) y[size_t(p0) * OUT + row0 + r] = T(v[r]);
@@ -476,10 +474,10 @@ _XMM_HYBRID_MXFP8_SRC = """
                         UNROLL for (int h = 0; h < 2; h++) {
                             const float gt0 = float(T(v0[2 * h])), up0 = float(T(v0[2 * h + 1]));
                             y[size_t(p0) * (OUT / 2) + row0 / 2 + h] =
-                                T(tanh_fast_(gt0 / prm[0]) * prm[0] * sigmoid_fast_(gt0) * tanh_fast_(up0 / prm[1]) * prm[1]);
+                                T(metal::precise::tanh(gt0 / prm[0]) * prm[0] * sigmoid_(gt0) * metal::precise::tanh(up0 / prm[1]) * prm[1]);
                             const float gt1 = float(T(v1[2 * h])), up1 = float(T(v1[2 * h + 1]));
                             y[size_t(p1) * (OUT / 2) + row0 / 2 + h] =
-                                T(tanh_fast_(gt1 / prm[0]) * prm[0] * sigmoid_fast_(gt1) * tanh_fast_(up1 / prm[1]) * prm[1]);
+                                T(metal::precise::tanh(gt1 / prm[0]) * prm[0] * sigmoid_(gt1) * metal::precise::tanh(up1 / prm[1]) * prm[1]);
                         }
                     } else {
                         UNROLL for (int r = 0; r < 4; r++) {
@@ -528,7 +526,7 @@ _XMM_HYBRID_MXFP8_SRC = """
         UNROLL for (int t = 0; t < TN; t++) {
             const uint4 lo = *((const device uint4*)(wp[t] + k / 4));
             const uint4 hi = *((const device uint4*)(wp[t] + k / 4 + 4));
-            const half sc_h = half(as_type<float>(uint(sp[t][k / 32]) << 23));
+            const half sc_h = half(as_type<float>(uint(min(int(sp[t][k / 32]), 130) + 4) << 23));
             UNROLL for (int q = 0; q < 4; q++) {
                 const uint u0 = lo[q], u1 = hi[q];
                 UNROLL for (int b = 0; b < 4; b++) {
@@ -544,19 +542,19 @@ _XMM_HYBRID_MXFP8_SRC = """
     UNROLL for (int t = 0; t < TN; t++) {
         const int row = n0 + t * 8 + fm;
         const auto ev = acc[t].thread_elements();
-        const float v0 = ev[0], v1 = ev[1];
+        const float v0 = ev[0] * 0.0625f, v1 = ev[1] * 0.0625f;
         if (ACT) {
             const float u0 = simd_shuffle_xor(v0, 2), u1 = simd_shuffle_xor(v1, 2);
             if ((fm & 1) == 0) {
                 if (int(fn) < m) {
                     const float gt = float(T(v0)), up = float(T(u0));
                     y[size_t(p0) * (OUT / 2) + row / 2] =
-                        T(tanh_fast_(gt / prm[0]) * prm[0] * sigmoid_fast_(gt) * tanh_fast_(up / prm[1]) * prm[1]);
+                        T(metal::precise::tanh(gt / prm[0]) * prm[0] * sigmoid_(gt) * metal::precise::tanh(up / prm[1]) * prm[1]);
                 }
                 if (int(fn) + 1 < m) {
                     const float gt = float(T(v1)), up = float(T(u1));
                     y[size_t(p1) * (OUT / 2) + row / 2] =
-                        T(tanh_fast_(gt / prm[0]) * prm[0] * sigmoid_fast_(gt) * tanh_fast_(up / prm[1]) * prm[1]);
+                        T(metal::precise::tanh(gt / prm[0]) * prm[0] * sigmoid_(gt) * metal::precise::tanh(up / prm[1]) * prm[1]);
                 }
             }
         } else {
@@ -601,6 +599,17 @@ def slots(inds: mx.array, experts: int, most: int):
         output_shapes=[(S,), (S,), (S, most)], output_dtypes=[mx.int32, mx.int32, mx.int32])
 
 
+def can_mma(experts, dtype, M: int) -> bool:
+    """Whether both gate_up_proj and down_proj satisfy the hybrid MMA alignment/dtype contract for most=8."""
+    if dtype == mx.float32 or M < 3:
+        return False
+    for lin in (experts.gate_up_proj, experts.down_proj):
+        in_mul = 4 if getattr(lin, "mode", "nvfp4") == "mxfp8" else 8
+        if (lin.weight.shape[2] * in_mul) % 128 != 0 or lin.weight.shape[1] % 32 != 0:
+            return False
+    return True
+
+
 def xmm(lin, x: mx.array, table, pairs: int, k: int, per_pair: bool, caps: Optional[Tuple[float, float]] = None) -> mx.array:
     """``lin`` (a quantized SwitchLinear in NVFP4 or MXFP8) of the slots' pairs: (pairs, out), or with
     ``caps`` the softcapped SwiGLU of its interleaved gate and up rows, (pairs, out / 2)."""
@@ -615,6 +624,7 @@ def xmm(lin, x: mx.array, table, pairs: int, k: int, per_pair: bool, caps: Optio
     if mode == "mxfp8":
         IN = wrow * 4
         use_mma = x.dtype != mx.float32 and M >= 3 and IN % 128 == 0 and OUT % 8 == 0
+        assert M <= 2 or use_mma, f"MXFP8 xmm with M={M} requires MMA-aligned dims (IN={IN}, OUT={OUT}, dtype={x.dtype})"
         nsg = 4 if (OUT % 32 == 0 and M >= 3) else 2
         tn = 2 if (M == 1 and OUT % 32 == 0) else 1
         n_tg = (OUT + 8 * tn * nsg - 1) // (8 * tn * nsg)
