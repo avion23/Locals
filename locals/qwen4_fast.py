@@ -664,12 +664,28 @@ def fuse_moe(block) -> bool:
     sw, routers = block.switch_mlp, [block.gate, block.shared_expert_gate]
     if type(block).__name__ != "Qwen3NextSparseMoeBlock" or block.sharding_group is not None:
         return False
-    if not all(isinstance(m, nn.QuantizedLinear) and "bias" not in m for m in routers) or not _fusable(routers):
+    if any("bias" in m or not isinstance(m, (nn.Linear, nn.QuantizedLinear)) for m in routers):
         return False
     if (type(sw).__name__ != "SwitchGLU" or not hasattr(sw.gate_proj, "bits") or sw.gate_proj.bits != sw.up_proj.bits
             or not fuse_switch_glu(sw)):
         return False
-    block.route_proj = _concat_quantized(routers)
+    if all(isinstance(m, nn.QuantizedLinear) for m in routers) and _fusable(routers):
+        block.route_proj = _concat_quantized(routers)
+    else:
+        # (oQ4e checkpoints keep block.gate unquantized while quantizing shared_expert_gate: dequantize the 1-row gate)
+        dt = next((m.weight.dtype for m in routers if isinstance(m, nn.Linear)), None) or routers[0].scales.dtype
+        ws = [
+            m.weight.astype(dt) if isinstance(m, nn.Linear)
+            else mx.dequantize(m.weight, m.scales, m.get("biases"), group_size=m.group_size, bits=m.bits,
+                               mode=getattr(m, "mode", "affine"), dtype=dt)
+            for m in routers
+        ]
+        cat = mx.concatenate(ws, axis=0)
+        proj = nn.Linear.__new__(nn.Linear)
+        nn.Module.__init__(proj)
+        proj.weight = cat
+        proj.freeze()
+        block.route_proj = proj
     del block.gate, block.shared_expert_gate
     se = block.shared_expert
     if isinstance(getattr(se, "gate_proj", None), nn.QuantizedLinear) and _fusable([se.gate_proj, se.up_proj]) and _swiglu_mlp(se):

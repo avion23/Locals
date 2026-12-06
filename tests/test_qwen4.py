@@ -513,3 +513,42 @@ def test_load_draft_from_index_with_mixed_quant(tmp_path):
     assert isinstance(loaded.layers[0].mlp.gate, nn.Linear)
     assert isinstance(loaded.layers[0].mlp.shared_expert.gate_proj, nn.QuantizedLinear)
     assert loaded.layers[0].mlp.shared_expert.gate_proj.bits == 8
+
+
+def test_fuse_moe_mixed_unquantized_router_matches_plain():
+    """FusedMoe matches plain Qwen3NextSparseMoeBlock when gate is unquantized nn.Linear and shared_expert_gate is 8-bit."""
+    import mlx.nn as nn
+
+    from locals import qwen4_fast
+
+    def make_model():
+        mx.random.seed(19)
+        m = q.TextModel(q.TextArgs(**{**ARGS, "hidden_size": 64, "head_dim": 64, "linear_key_head_dim": 64,
+                                      "linear_value_head_dim": 64, "moe_intermediate_size": 64,
+                                      "shared_expert_intermediate_size": 64, "num_experts": 32,
+                                      "num_experts_per_tok": 4, "hc_lowrank": 64, "ple_layer_ids": []}))
+        qspec = {"group_size": 64, "bits": 4, "mode": "affine"}
+
+        def pick(path, mod):
+            if not hasattr(mod, "to_quantized") or path.endswith(".mlp.gate"):
+                return False
+            if path.endswith(".mlp.shared_expert_gate"):
+                return {"group_size": 64, "bits": 8, "mode": "affine"}
+            return qspec
+
+        m.set_dtype(mx.bfloat16)
+        nn.quantize(m, class_predicate=pick)
+        mx.eval(m.parameters())
+        return m
+
+    ref, fused = make_model(), make_model()
+    assert qwen4_fast.fuse(fused) == len(fused.layers)
+    assert all(type(l).__name__ == "FusedQwen4Layer" for l in fused.layers)
+    assert isinstance(fused.layers[0].mlp.route_proj, nn.Linear)
+    x = mx.random.normal((1, 256), key=mx.random.key(5)).astype(mx.bfloat16)
+    r_x, r_w = ref.layers[0].mlp_hyper_connection(x[None])
+    ref_out = ref.layers[0].mlp_hyper_connection.put(x[None], ref.layers[0].mlp(r_x), r_w)
+    f_x, f_w = fused.layers[0].mlp_hyper_connection(x[None])
+    fused_out = fused.layers[0].mlp.into(f_x, x[None], f_w, fused.layers[0].mlp_hyper_connection.n)
+    assert fused_out is not None
+    assert float(mx.abs(ref_out - fused_out).max()) < 1e-2
