@@ -3,7 +3,7 @@
 ``slots`` groups a pass's (token, expert) pairs by expert in parallel across a threadgroup (up to ``most`` pairs per
 slot). ``xmm`` reads each slot's expert weights once:
 - NVFP4 (bf16/fp16, IN % 128 == 0, OUT % 32 == 0): unified kernel dispatching on uniform ``M == 1 || slot_n[s] == 1`` —
-  merged 8-row scalar path for 1-token slots, register-only ``simdgroup_matrix<half, 8, 8>`` MMA for 2–8 tokens.
+  merged 8-row scalar path for 1-token slots, register-only ``simdgroup_matrix<half, 8, 8>`` MMA for 2-8 tokens.
 - MXFP8 (bf16/fp16, IN % 128 == 0, OUT % 32 == 0): scalar path at M == 1, pure register-only MMA at M >= 2.
 - Float32 / unaligned shapes: exact float32 scalar fallback.
 """
@@ -21,11 +21,10 @@ inline float e4m3_(uint8_t b) {  // the scale of 16 weights (MLX's fp8_e4m3; sca
     const ushort v = min(ushort(b & 127), ushort(126));
     return float(as_type<half>(ushort(v << 7))) * 256.0f;
 }
-// Exact e4m3 * 2^7 directly in half exponent bits (no multiply to reassociate, zero subnormals for e4 >= 1).
+// Exact e4m3 * 2^7 in half via native FP16 subnormal/normal bit layout * 2^15 (zero branches, bit-exact for all v<=126).
 inline half e4m3_x128_h_(uint8_t b) {
     const ushort v = min(ushort(b & 127), ushort(126));
-    const ushort e4 = v >> 3;
-    return e4 == 0 ? half(v) * 0.25h : as_type<half>(ushort((v << 7) + (15 << 10)));
+    return as_type<half>(ushort(v << 7)) * 32768.0h;
 }
 // Two NVFP4 weights at once (nibbles i and i + 4), scaled by 2^-14.
 inline half2 fp4x2_raw_(uint v) {
@@ -39,15 +38,9 @@ inline float4 fp8x4_x256inv_(uint u) {
     const ushort4 h = ((b & ushort4(0x80u)) << 8) | ((b & ushort4(0x7fu)) << 7);
     return float4(as_type<half4>(h));
 }
-inline half fp8_e4m3_h_(uint8_t b) {
-    const ushort s = ushort(b & 0x80u) << 8;
-    const ushort v = ushort(b & 0x7fu);
-    const ushort e4 = v >> 3;
-    if (e4 == 0) {
-        const half mag = half(v) * half(1.0f / 512.0f);
-        return s ? -mag : mag;
-    }
-    return as_type<half>(ushort(s | ((v << 7) + (8 << 10))));
+inline half4 fp8x4_h_(uint u, half sc_h) {
+    const ushort4 b = ushort4(as_type<uchar4>(u));
+    return (as_type<half4>(((b & ushort4(0x80u)) << 8) | ((b & ushort4(0x7fu)) << 7)) * 256.0h) * sc_h;
 }
 inline float e8m0_x256_f_(uint8_t sc) {
     return as_type<float>(uint(sc) << 23) * 256.0f;
@@ -438,6 +431,12 @@ _XMM_MMA_MXFP8_SRC = """
     const device T* xr0 = x + size_t(XPAIR ? p0 : p0 / K) * IN + xoff;
     const device T* xr1 = x + size_t(XPAIR ? p1 : p1 / K) * IN + xoff;
 
+    uint4 lo_pf[TN], hi_pf[TN];
+    UNROLL for (int t = 0; t < TN; t++) {
+        lo_pf[t] = *((const device packed_uint4*)wp[t]);
+        hi_pf[t] = *((const device packed_uint4*)(wp[t] + 4));
+    }
+
     for (int k = 0; k < IN; k += 128) {
         simdgroup_matrix<half, 8, 8> bf[16];
         UNROLL for (int q = 0; q < 4; q++) {
@@ -449,15 +448,19 @@ _XMM_MMA_MXFP8_SRC = """
             bf[q * 4 + 3].thread_elements()[0] = h0.w; bf[q * 4 + 3].thread_elements()[1] = h1.w;
         }
         UNROLL for (int t = 0; t < TN; t++) {
-            const uint4 lo = *((const device packed_uint4*)(wp[t] + k / 4));
-            const uint4 hi = *((const device packed_uint4*)(wp[t] + k / 4 + 4));
+            const uint4 lo = lo_pf[t], hi = hi_pf[t];
+            if (k + 128 < IN) {
+                lo_pf[t] = *((const device packed_uint4*)(wp[t] + (k + 128) / 4));
+                hi_pf[t] = *((const device packed_uint4*)(wp[t] + (k + 128) / 4 + 4));
+            }
             const half sc_h = half(as_type<float>(uint(min(int(sp[t][k / 32]), 130) + 4) << 23));
             UNROLL for (int q = 0; q < 4; q++) {
-                const uint u0 = lo[q], u1 = hi[q];
+                const half4 w0 = fp8x4_h_(lo[q], sc_h);
+                const half4 w1 = fp8x4_h_(hi[q], sc_h);
                 UNROLL for (int b = 0; b < 4; b++) {
                     simdgroup_matrix<half, 8, 8> a;
-                    a.thread_elements()[0] = fp8_e4m3_h_(uint8_t(u0 >> (8 * b))) * sc_h;
-                    a.thread_elements()[1] = fp8_e4m3_h_(uint8_t(u1 >> (8 * b))) * sc_h;
+                    a.thread_elements()[0] = w0[b];
+                    a.thread_elements()[1] = w1[b];
                     simdgroup_multiply_accumulate(acc[t], a, bf[q * 4 + b], acc[t]);
                 }
             }
@@ -534,37 +537,42 @@ def xmm(lin, x: mx.array, table, pairs: int, k: int, per_pair: bool, caps: Optio
     """``lin`` (a quantized SwitchLinear in NVFP4 or MXFP8) of the slots' pairs: (pairs, out), or with
     ``caps`` the softcapped SwiGLU of its interleaved gate and up rows, (pairs, out / 2)."""
     slot_e, slot_n, slot_p = table
-    E, OUT, wrow = lin.weight.shape
+    _, OUT, wrow = lin.weight.shape
     M = slot_p.shape[1]
     act = caps is not None
     prm = _prm(caps)
     out_shape = [(pairs, OUT // 2 if act else OUT)]
-    mode = getattr(lin, "mode", "nvfp4")
+    mma_in_align, mma_out_align = 128, 32
 
-    if mode == "mxfp8":
-        IN = wrow * 4
-        use_mma = x.dtype != mx.float32 and M >= 2 and IN % 128 == 0 and OUT % 32 == 0 and mma_layout_ok()
-        assert M <= 2 or use_mma, f"MXFP8 xmm with M={M} requires MMA-aligned dims (IN={IN}, OUT={OUT}, dtype={x.dtype})"
-        if use_mma:
-            nsg, tn = 4, 1
+    match getattr(lin, "mode", "nvfp4"):
+        case "mxfp8":
+            IN = wrow * 4
+            use_mma = (x.dtype != mx.float32 and M >= 2 and IN % mma_in_align == 0
+                       and OUT % mma_out_align == 0 and mma_layout_ok())
+            assert M <= 2 or use_mma, (
+                f"MXFP8 xmm with M={M} requires MMA-aligned dims (IN={IN}, OUT={OUT}, dtype={x.dtype})"
+            )
+            if use_mma:
+                nsg, tn = 4, 1
+                n_tg = (OUT + 8 * tn * nsg - 1) // (8 * tn * nsg)
+                return _kernel("xmm_mma_mxfp8", ["w", "sc", "x", "slot_e", "slot_n", "slot_p", "prm"], ["y"], _XMM_MMA_MXFP8_SRC)(
+                    inputs=[lin.weight, lin.scales, x, slot_e, slot_n, slot_p, prm],
+                    template=[("T", x.dtype), ("IN", IN), ("OUT", OUT), ("M", M), ("K", k),
+                              ("XPAIR", per_pair), ("ACT", act), ("NSG", nsg), ("TN", tn)],
+                    grid=(n_tg * nsg * 32, slot_e.shape[0], 1), threadgroup=(nsg * 32, 1, 1),
+                    output_shapes=out_shape, output_dtypes=[x.dtype])[0]
+            nsg, tn = 2, (2 if (M == 1 and OUT % mma_out_align == 0) else 1)
             n_tg = (OUT + 8 * tn * nsg - 1) // (8 * tn * nsg)
-            return _kernel("xmm_mma_mxfp8", ["w", "sc", "x", "slot_e", "slot_n", "slot_p", "prm"], ["y"], _XMM_MMA_MXFP8_SRC)(
+            return _kernel("xmm_sc_mxfp8", ["w", "sc", "x", "slot_e", "slot_n", "slot_p", "prm"], ["y"], _XMM_SCALAR_MXFP8_SRC)(
                 inputs=[lin.weight, lin.scales, x, slot_e, slot_n, slot_p, prm],
                 template=[("T", x.dtype), ("IN", IN), ("OUT", OUT), ("M", M), ("K", k),
                           ("XPAIR", per_pair), ("ACT", act), ("NSG", nsg), ("TN", tn)],
                 grid=(n_tg * nsg * 32, slot_e.shape[0], 1), threadgroup=(nsg * 32, 1, 1),
                 output_shapes=out_shape, output_dtypes=[x.dtype])[0]
-        nsg, tn = 2, (2 if (M == 1 and OUT % 32 == 0) else 1)
-        n_tg = (OUT + 8 * tn * nsg - 1) // (8 * tn * nsg)
-        return _kernel("xmm_sc_mxfp8", ["w", "sc", "x", "slot_e", "slot_n", "slot_p", "prm"], ["y"], _XMM_SCALAR_MXFP8_SRC)(
-            inputs=[lin.weight, lin.scales, x, slot_e, slot_n, slot_p, prm],
-            template=[("T", x.dtype), ("IN", IN), ("OUT", OUT), ("M", M), ("K", k),
-                      ("XPAIR", per_pair), ("ACT", act), ("NSG", nsg), ("TN", tn)],
-            grid=(n_tg * nsg * 32, slot_e.shape[0], 1), threadgroup=(nsg * 32, 1, 1),
-            output_shapes=out_shape, output_dtypes=[x.dtype])[0]
+        case _:
+            IN = wrow * 8
 
-    IN = wrow * 8
-    if x.dtype != mx.float32 and IN % 128 == 0 and OUT % 32 == 0 and (M == 1 or mma_layout_ok()):
+    if x.dtype != mx.float32 and IN % mma_in_align == 0 and OUT % mma_out_align == 0 and (M == 1 or mma_layout_ok()):
         nsg, tn = 4, 1
         n_tg = (OUT + 8 * tn * nsg - 1) // (8 * tn * nsg)
         return _kernel("xmm_hyb_nvfp4", ["w", "sc", "gs", "x", "slot_e", "slot_n", "slot_p", "prm"], ["y"], _XMM_HYBRID_NVFP4_SRC)(
