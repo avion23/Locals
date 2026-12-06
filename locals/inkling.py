@@ -553,35 +553,28 @@ _ATTEND_SEQ_S1_SRC = """
     simdgroup_matrix<float, 8, 8> om[NB];
     UNROLL for (int b = 0; b < NB; b++) om[b] = simdgroup_matrix<float, 8, 8>(0);
 
-    threadgroup half kt[8][HD];
-    threadgroup half vt[8][HD];
-    threadgroup float sm[G][8][8];
-    threadgroup half pm[G][8][8];
-    threadgroup float row_m[G][8];
-    threadgroup float row_l[G][8];
-    threadgroup float row_alpha[G][8];
-    if (lane < 8) {
-        row_m[g][lane] = -INFINITY;
-        row_l[g][lane] = 0.0f;
-    }
+    threadgroup half kt[16][HD];
+    threadgroup half vt[16][HD];
+    float m_cur = -INFINITY, l_cur = 0.0f;
 
     const device T* kp = keys + size_t(kvh) * keys_strides[1];
     const device T* vp = values + size_t(kvh) * values_strides[1];
 
     const short qid = lane / 4;
     const short fm = (qid & 4) + ((lane / 2) % 4);
+    const short fn = (qid & 2) * 2 + (lane % 2) * 2;
 
-    for (int t0 = k_beg; t0 < k_end; t0 += 8) {
-        const int nt = min(8, k_end - t0);
-        for (int i = int(tid) * 4; i < nt * HD; i += TG * 4) {
+    for (int t0 = k_beg; t0 < k_end; t0 += 16) {
+        const int nt16 = min(16, k_end - t0);
+        for (int i = int(tid) * 4; i < nt16 * HD; i += TG * 4) {
             const int r = i / HD, d = i % HD;
             const int p = t0 + r + idx;
             const size_t slot = size_t(p >= S ? p - S : p);
             *((threadgroup packed_half4*)(&kt[r][d])) = load_h4_(kp + slot * keys_strides[2] + d);
             *((threadgroup packed_half4*)(&vt[r][d])) = load_h4_(vp + slot * values_strides[2] + d);
         }
-        if (nt < 8) {
-            for (int i = nt * HD + int(tid) * 4; i < 8 * HD; i += TG * 4) {
+        if (nt16 < 16) {
+            for (int i = nt16 * HD + int(tid) * 4; i < 16 * HD; i += TG * 4) {
                 const int r = i / HD, d = i % HD;
                 *((threadgroup packed_half4*)(&kt[r][d])) = half4(0.0h);
                 *((threadgroup packed_half4*)(&vt[r][d])) = half4(0.0h);
@@ -589,65 +582,61 @@ _ATTEND_SEQ_S1_SRC = """
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        simdgroup_matrix<float, 8, 8> sc_mat(0);
-        UNROLL for (int b = 0; b < NB; b++) {
-            simdgroup_matrix<half, 8, 8> km;
-            simdgroup_load(km, &kt[0][b * 8], HD, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(sc_mat, qm[b], km, sc_mat);
-        }
-        simdgroup_store(sc_mat, &sm[g][0][0], 8);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        UNROLL for (int sub = 0; sub < 2; sub++) {
+            const int sub_t0 = t0 + sub * 8;
+            const int nt = min(8, k_end - sub_t0);
+            if (nt > 0) {
+                simdgroup_matrix<float, 8, 8> sc_mat(0);
+                UNROLL for (int b = 0; b < NB; b++) {
+                    simdgroup_matrix<half, 8, 8> km;
+                    simdgroup_load(km, &kt[sub * 8][b * 8], HD, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(sc_mat, qm[b], km, sc_mat);
+                }
 
-        if (int(lane) < M) {
-            const int r = int(lane);
-            const int q_pos = S - M + r;
-            float m_old = row_m[g][r];
-            float m_new = m_old;
-            float vals[8];
-            UNROLL for (int j = 0; j < 8; j++) {
-                const int k_pos = t0 + j;
-                const int dist = q_pos - k_pos;
-                if (j < nt && k_pos >= min_valid && dist >= 0 && (WINDOW == 0 || dist < WINDOW)) {
-                    const float bval = dist < R ? float(bias[(size_t(r) * HQ + h_abs) * R + dist]) : 0.0f;
-                    const float sv = sm[g][r][j] * scale + bval;
-                    vals[j] = sv;
-                    m_new = max(m_new, sv);
-                } else {
-                    vals[j] = -INFINITY;
+                float s0 = -INFINITY, s1 = -INFINITY;
+                if (int(fm) < M) {
+                    const int q_pos = S - M + int(fm);
+                    const int kp0 = sub_t0 + int(fn), d0 = q_pos - kp0;
+                    if (int(fn) < nt && kp0 >= min_valid && d0 >= 0 && (WINDOW == 0 || d0 < WINDOW)) {
+                        const float b0 = d0 < R ? float(bias[(size_t(fm) * HQ + h_abs) * R + d0]) : 0.0f;
+                        s0 = sc_mat.thread_elements()[0] * scale + b0;
+                    }
+                    const int kp1 = kp0 + 1, d1 = q_pos - kp1;
+                    if (int(fn) + 1 < nt && kp1 >= min_valid && d1 >= 0 && (WINDOW == 0 || d1 < WINDOW)) {
+                        const float b1 = d1 < R ? float(bias[(size_t(fm) * HQ + h_abs) * R + d1]) : 0.0f;
+                        s1 = sc_mat.thread_elements()[1] * scale + b1;
+                    }
+                }
+                float mx_tile = max(s0, s1);
+                mx_tile = max(mx_tile, simd_shuffle_xor(mx_tile, 1));
+                mx_tile = max(mx_tile, simd_shuffle_xor(mx_tile, 8));
+                const float m_new = max(m_cur, mx_tile);
+                const float alpha = (m_cur == -INFINITY) ? 0.0f : metal::precise::exp(m_cur - m_new);
+                const float e0 = (s0 > -INFINITY) ? metal::precise::exp(s0 - m_new) : 0.0f;
+                const float e1 = (s1 > -INFINITY) ? metal::precise::exp(s1 - m_new) : 0.0f;
+                float l_tile = e0 + e1;
+                l_tile += simd_shuffle_xor(l_tile, 1);
+                l_tile += simd_shuffle_xor(l_tile, 8);
+                l_cur = fma(l_cur, alpha, l_tile);
+                m_cur = m_new;
+
+                UNROLL for (int b = 0; b < NB; b++) {
+                    om[b].thread_elements()[0] *= alpha;
+                    om[b].thread_elements()[1] *= alpha;
+                }
+                simdgroup_matrix<half, 8, 8> pmat;
+                pmat.thread_elements()[0] = half(e0);
+                pmat.thread_elements()[1] = half(e1);
+                UNROLL for (int b = 0; b < NB; b++) {
+                    simdgroup_matrix<half, 8, 8> vm;
+                    simdgroup_load(vm, &vt[sub * 8][b * 8], HD);
+                    simdgroup_multiply_accumulate(om[b], pmat, vm, om[b]);
                 }
             }
-            const float alpha = (m_old == -INFINITY) ? 0.0f : metal::precise::exp(m_old - m_new);
-            row_alpha[g][r] = alpha;
-            float l_acc = row_l[g][r] * alpha;
-            UNROLL for (int j = 0; j < 8; j++) {
-                const float e = (vals[j] > -INFINITY) ? metal::precise::exp(vals[j] - m_new) : 0.0f;
-                pm[g][r][j] = half(e);
-                l_acc += e;
-            }
-            row_m[g][r] = m_new;
-            row_l[g][r] = l_acc;
-        } else if (lane < 8) {
-            row_alpha[g][lane] = 1.0f;
-            UNROLL for (int j = 0; j < 8; j++) pm[g][lane][j] = 0.0h;
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-
-        const float af = row_alpha[g][fm];
-        UNROLL for (int b = 0; b < NB; b++) {
-            om[b].thread_elements()[0] *= af;
-            om[b].thread_elements()[1] *= af;
-        }
-        simdgroup_matrix<half, 8, 8> pmat;
-        simdgroup_load(pmat, &pm[g][0][0], 8);
-        UNROLL for (int b = 0; b < NB; b++) {
-            simdgroup_matrix<half, 8, 8> vm;
-            simdgroup_load(vm, &vt[0][b * 8], HD);
-            simdgroup_multiply_accumulate(om[b], pmat, vm, om[b]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    const short fn = (qid & 2) * 2 + (lane % 2) * 2;
     if (int(fm) < M) {
         const size_t obase = (size_t(sp * M + fm) * HQ + h_abs) * HD;
         UNROLL for (int b = 0; b < NB; b++) {
@@ -655,11 +644,11 @@ _ATTEND_SEQ_S1_SRC = """
             part_o[obase + b * 8 + fn] = ev[0];
             part_o[obase + b * 8 + fn + 1] = ev[1];
         }
-    }
-    if (int(lane) < M) {
-        const size_t ml_idx = size_t(sp * M + lane) * HQ + h_abs;
-        part_m[ml_idx] = row_m[g][lane];
-        part_l[ml_idx] = row_l[g][lane];
+        if ((lane & 9u) == 0u) {
+            const size_t ml_idx = size_t(sp * M + fm) * HQ + h_abs;
+            part_m[ml_idx] = m_cur;
+            part_l[ml_idx] = l_cur;
+        }
     }
 """
 
@@ -832,16 +821,23 @@ def attend(q, keys, values, bias, sinks, gate, idx: int, counts, scale: float, g
 _MMA_PROBE_SRC = """
     const uint lane = thread_index_in_simdgroup;
     threadgroup float buf[64];
-    if (lane < 32) { buf[lane] = float(lane); buf[lane + 32] = float(lane + 32); }
+    threadgroup half hbuf[64];
+    if (lane < 32) {
+        buf[lane] = float(lane); buf[lane + 32] = float(lane + 32);
+        hbuf[lane] = half(lane); hbuf[lane + 32] = half(lane + 32);
+    }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_matrix<float, 8, 8> m;
+    simdgroup_matrix<half, 8, 8> hm;
     simdgroup_load(m, buf, 8);
+    simdgroup_load(hm, hbuf, 8);
     const short qid = lane / 4;
     const short fm = (qid & 4) + ((lane / 2) % 4);
     const short fn = (qid & 2) * 2 + (lane % 2) * 2;
     const auto ev = m.thread_elements();
-    out[fm * 8 + fn] = ev[0];
-    out[fm * 8 + fn + 1] = ev[1];
+    const auto hev = hm.thread_elements();
+    out[fm * 8 + fn] = (ev[0] == float(hev[0])) ? ev[0] : -1.0f;
+    out[fm * 8 + fn + 1] = (ev[1] == float(hev[1])) ? ev[1] : -1.0f;
 """
 
 _MMA_LAYOUT_OK: Optional[bool] = None
@@ -861,7 +857,7 @@ def _mma_layout_ok() -> bool:
                     output_shapes=[(64,)], output_dtypes=[_F32])[0]
                 mx.eval(got)
                 _MMA_LAYOUT_OK = got.tolist() == [float(i) for i in range(64)]
-            except Exception:  # noqa: BLE001
+            except Exception:
                 _MMA_LAYOUT_OK = False
     return _MMA_LAYOUT_OK
 
@@ -1214,9 +1210,10 @@ class FusedText(ink.TextModel):
             ko, vo = ko.transpose(2, 1, 0, 3), vo.transpose(2, 1, 0, 3)
         keys, values = kv.update_and_fetch(ko, vo)
         S = keys.shape[2]
-        use_seq_mma = (ATTEND_MMA and seq and 2 <= M <= 8 and S >= M and qo.shape[-1] == 128
+        mma_hd, mma_max_m, mma_max_g = 128, 8, 4
+        use_seq_mma = (ATTEND_MMA and seq and 2 <= M <= mma_max_m and S >= M and qo.shape[-1] == mma_hd
                        and qo.dtype in (mx.bfloat16, mx.float16)
-                       and A.n_heads % A.n_kv_heads == 0 and 1 <= A.n_heads // A.n_kv_heads <= 4
+                       and A.n_heads % A.n_kv_heads == 0 and 1 <= A.n_heads // A.n_kv_heads <= mma_max_g
                        and _mma_layout_ok())
         if S <= window(qo.shape[-1]) or (seq and layer.sliding):
             # (a pass over several tokens leaves a window in order, with the keys the pass pushes out still there)
