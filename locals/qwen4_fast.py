@@ -275,21 +275,23 @@ _HEADS = """
     const device T* x = kind == 0 ? qkv + size_t(row) * W + g * 2 * DH
                       : (kind == 1 ? qkv + size_t(row) * W + 2 * H * DH + (g - H) * DH : ik + size_t(row) * IW + (g - H - HK) * IK);
     const device float* w = kind == 0 ? qw : (kind == 1 ? kw : iw);
+    device T* dst = kind == 0 ? queries + (size_t(row) * H + g) * DH
+                  : (kind == 1 ? keys + (size_t(row) * HK + (g - H)) * DH : iq + (size_t(row) * IH + (g - H - HK)) * IK);
     float part = 0.0f;
     for (int d = lane; d < dims; d += 32) { const float v = float(x[d]); part += v * v; }
     const float r = metal::precise::rsqrt(simd_sum(part) / float(dims) + prm[0]);
-    for (int d = lane; d < dims; d += 32) {
-        float v = float(T(float(x[d]) * r * w[d]));
-        if (d < ROT) {
-            const int i = d < HALF ? d : d - HALF, o = d < HALF ? d + HALF : d - HALF;
-            const float other = float(T(float(x[o]) * r * w[o]));
-            const float ang = pos[row] * inv[i];
-            const float cs = metal::precise::cos(ang), sn = metal::precise::sin(ang);
-            v = d < HALF ? v * cs - other * sn : v * cs + other * sn;
-        }
-        if (kind == 0) queries[(size_t(row) * H + g) * DH + d] = T(v);
-        else if (kind == 1) keys[(size_t(row) * HK + (g - H)) * DH + d] = T(v);
-        else iq[(size_t(row) * IH + (g - H - HK)) * IK + d] = T(v);
+    const float p_row = pos[row];
+    for (int i = lane; i < HALF; i += 32) {
+        const int o = i + HALF;
+        const float v0 = float(T(float(x[i]) * r * w[i]));
+        const float v1 = float(T(float(x[o]) * r * w[o]));
+        float cs;
+        const float sn = metal::precise::sincos(p_row * inv[i], cs);
+        dst[i] = T(v0 * cs - v1 * sn);
+        dst[o] = T(v1 * cs + v0 * sn);
+    }
+    for (int d = ROT + int(lane); d < dims; d += 32) {
+        dst[d] = T(float(x[d]) * r * w[d]);
     }
 """
 
