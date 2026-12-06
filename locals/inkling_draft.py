@@ -29,6 +29,7 @@ _MARKOV_NSG = 8
 
 _MARKOV_HEADER = """
 #define UNROLL _Pragma("clang loop unroll(full)")
+#define U4F(w, s) (as_type<float>(0x4B000000u | (((w) >> (s)) & 0xfu)) - 8388608.0f)
 inline float sigmoid_(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
 template <typename T> inline float4 load_f4_(const device T* p);
 template <> inline float4 load_f4_<float>(const device float* p) { return *((const device packed_float4*)p); }
@@ -105,13 +106,11 @@ _MARKOV_STEP_SRC = """
         const int wi = c * 32 + int(lid);
         if (wi < WROW) {
             if constexpr (BITS == 8) {
-                const int k0 = wi * 4;
-                lx0[c] = float4(float(latent[k0]), float(latent[k0 + 1]), float(latent[k0 + 2]), float(latent[k0 + 3]));
+                lx0[c] = load_f4_<T>(latent + wi * 4);
                 lx_sum[c] = lx0[c].x + lx0[c].y + lx0[c].z + lx0[c].w;
             } else {
-                const int k0 = wi * 8;
-                lx0[c] = float4(float(latent[k0]), float(latent[k0 + 1]), float(latent[k0 + 2]), float(latent[k0 + 3]));
-                lx1[c] = float4(float(latent[k0 + 4]), float(latent[k0 + 5]), float(latent[k0 + 6]), float(latent[k0 + 7]));
+                lx0[c] = load_f4_<T>(latent + wi * 8);
+                lx1[c] = load_f4_<T>(latent + wi * 8 + 4);
                 lx_sum[c] = (lx0[c].x + lx0[c].y + lx0[c].z + lx0[c].w)
                           + (lx1[c].x + lx1[c].y + lx1[c].z + lx1[c].w);
             }
@@ -133,21 +132,18 @@ _MARKOV_STEP_SRC = """
                 const uint u = wp[wi];
                 if constexpr (BITS == 8) {
                     const int g = wi >> 4;
-                    const float d4 = fma(float(u & 0xffu), lx0[c].x,
-                                     fma(float((u >> 8) & 0xffu), lx0[c].y,
-                                     fma(float((u >> 16) & 0xffu), lx0[c].z,
-                                         float(u >> 24) * lx0[c].w)));
+                    const float d4 = dot(float4(as_type<uchar4>(u)), lx0[c]);
                     part = fma(d4, float(sp[g]), fma(lx_sum[c], float(bp[g]), part));
                 } else {
                     const int g = wi >> 3;
-                    const float d0 = fma(float(u & 0xfu), lx0[c].x,
-                                     fma(float((u >> 4) & 0xfu), lx0[c].y,
-                                     fma(float((u >> 8) & 0xfu), lx0[c].z,
-                                         float((u >> 12) & 0xfu) * lx0[c].w)));
-                    const float d1 = fma(float((u >> 16) & 0xfu), lx1[c].x,
-                                     fma(float((u >> 20) & 0xfu), lx1[c].y,
-                                     fma(float((u >> 24) & 0xfu), lx1[c].z,
-                                         float((u >> 28) & 0xfu) * lx1[c].w)));
+                    const float d0 = fma(U4F(u, 0), lx0[c].x,
+                                     fma(U4F(u, 4), lx0[c].y,
+                                     fma(U4F(u, 8), lx0[c].z,
+                                         U4F(u, 12) * lx0[c].w)));
+                    const float d1 = fma(U4F(u, 16), lx1[c].x,
+                                     fma(U4F(u, 20), lx1[c].y,
+                                     fma(U4F(u, 24), lx1[c].z,
+                                         U4F(u, 28) * lx1[c].w)));
                     part = fma(d0 + d1, float(sp[g]), fma(lx_sum[c], float(bp[g]), part));
                 }
             }
@@ -179,10 +175,10 @@ _MARKOV_STEP_Q8_FAST_SRC = """
     float lx_sum[NCHUNK];
     UNROLL for (int c = 0; c < NCHUNK; c++) {
         const int k0 = c * 128 + sub * 16;
-        lx0[c] = float4(float(latent[k0 + 0]),  float(latent[k0 + 1]),  float(latent[k0 + 2]),  float(latent[k0 + 3]));
-        lx1[c] = float4(float(latent[k0 + 4]),  float(latent[k0 + 5]),  float(latent[k0 + 6]),  float(latent[k0 + 7]));
-        lx2[c] = float4(float(latent[k0 + 8]),  float(latent[k0 + 9]),  float(latent[k0 + 10]), float(latent[k0 + 11]));
-        lx3[c] = float4(float(latent[k0 + 12]), float(latent[k0 + 13]), float(latent[k0 + 14]), float(latent[k0 + 15]));
+        lx0[c] = load_f4_<T>(latent + k0 + 0);
+        lx1[c] = load_f4_<T>(latent + k0 + 4);
+        lx2[c] = load_f4_<T>(latent + k0 + 8);
+        lx3[c] = load_f4_<T>(latent + k0 + 12);
         lx_sum[c] = (lx0[c].x + lx0[c].y + lx0[c].z + lx0[c].w) + (lx1[c].x + lx1[c].y + lx1[c].z + lx1[c].w)
                   + (lx2[c].x + lx2[c].y + lx2[c].z + lx2[c].w) + (lx3[c].x + lx3[c].y + lx3[c].z + lx3[c].w);
     }
@@ -201,15 +197,10 @@ _MARKOV_STEP_Q8_FAST_SRC = """
                 UNROLL for (int c = 0; c < NCHUNK; c++) {
                     const uint4 u = *((const device packed_uint4*)(wp + c * 32));
                     const int g = c * 2 + (sub >> 2);
-                    const float d =
-                        fma(float(u.x & 0xffu), lx0[c].x, fma(float((u.x >> 8) & 0xffu), lx0[c].y,
-                        fma(float((u.x >> 16) & 0xffu), lx0[c].z, fma(float(u.x >> 24), lx0[c].w,
-                        fma(float(u.y & 0xffu), lx1[c].x, fma(float((u.y >> 8) & 0xffu), lx1[c].y,
-                        fma(float((u.y >> 16) & 0xffu), lx1[c].z, fma(float(u.y >> 24), lx1[c].w,
-                        fma(float(u.z & 0xffu), lx2[c].x, fma(float((u.z >> 8) & 0xffu), lx2[c].y,
-                        fma(float((u.z >> 16) & 0xffu), lx2[c].z, fma(float(u.z >> 24), lx2[c].w,
-                        fma(float(u.w & 0xffu), lx3[c].x, fma(float((u.w >> 8) & 0xffu), lx3[c].y,
-                        fma(float((u.w >> 16) & 0xffu), lx3[c].z, float(u.w >> 24) * lx3[c].w)))))))))))))));
+                    const float d = dot(float4(as_type<uchar4>(u.x)), lx0[c])
+                                  + dot(float4(as_type<uchar4>(u.y)), lx1[c])
+                                  + dot(float4(as_type<uchar4>(u.z)), lx2[c])
+                                  + dot(float4(as_type<uchar4>(u.w)), lx3[c]);
                     part = fma(d, float(sp[g]), fma(lx_sum[c], float(bp[g]), part));
                 }
                 part += simd_shuffle_xor(part, 4);
