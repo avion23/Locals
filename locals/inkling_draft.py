@@ -23,12 +23,18 @@ from mlx_lm.models.cache import KVCache, RotatingKVCache
 
 _FOLD_GROUP = 64
 _FOLD_BITS = 8
+_FOLD_TILE = 8192
 _LAYER_QUANT_MIN_H = 256
 _MARKOV_NG = 256
 _MARKOV_NSG = 8
 
 _MARKOV_HEADER = """
 #define UNROLL _Pragma("clang loop unroll(full)")
+constant constexpr uint FP32_U23_MAGIC = 0x4B000000u;
+constant constexpr float FP32_U23_BIAS = 8388608.0f;
+constant constexpr float TANH_CLAMP = 10.0f;
+constant constexpr float EXP_CUTOFF = 18.0f;
+#define U4F(w, s) (as_type<float>(FP32_U23_MAGIC | (((w) >> (s)) & 0xfu)) - FP32_U23_BIAS)
 inline float sigmoid_(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
 template <typename T> inline float4 load_f4_(const device T* p);
 template <> inline float4 load_f4_<float>(const device float* p) { return *((const device packed_float4*)p); }
@@ -44,11 +50,11 @@ struct Top1 { float z; float m; float s; int v; };
 inline Top1 top1_empty_() { return {-1e30f, -1e30f, 0.0f, 0}; }
 
 inline Top1 top1_push_(Top1 a, float z, int v, float scap) {
-    const float lv = scap > 0.0f ? scap * metal::fast::tanh(clamp(z / scap, -10.0f, 10.0f)) : z;
+    const float lv = scap > 0.0f ? scap * metal::fast::tanh(clamp(z / scap, -TANH_CLAMP, TANH_CLAMP)) : z;
     if (!(a.s > 0.0f) || z > a.z || (z == a.z && v < a.v)) { a.z = z; a.v = v; }
     if (!(a.s > 0.0f)) { a.m = lv; a.s = 1.0f; }
     else if (lv > a.m) { a.s = fma(a.s, metal::precise::exp(a.m - lv), 1.0f); a.m = lv; }
-    else if (lv > a.m - 18.0f) { a.s += metal::fast::exp(lv - a.m); }
+    else if (lv > a.m - EXP_CUTOFF) { a.s += metal::fast::exp(lv - a.m); }
     return a;
 }
 
@@ -105,13 +111,11 @@ _MARKOV_STEP_SRC = """
         const int wi = c * 32 + int(lid);
         if (wi < WROW) {
             if constexpr (BITS == 8) {
-                const int k0 = wi * 4;
-                lx0[c] = float4(float(latent[k0]), float(latent[k0 + 1]), float(latent[k0 + 2]), float(latent[k0 + 3]));
+                lx0[c] = load_f4_<T>(latent + wi * 4);
                 lx_sum[c] = lx0[c].x + lx0[c].y + lx0[c].z + lx0[c].w;
             } else {
-                const int k0 = wi * 8;
-                lx0[c] = float4(float(latent[k0]), float(latent[k0 + 1]), float(latent[k0 + 2]), float(latent[k0 + 3]));
-                lx1[c] = float4(float(latent[k0 + 4]), float(latent[k0 + 5]), float(latent[k0 + 6]), float(latent[k0 + 7]));
+                lx0[c] = load_f4_<T>(latent + wi * 8);
+                lx1[c] = load_f4_<T>(latent + wi * 8 + 4);
                 lx_sum[c] = (lx0[c].x + lx0[c].y + lx0[c].z + lx0[c].w)
                           + (lx1[c].x + lx1[c].y + lx1[c].z + lx1[c].w);
             }
@@ -133,21 +137,18 @@ _MARKOV_STEP_SRC = """
                 const uint u = wp[wi];
                 if constexpr (BITS == 8) {
                     const int g = wi >> 4;
-                    const float d4 = fma(float(u & 0xffu), lx0[c].x,
-                                     fma(float((u >> 8) & 0xffu), lx0[c].y,
-                                     fma(float((u >> 16) & 0xffu), lx0[c].z,
-                                         float(u >> 24) * lx0[c].w)));
+                    const float d4 = dot(float4(as_type<uchar4>(u)), lx0[c]);
                     part = fma(d4, float(sp[g]), fma(lx_sum[c], float(bp[g]), part));
                 } else {
                     const int g = wi >> 3;
-                    const float d0 = fma(float(u & 0xfu), lx0[c].x,
-                                     fma(float((u >> 4) & 0xfu), lx0[c].y,
-                                     fma(float((u >> 8) & 0xfu), lx0[c].z,
-                                         float((u >> 12) & 0xfu) * lx0[c].w)));
-                    const float d1 = fma(float((u >> 16) & 0xfu), lx1[c].x,
-                                     fma(float((u >> 20) & 0xfu), lx1[c].y,
-                                     fma(float((u >> 24) & 0xfu), lx1[c].z,
-                                         float((u >> 28) & 0xfu) * lx1[c].w)));
+                    const float d0 = fma(U4F(u, 0), lx0[c].x,
+                                     fma(U4F(u, 4), lx0[c].y,
+                                     fma(U4F(u, 8), lx0[c].z,
+                                         U4F(u, 12) * lx0[c].w)));
+                    const float d1 = fma(U4F(u, 16), lx1[c].x,
+                                     fma(U4F(u, 20), lx1[c].y,
+                                     fma(U4F(u, 24), lx1[c].z,
+                                         U4F(u, 28) * lx1[c].w)));
                     part = fma(d0 + d1, float(sp[g]), fma(lx_sum[c], float(bp[g]), part));
                 }
             }
@@ -179,10 +180,10 @@ _MARKOV_STEP_Q8_FAST_SRC = """
     float lx_sum[NCHUNK];
     UNROLL for (int c = 0; c < NCHUNK; c++) {
         const int k0 = c * 128 + sub * 16;
-        lx0[c] = float4(float(latent[k0 + 0]),  float(latent[k0 + 1]),  float(latent[k0 + 2]),  float(latent[k0 + 3]));
-        lx1[c] = float4(float(latent[k0 + 4]),  float(latent[k0 + 5]),  float(latent[k0 + 6]),  float(latent[k0 + 7]));
-        lx2[c] = float4(float(latent[k0 + 8]),  float(latent[k0 + 9]),  float(latent[k0 + 10]), float(latent[k0 + 11]));
-        lx3[c] = float4(float(latent[k0 + 12]), float(latent[k0 + 13]), float(latent[k0 + 14]), float(latent[k0 + 15]));
+        lx0[c] = load_f4_<T>(latent + k0 + 0);
+        lx1[c] = load_f4_<T>(latent + k0 + 4);
+        lx2[c] = load_f4_<T>(latent + k0 + 8);
+        lx3[c] = load_f4_<T>(latent + k0 + 12);
         lx_sum[c] = (lx0[c].x + lx0[c].y + lx0[c].z + lx0[c].w) + (lx1[c].x + lx1[c].y + lx1[c].z + lx1[c].w)
                   + (lx2[c].x + lx2[c].y + lx2[c].z + lx2[c].w) + (lx3[c].x + lx3[c].y + lx3[c].z + lx3[c].w);
     }
@@ -201,15 +202,10 @@ _MARKOV_STEP_Q8_FAST_SRC = """
                 UNROLL for (int c = 0; c < NCHUNK; c++) {
                     const uint4 u = *((const device packed_uint4*)(wp + c * 32));
                     const int g = c * 2 + (sub >> 2);
-                    const float d =
-                        fma(float(u.x & 0xffu), lx0[c].x, fma(float((u.x >> 8) & 0xffu), lx0[c].y,
-                        fma(float((u.x >> 16) & 0xffu), lx0[c].z, fma(float(u.x >> 24), lx0[c].w,
-                        fma(float(u.y & 0xffu), lx1[c].x, fma(float((u.y >> 8) & 0xffu), lx1[c].y,
-                        fma(float((u.y >> 16) & 0xffu), lx1[c].z, fma(float(u.y >> 24), lx1[c].w,
-                        fma(float(u.z & 0xffu), lx2[c].x, fma(float((u.z >> 8) & 0xffu), lx2[c].y,
-                        fma(float((u.z >> 16) & 0xffu), lx2[c].z, fma(float(u.z >> 24), lx2[c].w,
-                        fma(float(u.w & 0xffu), lx3[c].x, fma(float((u.w >> 8) & 0xffu), lx3[c].y,
-                        fma(float((u.w >> 16) & 0xffu), lx3[c].z, float(u.w >> 24) * lx3[c].w)))))))))))))));
+                    const float d = dot(float4(as_type<uchar4>(u.x)), lx0[c])
+                                  + dot(float4(as_type<uchar4>(u.y)), lx1[c])
+                                  + dot(float4(as_type<uchar4>(u.z)), lx2[c])
+                                  + dot(float4(as_type<uchar4>(u.w)), lx3[c]);
                     part = fma(d, float(sp[g]), fma(lx_sum[c], float(bp[g]), part));
                 }
                 part += simd_shuffle_xor(part, 4);
@@ -252,45 +248,44 @@ _MARKOV_GRU_INIT_SRC = """
     }
 """
 
-# Shared reduction header over NG partials (1 thread per partial, R_NSG = NG / 32 simdgroups).
-_MARKOV_REDUCE_HEAD = """
+def _markov_reduce_head(has_gru: bool) -> str:
+    tg_decl = "    threadgroup int out_tok;\n    threadgroup float out_cum;\n" if has_gru else ""
+    tg_save = "        out_tok = fv;\n        out_cum = nc;\n" if has_gru else ""
+    return f"""
     constexpr int R_NSG = NG / 32;
     const uint tg = threadgroup_position_in_grid.x;
     const uint tid = thread_position_in_threadgroup.x;
     const uint sg = simdgroup_index_in_threadgroup;
     const uint lid = thread_index_in_simdgroup;
-    Top1 acc = {pz[tid], pm[tid], ps[tid], pv[tid]};
-    for (ushort off = 16; off > 0; off >>= 1) {
-        acc = top1_merge_(acc, {simd_shuffle_down(acc.z, off), simd_shuffle_down(acc.m, off),
-                                simd_shuffle_down(acc.s, off), simd_shuffle_down(acc.v, off)});
-    }
+    Top1 acc = {{pz[tid], pm[tid], ps[tid], pv[tid]}};
+    for (ushort off = 16; off > 0; off >>= 1) {{
+        acc = top1_merge_(acc, {{simd_shuffle_down(acc.z, off), simd_shuffle_down(acc.m, off),
+                                simd_shuffle_down(acc.s, off), simd_shuffle_down(acc.v, off)}});
+    }}
     threadgroup float tg_z[R_NSG], tg_m[R_NSG], tg_s[R_NSG];
     threadgroup int tg_v[R_NSG];
-    if (lid == 0) { tg_z[sg] = acc.z; tg_m[sg] = acc.m; tg_v[sg] = acc.v; tg_s[sg] = acc.s; }
+    if (lid == 0) {{ tg_z[sg] = acc.z; tg_m[sg] = acc.m; tg_v[sg] = acc.v; tg_s[sg] = acc.s; }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    threadgroup int out_tok;
-    threadgroup float out_cum;
-    if (sg == 0 && lid == 0) {
+{tg_decl}    if (sg == 0 && lid == 0) {{
         Top1 fin = top1_empty_();
-        for (int i = 0; i < R_NSG; i++) fin = top1_merge_(fin, {tg_z[i], tg_m[i], tg_s[i], tg_v[i]});
+        for (int i = 0; i < R_NSG; i++) fin = top1_merge_(fin, {{tg_z[i], tg_m[i], tg_s[i], tg_v[i]}});
         float p = 0.0f, nc = 0.0f;
         int fv = 0;
-        if (fin.s > 0.0f) {
+        if (fin.s > 0.0f) {{
             fv = fin.v;
             p = 1.0f / fin.s;
             const float c = cum_in[0] * p;
             nc = (p <= prm[2] || c <= prm[1]) ? 0.0f : c;
-        }
-        out_tok = fv;
-        out_cum = nc;
-        if (tg == 0) { tok[0] = fv; prob[0] = p; cum_out[0] = nc; }
-    }
+        }}
+{tg_save}        if (tg == 0) {{ tok[0] = fv; prob[0] = p; cum_out[0] = nc; }}
+    }}
 """
 
-_MARKOV_REDUCE_SRC = _MARKOV_REDUCE_HEAD
+
+_MARKOV_REDUCE_SRC = _markov_reduce_head(False)
 
 # Multi-TG fused reduce + next-step GRU: all TGs skip the GRU on early-exit.
-_MARKOV_REDUCE_GRU_SRC = _MARKOV_REDUCE_HEAD + """
+_MARKOV_REDUCE_GRU_SRC = _markov_reduce_head(True) + """
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (out_cum <= 0.0f || out_cum <= prm[1]) return;
     const int j = int(tg * R_NSG + sg);
@@ -619,8 +614,8 @@ class Drafter(nn.Module):
         dtype = self.markov_head.hidden_out.weight.dtype
         quant = proj.shape[1] % _FOLD_GROUP == 0
         ws, bs = [], []
-        for a in range(0, self.unpadded, 8192):
-            rows = slice(a, min(a + 8192, self.unpadded))
+        for a in range(0, self.unpadded, _FOLD_TILE):
+            rows = slice(a, min(a + _FOLD_TILE, self.unpadded))
             w = head.weight[rows]
             if isinstance(head, nn.QuantizedLinear):
                 w = mx.dequantize(w, head.scales[rows], head.biases[rows] if "biases" in head else None,
@@ -633,7 +628,7 @@ class Drafter(nn.Module):
             bs.append((w @ bias).astype(dtype))
             mx.eval(ws[-1], bs[-1])
         if quant:
-            fold = tuple(mx.concatenate(p) for p in zip(*ws)) + (mx.concatenate(bs),)
+            fold = (*tuple(mx.concatenate(p) for p in zip(*ws)), mx.concatenate(bs))
         else:
             fold = (mx.concatenate(ws), None, None, mx.concatenate(bs))
         mx.eval(*(a for a in fold if a is not None))
