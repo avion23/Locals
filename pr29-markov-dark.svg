@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="352" viewBox="0 0 640 352" role="img" aria-labelledby="t d">
+<title id="t">Inkling 2 DSpark: Fused Markov + uchar4/U4F &amp; Early-Exit</title>
+<desc id="d">-38.1% mtp.draft() latency vs #23 baseline (4.49 -&gt; 2.78 ms)</desc>
+<style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }</style>
+<clipPath id="box"><rect x="0.5" y="0.5" width="639" height="351" rx="6"/></clipPath>
+<rect x="0.5" y="0.5" width="639" height="351" rx="6" fill="#0d1117"/>
+<rect width="640" height="44" fill="#151b23" clip-path="url(#box)"/>
+<line x1="0" y1="44.5" x2="640" y2="44.5" stroke="#3d444d" stroke-width="1"/>
+<rect x="0.5" y="0.5" width="639" height="351" rx="6" fill="none" stroke="#3d444d"/>
+<text x="16" y="27" font-size="13.5" fill="#f0f6fc" font-weight="600">Inkling 2 DSpark: Fused Markov + uchar4/U4F &amp; Early-Exit</text>
+<text x="624" y="27" font-size="11.5" fill="#9198a1" text-anchor="end">Apple M4 Max (7-step 201k-vocab draft, mlx 0.32.5)</text>
+<text x="16" y="78"><tspan font-size="22" font-weight="700" fill="#3fb950">-38.1%</tspan><tspan dx="8" font-size="12.5" fill="#9198a1">mtp.draft() latency vs #23 baseline (4.49 -&gt; 2.78 ms)</tspan></text>
+<rect x="402" y="92" width="10" height="10" rx="2" fill="#3d444d"/>
+<text x="417" y="101" font-size="11" fill="#9198a1">#23 Baseline</text>
+<rect x="512" y="92" width="10" height="10" rx="2" fill="#2ea043"/>
+<text x="527" y="101" font-size="11" fill="#f0f6fc" font-weight="600">PR #29</text>
+<line x1="206.0" y1="112" x2="206.0" y2="318" stroke="#3d444db3" stroke-width="1" stroke-dasharray="2,3"/>
+<text x="206.0" y="344" font-size="10.5" fill="#9198a1" text-anchor="middle">0.0 ms</text>
+<line x1="283.5" y1="112" x2="283.5" y2="318" stroke="#3d444db3" stroke-width="1" stroke-dasharray="2,3"/>
+<text x="283.5" y="344" font-size="10.5" fill="#9198a1" text-anchor="middle">1.3 ms</text>
+<line x1="361.0" y1="112" x2="361.0" y2="318" stroke="#3d444db3" stroke-width="1" stroke-dasharray="2,3"/>
+<text x="361.0" y="344" font-size="10.5" fill="#9198a1" text-anchor="middle">2.6 ms</text>
+<line x1="438.5" y1="112" x2="438.5" y2="318" stroke="#3d444db3" stroke-width="1" stroke-dasharray="2,3"/>
+<text x="438.5" y="344" font-size="10.5" fill="#9198a1" text-anchor="middle">4.0 ms</text>
+<line x1="516.0" y1="112" x2="516.0" y2="318" stroke="#3d444db3" stroke-width="1" stroke-dasharray="2,3"/>
+<text x="516.0" y="344" font-size="10.5" fill="#9198a1" text-anchor="middle">5.3 ms</text>
+<text x="194" y="139" font-size="12" fill="#f0f6fc" font-weight="500" text-anchor="end">Dense DraftLayers (Full 7)</text>
+<rect x="206" y="122" width="262.7" height="14" rx="3" fill="#3d444d"/>
+<text x="474.7" y="133" font-size="11" fill="#9198a1">4.49 ms</text>
+<rect x="206" y="140" width="236.4" height="14" rx="3" fill="#2ea043"/>
+<text x="448.4" y="151" font-size="11" fill="#f0f6fc" font-weight="600">4.04 ms</text>
+<rect x="572" y="129" width="54" height="20" rx="10" fill="#23863633"/>
+<text x="599" y="143" font-size="11" fill="#3fb950" font-weight="700" text-anchor="middle">-10.0%</text>
+<text x="194" y="191" font-size="12" fill="#f0f6fc" font-weight="500" text-anchor="end">Dense DraftLayers (Early p=.7)</text>
+<rect x="206" y="174" width="262.7" height="14" rx="3" fill="#3d444d"/>
+<text x="474.7" y="185" font-size="11" fill="#9198a1">4.49 ms</text>
+<rect x="206" y="192" width="183.7" height="14" rx="3" fill="#2ea043"/>
+<text x="395.7" y="203" font-size="11" fill="#f0f6fc" font-weight="600">3.14 ms</text>
+<rect x="572" y="181" width="54" height="20" rx="10" fill="#23863633"/>
+<text x="599" y="195" font-size="11" fill="#3fb950" font-weight="700" text-anchor="middle">-30.1%</text>
+<text x="194" y="243" font-size="12" fill="#f0f6fc" font-weight="500" text-anchor="end">Opt-in Q8 Layers (Full 7)</text>
+<rect x="206" y="226" width="262.7" height="14" rx="3" fill="#3d444d"/>
+<text x="474.7" y="237" font-size="11" fill="#9198a1">4.49 ms</text>
+<rect x="206" y="244" width="209.5" height="14" rx="3" fill="#2ea043"/>
+<text x="421.5" y="255" font-size="11" fill="#f0f6fc" font-weight="600">3.58 ms</text>
+<rect x="572" y="233" width="54" height="20" rx="10" fill="#23863633"/>
+<text x="599" y="247" font-size="11" fill="#3fb950" font-weight="700" text-anchor="middle">-20.3%</text>
+<text x="194" y="295" font-size="12" fill="#f0f6fc" font-weight="500" text-anchor="end">Opt-in Q8 Layers (Early p=.7)</text>
+<rect x="206" y="278" width="262.7" height="14" rx="3" fill="#3d444d"/>
+<text x="474.7" y="289" font-size="11" fill="#9198a1">4.49 ms</text>
+<rect x="206" y="296" width="162.7" height="14" rx="3" fill="#2ea043"/>
+<text x="374.7" y="307" font-size="11" fill="#f0f6fc" font-weight="600">2.78 ms</text>
+<rect x="572" y="285" width="54" height="20" rx="10" fill="#23863633"/>
+<text x="599" y="299" font-size="11" fill="#3fb950" font-weight="700" text-anchor="middle">-38.1%</text>
+</svg>

@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300" role="img" aria-labelledby="t d">
+<title id="t">Qwen4-35B-A3B: oQ4e Loader, Ring Cache &amp; _PLE_STEP</title>
+<desc id="d">2.42x faster warm Layer-2 PLE (0.701 -&gt; 0.290 ms, 28 ops -&gt; 1 kernel)</desc>
+<style>text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif; }</style>
+<clipPath id="box"><rect x="0.5" y="0.5" width="639" height="299" rx="6"/></clipPath>
+<rect x="0.5" y="0.5" width="639" height="299" rx="6" fill="#ffffff"/>
+<rect width="640" height="44" fill="#f6f8fa" clip-path="url(#box)"/>
+<line x1="0" y1="44.5" x2="640" y2="44.5" stroke="#d1d9e0" stroke-width="1"/>
+<rect x="0.5" y="0.5" width="639" height="299" rx="6" fill="none" stroke="#d1d9e0"/>
+<text x="16" y="27" font-size="13.5" fill="#1f2328" font-weight="600">Qwen4-35B-A3B: oQ4e Loader, Ring Cache &amp; _PLE_STEP</text>
+<text x="624" y="27" font-size="11.5" fill="#59636e" text-anchor="end">Apple M4 Max (Layer-2 PLE &amp; Mixed Router, mlx 0.32.5)</text>
+<text x="16" y="78"><tspan font-size="22" font-weight="700" fill="#1a7f37">2.42x</tspan><tspan dx="8" font-size="12.5" fill="#59636e">faster warm Layer-2 PLE (0.701 -&gt; 0.290 ms, 28 ops -&gt; 1 kernel)</tspan></text>
+<rect x="402" y="92" width="10" height="10" rx="2" fill="#afb8c1"/>
+<text x="417" y="101" font-size="11" fill="#59636e">origin/main</text>
+<rect x="512" y="92" width="10" height="10" rx="2" fill="#1a7f37"/>
+<text x="527" y="101" font-size="11" fill="#1f2328" font-weight="600">Fused _PLE_STEP</text>
+<line x1="206.0" y1="112" x2="206.0" y2="266" stroke="#d1d9e0b3" stroke-width="1" stroke-dasharray="2,3"/>
+<text x="206.0" y="292" font-size="10.5" fill="#59636e" text-anchor="middle">0.0 ms</text>
+<line x1="283.5" y1="112" x2="283.5" y2="266" stroke="#d1d9e0b3" stroke-width="1" stroke-dasharray="2,3"/>
+<text x="283.5" y="292" font-size="10.5" fill="#59636e" text-anchor="middle">0.7 ms</text>
+<line x1="361.0" y1="112" x2="361.0" y2="266" stroke="#d1d9e0b3" stroke-width="1" stroke-dasharray="2,3"/>
+<text x="361.0" y="292" font-size="10.5" fill="#59636e" text-anchor="middle">1.4 ms</text>
+<line x1="438.5" y1="112" x2="438.5" y2="266" stroke="#d1d9e0b3" stroke-width="1" stroke-dasharray="2,3"/>
+<text x="438.5" y="292" font-size="10.5" fill="#59636e" text-anchor="middle">2.2 ms</text>
+<line x1="516.0" y1="112" x2="516.0" y2="266" stroke="#d1d9e0b3" stroke-width="1" stroke-dasharray="2,3"/>
+<text x="516.0" y="292" font-size="10.5" fill="#59636e" text-anchor="middle">2.9 ms</text>
+<text x="194" y="139" font-size="12" fill="#1f2328" font-weight="500" text-anchor="end">Layer-2 PLE (B=1, L=1)</text>
+<rect x="206" y="122" width="75.8" height="14" rx="3" fill="#afb8c1"/>
+<text x="287.8" y="133" font-size="11" fill="#59636e">0.70 ms</text>
+<rect x="206" y="140" width="31.4" height="14" rx="3" fill="#1a7f37"/>
+<text x="243.4" y="151" font-size="11" fill="#1f2328" font-weight="600">0.29 ms</text>
+<rect x="572" y="129" width="54" height="20" rx="10" fill="#dafbe1"/>
+<text x="599" y="143" font-size="11" fill="#1a7f37" font-weight="700" text-anchor="middle">-58.6%</text>
+<text x="194" y="191" font-size="12" fill="#1f2328" font-weight="500" text-anchor="end">Layer-2 PLE (B=1, L=4)</text>
+<rect x="206" y="174" width="89.5" height="14" rx="3" fill="#afb8c1"/>
+<text x="301.5" y="185" font-size="11" fill="#59636e">0.83 ms</text>
+<rect x="206" y="192" width="46.6" height="14" rx="3" fill="#1a7f37"/>
+<text x="258.6" y="203" font-size="11" fill="#1f2328" font-weight="600">0.43 ms</text>
+<rect x="572" y="181" width="54" height="20" rx="10" fill="#dafbe1"/>
+<text x="599" y="195" font-size="11" fill="#1a7f37" font-weight="700" text-anchor="middle">-47.9%</text>
+<text x="194" y="243" font-size="12" fill="#1f2328" font-weight="500" text-anchor="end">40x FP32 Router (R=1)</text>
+<rect x="206" y="226" width="262.7" height="14" rx="3" fill="#afb8c1"/>
+<text x="474.7" y="237" font-size="11" fill="#59636e">2.43 ms</text>
+<rect x="206" y="244" width="251.9" height="14" rx="3" fill="#1a7f37"/>
+<text x="463.9" y="255" font-size="11" fill="#1f2328" font-weight="600">2.33 ms</text>
+<rect x="572" y="233" width="54" height="20" rx="10" fill="#dafbe1"/>
+<text x="599" y="247" font-size="11" fill="#1a7f37" font-weight="700" text-anchor="middle">-4.2%</text>
+</svg>
