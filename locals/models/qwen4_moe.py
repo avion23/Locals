@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -395,6 +396,17 @@ class NgramTable:
             list(self.pool.map(read, range(w)))
         return rows.astype(np.float32) * scales.astype(np.float32)[:, None]
 
+    def _run_readers(self, n: int, read) -> None:
+        w = min(self.WORKERS, n)
+        if w <= 1:
+            read(0)
+        else:
+            if self.pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                self.pool = ThreadPoolExecutor(self.WORKERS, thread_name_prefix="ngram")
+            list(self.pool.map(read, range(w)))
+
     def rows(self, ids: np.ndarray) -> np.ndarray:
         uniq, inv = np.unique(ids.reshape(-1), return_inverse=True)
         out, seen, keys, miss = np.empty((uniq.size, self.dim), np.float32), self.seen, uniq.tolist(), []
@@ -412,6 +424,118 @@ class NgramTable:
             while len(seen) > self.KEEP:
                 del seen[next(iter(seen))]  # (the row read longest ago)
         return out[inv].reshape(*ids.shape, -1)
+
+
+class SafetensorsNgramTable(NgramTable):
+    """N-gram rows read directly from quantized safetensors shards on disk (e.g. MLX oQ4e checkpoints)."""
+
+    def __init__(self, folder, quant: Optional[dict] = None, weight_scale: float = 1.0):
+        folder = Path(folder)
+        index_path = folder / "model.safetensors.index.json"
+        weight_map = json.loads(index_path.read_text())["weight_map"]
+        shard_prefix = None
+        shard_ids = []
+        for k in weight_map:
+            if ".ngram_embedding.shards." in k and k.endswith(".weight"):
+                head, tail = k.split(".ngram_embedding.shards.", 1)
+                shard_prefix = head + ".ngram_embedding.shards."
+                shard_ids.append(int(tail.split(".", 1)[0]))
+        if shard_prefix is None or not shard_ids:
+            raise FileNotFoundError(f"no ngram_embedding shards in {index_path}")
+        shard_ids.sort()
+        if shard_ids != list(range(len(shard_ids))):
+            raise ValueError(f"non-contiguous ngram shard indices in {index_path}")
+
+        headers: Dict[str, tuple[int, int, dict]] = {}
+        self._fds: List[int] = []
+        self._shards: List[tuple[int, int, int, int]] = []
+        self.dim = self.shard_rows = self.bits = self.group_size = 0
+        self._scale_dtype = None
+        self.weight_scale = float(weight_scale)
+        self.seen = {}
+        self.pool = None
+
+        quant = quant or {}
+        base_q = {k: v for k, v in quant.items() if k in ("group_size", "bits", "mode")}
+        for sid in shard_ids:
+            wk = f"{shard_prefix}{sid}.weight"
+            sk = f"{shard_prefix}{sid}.scales"
+            bk = f"{shard_prefix}{sid}.biases"
+            for key in (wk, sk, bk):
+                fname = weight_map[key]
+                if fname not in headers:
+                    fd = os.open(folder / fname, os.O_RDONLY)
+                    hdr_len = struct.unpack("<Q", os.pread(fd, 8, 0))[0]
+                    hdr = json.loads(os.pread(fd, hdr_len, 8))
+                    headers[fname] = (fd, 8 + hdr_len, hdr)
+                    self._fds.append(fd)
+            w_fd, w_base, w_hdr = headers[weight_map[wk]]
+            s_fd, s_base, s_hdr = headers[weight_map[sk]]
+            b_fd, b_base, b_hdr = headers[weight_map[bk]]
+            if not (w_fd == s_fd == b_fd):
+                raise ValueError(f"ngram shard {sid} tensors span multiple files")
+            wm, sm, bm = w_hdr[wk], s_hdr[sk], b_hdr[bk]
+            rows, w_cols = wm["shape"]
+            s_rows, n_groups = sm["shape"]
+            if rows != s_rows or bm["shape"] != [rows, n_groups] or wm["dtype"] != "U32":
+                raise ValueError(f"unexpected ngram shard {sid} layout: {wm}, {sm}, {bm}")
+            qspec = quant.get(f"{shard_prefix}{sid}", base_q)
+            bits = int(qspec.get("bits", 4))
+            group_size = int(qspec.get("group_size", 32))
+            if bits not in (4, 8) or qspec.get("mode", "affine") != "affine":
+                raise ValueError(f"unsupported ngram quantization: {qspec}")
+            pack = 32 // bits
+            dim = w_cols * pack
+            if dim != n_groups * group_size:
+                raise ValueError(f"ngram shard {sid} dim {dim} != {n_groups} * {group_size}")
+            if self.dim == 0:
+                self.dim, self.shard_rows, self.bits, self.group_size = dim, rows, bits, group_size
+                self._w_cols, self._n_groups, self._scale_dtype = w_cols, n_groups, sm["dtype"]
+                if self._scale_dtype not in ("BF16", "F16"):
+                    raise ValueError(f"unsupported ngram scale dtype: {self._scale_dtype}")
+                self._w_stride = w_cols * 4
+                self._s_stride = n_groups * 2
+                self._shifts = np.arange(0, 32, bits, dtype=np.uint32)
+                self._mask = np.uint32((1 << bits) - 1)
+            elif (dim, rows, bits, group_size, sm["dtype"]) != (self.dim, self.shard_rows, self.bits, self.group_size, self._scale_dtype):
+                raise ValueError(f"inconsistent ngram shard {sid} shape/spec")
+            self._shards.append((
+                w_fd,
+                w_base + wm["data_offsets"][0],
+                s_base + sm["data_offsets"][0],
+                b_base + bm["data_offsets"][0],
+            ))
+
+    def _read(self, ids: np.ndarray) -> np.ndarray:
+        n = ids.size
+        w_buf = np.empty((n, self._w_cols), np.uint32)
+        s_buf = np.empty((n, self._n_groups), np.uint16)
+        b_buf = np.empty((n, self._n_groups), np.uint16)
+        w_stride, s_stride, shard_rows, shards = self._w_stride, self._s_stride, self.shard_rows, self._shards
+        where = ids.tolist()
+        w_run = min(self.WORKERS, n)
+
+        def read(lo: int) -> None:
+            for i in range(lo, n, w_run):
+                sid, row = divmod(where[i], shard_rows)
+                fd, wo, so, bo = shards[sid]
+                if (os.preadv(fd, [w_buf[i]], wo + row * w_stride) != w_stride
+                        or os.preadv(fd, [s_buf[i]], so + row * s_stride) != s_stride
+                        or os.preadv(fd, [b_buf[i]], bo + row * s_stride) != s_stride):
+                    raise OSError("the n-gram shard ends before row %d" % where[i])
+
+        self._run_readers(n, read)
+        qvals = ((w_buf[:, :, None] >> self._shifts) & self._mask).reshape(n, self._n_groups, self.group_size).astype(np.float32)
+        if self._scale_dtype == "BF16":
+            sc = (s_buf.astype(np.uint32) << 16).view(np.float32)[:, :, None]
+            bi = (b_buf.astype(np.uint32) << 16).view(np.float32)[:, :, None]
+        else:
+            sc = s_buf.view(np.float16).astype(np.float32)[:, :, None]
+            bi = b_buf.view(np.float16).astype(np.float32)[:, :, None]
+        out = (qvals * sc + bi).reshape(n, self.dim)
+        if self.weight_scale != 1.0:
+            out *= self.weight_scale
+        return out
 
 
 class PLE(nn.Module):
@@ -702,12 +826,18 @@ class Draft(nn.Module):
 
 
 def load_draft(model, folder) -> Optional[Draft]:
-    """The build's drafting head (``model-mtp-*.safetensors``, quantized as ``mtp_quantization`` says), or None if
-    the build has none. Not one of ``model``'s modules: a model that drafts nothing loads and counts as before."""
+    """The build's drafting head (``model-mtp-*.safetensors`` or ``mtp.*`` shards via ``model.safetensors.index.json``,
+    quantized as ``mtp_quantization`` or ``quantization`` says), or None if the build has none."""
     folder = Path(folder)
     files = sorted(folder.glob("model-mtp-*.safetensors"))
     if not files:
-        return None
+        index_path = folder / "model.safetensors.index.json"
+        if not index_path.exists():
+            return None
+        wmap = json.loads(index_path.read_text()).get("weight_map") or {}
+        files = [folder / name for name in sorted({fn for k, fn in wmap.items() if k.startswith("mtp.")})]
+        if not files:
+            return None
     config = json.loads((folder / "config.json").read_text())
     text = model.language_model if hasattr(model, "language_model") else model
     draft = Draft(text.args)
@@ -719,8 +849,10 @@ def load_draft(model, folder) -> Optional[Draft]:
             if k.endswith(ZERO_CENTRED + (".pre_fc_norm_hidden.weight", ".pre_fc_norm_embedding.weight")):
                 v = (v.astype(mx.float32) + 1.0).astype(v.dtype)
             weights[k[len("mtp."):]] = v
-    base = {k: v for k, v in (config.get("quantization") or {}).items() if k in ("group_size", "bits", "mode")}
-    how = {k[len("mtp."):]: v for k, v in (config.get("mtp_quantization") or {}).items()}
+    qcfg = config.get("quantization") or {}
+    base = {k: v for k, v in qcfg.items() if k in ("group_size", "bits", "mode")}
+    how = {k[len("mtp."):]: v for k, v in qcfg.items() if isinstance(v, dict) and k.startswith("mtp.")}
+    how.update({k[len("mtp."):]: v for k, v in (config.get("mtp_quantization") or {}).items()})
 
     def pick(path, module):
         if not hasattr(module, "to_quantized") or f"{path}.scales" not in weights:
@@ -826,11 +958,14 @@ class Model(nn.Module):
 
     def sanitize(self, weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
         """The build's tensors (the release's names) under these modules' names; the norms stored as their distance
-        from 1 get it added; the hashing's numbers go to the n-gram layer as they are; the drafting head and the
-        vision tower are left out."""
+        from 1 get it added; the hashing's numbers go to the n-gram layer as they are; the drafting head, the vision
+        tower, and sharded n-gram weights are left out."""
         out, consts = {}, {}
         for k, v in weights.items():
-            if k.startswith(("mtp.", "model.visual.")):
+            if k.startswith(("mtp.", "model.visual.", "vision_tower.", "visual.")) or ".ngram_embedding.shards." in k:
+                continue
+            if k.endswith(".ngram_embedding.weight_scale"):
+                self._ngram_weight_scale = float(v.astype(mx.float32).item())
                 continue
             if k.split(".")[-1] in NGRAM_CONSTS:
                 consts[k.split(".")[-1]] = np.array(v).astype(np.int64)
@@ -852,9 +987,14 @@ class Model(nn.Module):
         return out
 
     def locate(self, folder) -> None:
-        """Give the n-gram layer its table (the build's ``ngram.i8``) and its hashing numbers."""
-        spec = self.args.ngram_table or json.loads((Path(folder) / "config.json").read_text()).get("ngram_table")
-        table = NgramTable(folder, spec)
+        """Give the n-gram layer its table (the build's ``ngram.i8`` or safetensors shards) and its hashing numbers."""
+        folder = Path(folder)
+        cfg = json.loads((folder / "config.json").read_text())
+        spec = self.args.ngram_table or cfg.get("ngram_table")
+        if spec is not None:
+            table = NgramTable(folder, spec)
+        else:
+            table = SafetensorsNgramTable(folder, cfg.get("quantization"), getattr(self, "_ngram_weight_scale", 1.0))
         object.__setattr__(self.language_model, "_folder", str(folder))  # (where qwen4_fast finds the drafting head)
         for layer in self.layers:
             if "ple" in layer:

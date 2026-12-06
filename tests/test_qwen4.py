@@ -439,3 +439,77 @@ def test_a_fused_gated_delta_step_is_the_reference_step():
     for i in range(6, 20):
         x, y = ref(toks[:, i:i + 1], a), fused(toks[:, i:i + 1], b)
         assert float(mx.abs(x - y).max()) < 1e-4 * (1 + float(mx.abs(x).max())), i
+
+
+def test_safetensors_ngram_table_matches_mlx_dequantize(tmp_path):
+    """SafetensorsNgramTable reads 4-bit group-32 affine shards via preadv and matches mx.dequantize."""
+    import json
+
+    mx.random.seed(7)
+    rows_per_shard, dim = 40, 64
+    prefix = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards."
+    tensors_a, tensors_b, ref_rows, quant = {}, {}, [], {}
+    for sid, target in ((0, tensors_a), (1, tensors_b)):
+        w = mx.random.normal((rows_per_shard, dim)).astype(mx.bfloat16)
+        wq, sc, bi = mx.quantize(w, group_size=32, bits=4)
+        mx.eval(wq, sc, bi)
+        ref_rows.append(np.array(mx.dequantize(wq, sc, bi, group_size=32, bits=4, dtype=mx.float32)))
+        target[f"{prefix}{sid}.weight"] = wq
+        target[f"{prefix}{sid}.scales"] = sc
+        target[f"{prefix}{sid}.biases"] = bi
+        quant[f"{prefix}{sid}"] = {"bits": 4, "group_size": 32, "mode": "affine"}
+    mx.save_safetensors(str(tmp_path / "model-00001-of-00002.safetensors"), tensors_a)
+    mx.save_safetensors(str(tmp_path / "model-00002-of-00002.safetensors"), tensors_b)
+    wmap = {k: "model-00001-of-00002.safetensors" for k in tensors_a}
+    wmap.update({k: "model-00002-of-00002.safetensors" for k in tensors_b})
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wmap}))
+    table = q.SafetensorsNgramTable(tmp_path, quant, weight_scale=0.5)
+    table.KEEP = 16
+    ref = np.concatenate(ref_rows, axis=0) * 0.5
+    rs = np.random.RandomState(2)
+    for shape in ((1, 3, 4), (2, 10, 8)):
+        ids = rs.randint(0, rows_per_shard * 2, shape)
+        got = table.rows(ids)
+        want = ref[ids.reshape(-1)].reshape(*shape, dim)
+        assert np.allclose(got, want, rtol=1e-2, atol=5e-3) and len(table.seen) <= 16
+        assert mx.array_equal(mx.array(got).astype(mx.bfloat16), mx.array(want).astype(mx.bfloat16))
+
+
+def test_load_draft_from_index_with_mixed_quant(tmp_path):
+    """load_draft falls back to model.safetensors.index.json and mixes unquantized gate with quantized layers."""
+    import json
+
+    import mlx.nn as nn
+
+    mx.random.seed(11)
+    args = q.TextArgs(**ARGS)
+    m = q.TextModel(args)
+    d = q.Draft(args)
+    qspec = {"group_size": 32, "bits": 4, "mode": "affine"}
+    per_tensor = {}
+
+    def pick(path, mod):
+        if not hasattr(mod, "to_quantized") or path.endswith("mlp.gate") or mod.weight.shape[-1] % 32:
+            return False
+        if "shared_expert." in path:
+            spec = {"group_size": 32, "bits": 8, "mode": "affine"}
+            per_tensor["mtp." + path] = spec
+            return spec
+        return qspec
+
+    nn.quantize(d, class_predicate=pick)
+    mx.eval(d.parameters())
+    from mlx.utils import tree_flatten
+
+    weights = {"mtp." + k: v for k, v in tree_flatten(d.parameters())}
+    weights["other.dummy"] = mx.zeros((2,), dtype=mx.bfloat16)
+    mx.save_safetensors(str(tmp_path / "model-00001-of-00001.safetensors"), weights)
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {k: "model-00001-of-00001.safetensors" for k in weights}})
+    )
+    (tmp_path / "config.json").write_text(json.dumps({"quantization": {**qspec, **per_tensor}}))
+    loaded = q.load_draft(m, tmp_path)
+    assert loaded is not None
+    assert isinstance(loaded.layers[0].mlp.gate, nn.Linear)
+    assert isinstance(loaded.layers[0].mlp.shared_expert.gate_proj, nn.QuantizedLinear)
+    assert loaded.layers[0].mlp.shared_expert.gate_proj.bits == 8
