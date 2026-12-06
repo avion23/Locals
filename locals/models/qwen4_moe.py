@@ -408,21 +408,45 @@ class NgramTable:
             list(self.pool.map(read, range(w)))
 
     def rows(self, ids: np.ndarray) -> np.ndarray:
-        uniq, inv = np.unique(ids.reshape(-1), return_inverse=True)
-        out, seen, keys, miss = np.empty((uniq.size, self.dim), np.float32), self.seen, uniq.tolist(), []
+        keep = self.KEEP
+        buf = getattr(self, "_cache_buf", None)
+        if buf is None or buf.shape[0] != keep:
+            buf = self._cache_buf = np.empty((keep, self.dim), np.float32)
+            self._slot_map = {}
+            self._ring_keys = [None] * keep
+            self._ring_idx = 0
+            self.seen.clear()
+        smap = self._slot_map
+        flat = ids.reshape(-1)
+        if flat.size <= 64:
+            slots = [smap.get(k, -1) for k in flat.tolist()]
+            if -1 not in slots:
+                return buf[slots].reshape(*ids.shape, self.dim)
+        uniq, inv = np.unique(flat, return_inverse=True)
+        out, keys, miss = np.empty((uniq.size, self.dim), np.float32), uniq.tolist(), []
         for i, r in enumerate(keys):
-            row = seen.get(r)
-            if row is None:
+            s = smap.get(r, -1)
+            if s < 0:
                 miss.append(i)
             else:
-                out[i] = row
+                out[i] = buf[s]
         if miss:
             got = self._read(uniq[miss])
             out[miss] = got
-            for j, i in enumerate(miss):
-                seen[keys[i]] = got[j]
-            while len(seen) > self.KEEP:
-                del seen[next(iter(seen))]  # (the row read longest ago)
+            start_j = max(0, len(miss) - keep)
+            seen, rkeys, ridx = self.seen, self._ring_keys, self._ring_idx
+            for j in range(start_j, len(miss)):
+                k = keys[miss[j]]
+                old_k = rkeys[ridx]
+                if old_k is not None:
+                    smap.pop(old_k, None)
+                    seen.pop(old_k, None)
+                buf[ridx] = got[j]
+                smap[k] = ridx
+                rkeys[ridx] = k
+                seen[k] = buf[ridx]
+                ridx = (ridx + 1) % keep
+            self._ring_idx = ridx
         return out[inv].reshape(*ids.shape, -1)
 
 
@@ -561,6 +585,20 @@ class PLE(nn.Module):
         """Table rows for each token of ``tokens`` (B, L) int64 after the ``before`` (B, 2) tokens: (B, L, 16)."""
         mult, offsets, sizes = self.consts
         B, L = tokens.shape
+        if L == 1 and self.context == 2:
+            t0 = tokens[:, 0]
+            if before is None:
+                b0 = b1 = np.full((B,), self.eos, dtype=np.int64)
+            else:
+                b0, b1 = before[:, 0], before[:, 1]
+            s2 = np.where(b1 == self.eos, self.eos, b0)
+            with np.errstate(over="ignore"):
+                m2 = np.bitwise_xor(t0 * mult[0], b1 * mult[1])
+                m3 = np.bitwise_xor(m2, s2 * mult[2])
+            out = np.empty((B, 1, 2 * self.per), dtype=np.int64)
+            out[:, 0, : self.per] = np.remainder(m2[:, None], sizes[: self.per]) + offsets[: self.per]
+            out[:, 0, self.per :] = np.remainder(m3[:, None], sizes[self.per :]) + offsets[self.per :]
+            return out
         hist = np.concatenate([np.full((B, self.context), self.eos, np.int64) if before is None else before, tokens], axis=1)
         n = hist.shape[1]
         at = np.arange(n)
@@ -587,12 +625,13 @@ class PLE(nn.Module):
             hist = np.concatenate([np.full((hist.shape[0], self.context - hist.shape[1]), self.eos, np.int64), hist], axis=1)
         return hist[:, -self.context:]
 
-    def __call__(self, streams: mx.array, tokens: mx.array, state: Optional[Any] = None) -> mx.array:
-        B, L, wide = streams.shape
-        toks = np.array(tokens).astype(np.int64)
-        before = np.array(state[1]).astype(np.int64) if state is not None and state[1] is not None else None
-        emb = mx.array(self.table.rows(self.ids(toks, before)).reshape(B, L, -1)).astype(streams.dtype)
-        # (rows read together and padded on the right: each row's state is the one at its own end)
+    def _lookup_embed(self, tokens: mx.array, state: Optional[Any], B: int, L: int, dtype):
+        toks = np.asarray(tokens, dtype=np.int64)
+        before = None
+        if state is not None and state[1] is not None:
+            hc = getattr(state, "_host_last", None)
+            before = hc[1] if (hc is not None and hc[0] is state[1]) else np.asarray(state[1], dtype=np.int64)
+        emb = mx.array(self.table.rows(self.ids(toks, before)).reshape(B, L, -1)).astype(dtype)
         lengths = getattr(state, "lengths", None)
         ends = None if lengths is None else [min(max(int(n), 0), L) for n in lengths.tolist()]
         if state is not None:
@@ -601,15 +640,26 @@ class PLE(nn.Module):
             else:
                 last = np.concatenate([self._last(None if before is None else before[b: b + 1], toks[b: b + 1, :n])
                                        if n or before is None else before[b: b + 1] for b, n in enumerate(ends)])
-            state[1] = mx.array(last.astype(np.float32))  # (as floats, exact: the engine keeps a layer's arrays as one kind)
-            if getattr(state, "want_states", False) and L > 1:  # (what the engine takes a pass back to: as fuse.py's layers)
+            last_mx = mx.array(last.astype(np.float32))
+            state[1] = last_mx
+            state._host_last = (last_mx, last)
+            if getattr(state, "want_states", False) and L > 1:
                 state.token_states = mx.array(np.stack([self._last(before, toks[:, : i + 1]) for i in range(L)]).astype(np.float32))
+        return emb, ends
+
+    def _project_kv(self, emb: mx.array):
+        return self.key_proj(emb), self.value_proj(emb)
+
+    def __call__(self, streams: mx.array, tokens: mx.array, state: Optional[Any] = None) -> mx.array:
+        B, L, wide = streams.shape
+        emb, ends = self._lookup_embed(tokens, state, B, L, streams.dtype)
         shape = (B, L, self.n, self.dims)
-        key = self.norm_key(self.key_proj(emb)).reshape(shape).astype(mx.float32)
+        k_raw, v_raw = self._project_kv(emb)
+        key = self.norm_key(k_raw).reshape(shape).astype(mx.float32)
         query = self.norm_query(streams).reshape(shape).astype(mx.float32)
         gate = (key * query).sum(axis=-1, keepdims=True) / (self.dims ** 0.5)
         gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)
-        gated = (mx.sigmoid(gate) * self.value_proj(emb).astype(mx.float32)[..., None, :]).reshape(B, L, wide).astype(streams.dtype)
+        gated = (mx.sigmoid(gate) * v_raw.astype(mx.float32)[..., None, :]).reshape(B, L, wide).astype(streams.dtype)
         normed = self.norm_conv(gated)
         keep = (self.kernel - 1) * self.dilation
         prev = state[0] if state is not None and state[0] is not None else mx.zeros((B, keep, wide), dtype=normed.dtype)
