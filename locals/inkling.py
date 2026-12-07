@@ -1805,10 +1805,9 @@ def fuse(model) -> int:
     # What does not fit there goes to the SSD (the engine's disk cache, which kept system prompts alone): a
     # conversation's prefix every 2,048 tokens read, 7 s of reading for about half a second of writing.
     object.__setattr__(model, "disk_checkpoint_tokens", 2048)
-    # A pass over n tokens of one text takes about 25 + 6 n ms where a step takes 28 (attention's weights and the
-    # output layer are read once, and so is an expert, for the tokens that share it: 12 n with MLX's gather): a
-    # drafted token costs a quarter of a step, and a draft may be as long as a pass in kernels.
-    object.__setattr__(model, "draft_token_cost", 0.12)
+    # With split-K Flash-Decode and multi-core routing, a 1-token step is ~13.7 ms and an n-token verify pass is
+    # ~13.7 + 2.55*(n-1) ms (~0.18 steps/drafted token; ~3.5 ms DSpark pass + pipeline handoff ~0.35 steps).
+    object.__setattr__(model, "draft_token_cost", float(os.environ.get("LOCALS_INKLING_DRAFT_TOKEN_COST", "0.18")))
     object.__setattr__(model, "draft_max", SEQ_MAX - 1)
     # The server keeps a prompt's prefixes to start later requests from (the system part, the conversation before
     # the last message, where the reply starts) only from 1,024 tokens: shorter ones are cheaper to read again on
@@ -1820,16 +1819,14 @@ def fuse(model) -> int:
     # mask from the automaton each step instead (locals/walk.py; forced spans still go in one pass).
     object.__setattr__(model, "walk_constraints", True)
     if "mtp" in model:  # the build's draft model (locals/inkling_draft.py); LOCALS_INKLING_DRAFT=0: as if it had none
-        import os
-
         if os.environ.get("LOCALS_INKLING_DRAFT", "1") == "0":
             text.taps = None
             object.__setattr__(model, "draft_off", True)
         else:
             model.mtp.bind(model)
-            object.__setattr__(model, "draft_model_cost", float(os.environ.get("LOCALS_INKLING_DRAFT_COST", "0.20")))
-            object.__setattr__(model, "draft_min_p", float(os.environ.get("LOCALS_INKLING_DRAFT_P", "0.52")))
-            object.__setattr__(model, "draft_min_cum", float(os.environ.get("LOCALS_INKLING_DRAFT_CUM", "0.30")))
+            object.__setattr__(model, "draft_model_cost", float(os.environ.get("LOCALS_INKLING_DRAFT_COST", "0.35")))
+            object.__setattr__(model, "draft_min_p", float(os.environ.get("LOCALS_INKLING_DRAFT_P", "0.60")))
+            object.__setattr__(model, "draft_min_cum", float(os.environ.get("LOCALS_INKLING_DRAFT_CUM", "0.38")))
     return len(text.layers)
 
 

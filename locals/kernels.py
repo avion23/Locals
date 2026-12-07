@@ -1508,6 +1508,8 @@ def tune_model(model, mode: str = "auto", log=None) -> dict:
     if mode in ("auto", "background"):
         missing = tune_pending(model, max_m=16)  # the background tuner and the quick procedure go up to 16 rows
         if missing == 0:  # everything up to 16 rows cached (or shipped): compile the chosen kernels, nothing to tune
+            if mode == "auto":
+                gdn_model_tune(model, log=log)  # (8-bit/oQ4e builds have 0 4-bit 2D layers: still time GDN prefill)
             _DEFER = mode == "background"  # a server never tunes in the middle of a request (more rows stay on MLX's)
             warmup(model, range(1, 17))
             return {"mode": "cached"}
