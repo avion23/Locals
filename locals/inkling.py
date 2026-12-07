@@ -641,42 +641,87 @@ _ATTEND_SRC = """
     }
 """
 
-_ROUTE_SRC = """
-    constexpr int D4 = D / 4;
-    const uint row = threadgroup_position_in_grid.x;
-    const uint tid = thread_position_in_threadgroup.x;
-    const int e = tid / PARTS, part = tid % PARTS;
-    threadgroup float score[E];
-    threadgroup float chosen[K];
-    const device T* xp = x + size_t(row) * D;
+_ROUTE_DOTS_SRC = """
+    constexpr int D4 = D / 4, NSG = 4;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint mb = threadgroup_position_in_grid.y;
+    const int e = int(threadgroup_position_in_grid.x * NSG + sg);
+    if (e >= E) return;
+    const int M = x_shape[0];
+    const int m0 = int(mb) * NB;
     const device WT* wp = w + size_t(e) * D;
-    float dot_v = 0.0f;
-    for (int i = part; i < D4; i += PARTS) {
-        dot_v += dot(load_f4_<T>(xp + i * 4), load_f4_<WT>(wp + i * 4));
-    }
-    for (int d = D4 * 4 + part; d < D; d += PARTS) {
-        dot_v += float(xp[d]) * float(wp[d]);
-    }
-    if (PARTS >= 16) dot_v += simd_shuffle_xor(dot_v, 8);
-    if (PARTS >= 8) dot_v += simd_shuffle_xor(dot_v, 4);
-    if (PARTS >= 4) dot_v += simd_shuffle_xor(dot_v, 2);
-    if (PARTS >= 2) dot_v += simd_shuffle_xor(dot_v, 1);
-    if (part == 0) score[e] = sigmoid_(dot_v);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (part == 0) {  // its place among score + bias (the lower expert first at a tie); the K first are chosen
-        const float mine = score[e] + bias[e];
-        int rank = 0;
-        for (int i = 0; i < E; i++) {
-            const float other = score[i] + bias[i];
-            rank += (other > mine || (other == mine && i < e)) ? 1 : 0;
+    float a[NB];
+    UNROLL for (int b = 0; b < NB; b++) a[b] = 0.0f;
+    for (int i = int(lane); i < D4; i += 32) {
+        const float4 wv = load_f4_<WT>(wp + i * 4);
+        UNROLL for (int b = 0; b < NB; b++) {
+            const int mi = min(m0 + b, M - 1);
+            a[b] += dot(load_f4_<T>(x + size_t(mi) * D + i * 4), wv);
         }
-        if (rank < K) { inds[size_t(row) * K + rank] = uint(e); chosen[rank] = score[e]; }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < K) {  // weights without the bias
+    for (int d = D4 * 4 + int(lane); d < D; d += 32) {
+        const float wv = float(wp[d]);
+        UNROLL for (int b = 0; b < NB; b++) {
+            const int mi = min(m0 + b, M - 1);
+            a[b] += float(x[size_t(mi) * D + d]) * wv;
+        }
+    }
+    UNROLL for (int b = 0; b < NB; b++) {
+        const float s = simd_sum(a[b]);
+        if (lane == 0 && m0 + b < M) {
+            const float sv = sigmoid_(s);
+            scores[size_t(m0 + b) * E + e] = isnan(sv) ? 0.0f : sv;
+        }
+    }
+"""
+
+_ROUTE_PICK_SRC = """
+    constexpr int PER = (E + 31) / 32;
+    const uint row = thread_position_in_grid.x / 32;
+    const uint lane = thread_index_in_simdgroup;
+    float sc[PER], sb[PER];
+    UNROLL for (int j = 0; j < PER; j++) {
+        const int e = int(lane) + 32 * j;
+        if (e < E) {
+            const float s = scores[size_t(row) * E + e];
+            const float b_val = s + float(bias[e]);
+            sc[j] = s;
+            sb[j] = isnan(b_val) ? -1e30f : b_val;
+        } else {
+            sc[j] = 0.0f;
+            sb[j] = -INFINITY;
+        }
+    }
+    float picked[K];
+    uint which[K];
+    UNROLL for (int r = 0; r < K; r++) {
+        float best = -INFINITY;
+        uint best_e = uint(E);
+        UNROLL for (int j = 0; j < PER; j++) {
+            const uint e = lane + 32u * uint(j);
+            if (sb[j] > best) { best = sb[j]; best_e = e; }
+        }
+        const float top = simd_max(best);
+        const uint win = min(simd_min(best == top ? best_e : uint(E)), uint(E - 1));
+        float win_sc = 0.0f;
+        UNROLL for (int j = 0; j < PER; j++) {
+            if (lane + 32u * uint(j) == win) {
+                win_sc = sc[j];
+                sb[j] = -INFINITY;
+            }
+        }
+        picked[r] = simd_sum(win_sc);
+        which[r] = win;
+    }
+    if (lane == 0) {
         float sum = 0.0f;
-        for (int k = 0; k < K; k++) sum += chosen[k];
-        weights[size_t(row) * K + tid] = chosen[tid] / (sum + 1e-20f) * prm[0];
+        UNROLL for (int r = 0; r < K; r++) sum += picked[r];
+        const float inv = prm[0] / (sum + 1e-20f);
+        UNROLL for (int r = 0; r < K; r++) {
+            inds[size_t(row) * K + r] = which[r];
+            weights[size_t(row) * K + r] = picked[r] * inv;
+        }
     }
 """
 
@@ -1332,14 +1377,19 @@ def route(x, weight, bias, k: int, route_scale: float):
     their weights (the scores, normalized to sum to ``route_scale``)."""
     E, D = weight.shape
     M = x.size // D
-    parts = 1
-    while parts * 2 <= 8 and E * parts * 2 <= 1024:
-        parts *= 2
-    return _kernel("route", ["x", "w", "bias", "prm"], ["inds", "weights"], _ROUTE_SRC)(
-        inputs=[x, weight, bias, _f(route_scale)],
-        template=[("T", x.dtype), ("WT", weight.dtype), ("D", D), ("E", E), ("K", k), ("PARTS", parts)],
-        grid=(M * E * parts, 1, 1), threadgroup=(E * parts, 1, 1), output_shapes=[(M, k), (M, k)],
-        output_dtypes=[mx.uint32, _F32])
+    nb = M if M <= 8 else 8
+    nb_grid = (M + nb - 1) // nb
+    ntg = (E + 3) // 4
+    (scores,) = _kernel("route_dots", ["x", "w"], ["scores"], _ROUTE_DOTS_SRC)(
+        inputs=[x.reshape(M, D), weight],
+        template=[("T", x.dtype), ("WT", weight.dtype), ("D", D), ("E", E), ("NB", nb)],
+        grid=(ntg * 128, nb_grid, 1), threadgroup=(128, 1, 1),
+        output_shapes=[(M, E)], output_dtypes=[_F32])
+    return _kernel("route_pick", ["scores", "bias", "prm"], ["inds", "weights"], _ROUTE_PICK_SRC)(
+        inputs=[scores, bias, _f(route_scale)],
+        template=[("E", E), ("K", k)],
+        grid=(M * 32, 1, 1), threadgroup=(32, 1, 1),
+        output_shapes=[(M, k), (M, k)], output_dtypes=[mx.uint32, _F32])
 
 
 def _qkv3_q8(xq, xk, xv, stack, n1: int, n2: int) -> mx.array:

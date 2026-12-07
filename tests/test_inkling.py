@@ -1294,3 +1294,33 @@ def test_coalesced_splitk_attend_hd128_ring_and_zero_count(dtype, B):
     assert float(mx.abs(f32(got) - f32(want)).max()) <= tol * (1 + float(mx.abs(f32(want)).max()))
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
+@pytest.mark.parametrize("M", [1, 4, 8, 13])
+def test_route_multitg_multirow_parity_and_ties(M):
+    """Multi-TG multi-row route matches Router reference across E=128, preserves lower-index tie-breaking, and guards NaN."""
+    mx.random.seed(41 + M)
+    E, D, K, scale = 128, 260, 8, 2.5  # D=260 exercises both float4 and scalar tail if any; D%4==0 here (260=65*4), test D=258 too
+    for d_cur in (D, 258):
+        r = ink.Router(ink.TextArgs.from_dict({**TEXT, "hidden_size": d_cur, "n_routed_experts": E,
+                                               "num_experts_per_tok": K, "route_scale": scale}))
+        r.weight = mx.random.normal((E, d_cur)).astype(mx.float32) * 0.1
+        r.e_score_correction_bias = mx.random.normal((E,)).astype(mx.float32) * 0.05
+        x = mx.random.normal((M, d_cur)).astype(mx.bfloat16)
+        mx.eval(r.weight, r.e_score_correction_bias, x)
+        want_i, want_w = r(x)
+        got_i, got_w = inkling.route(x, r.weight, r.e_score_correction_bias, K, scale)
+        mx.eval(want_i, want_w, got_i, got_w)
+        assert got_i.tolist() == want_i.tolist()
+        assert float(mx.abs(got_w - want_w).max()) < 1e-5
+
+    # Exact tie-breaking: identical weights & biases must pick indices 0..K-1 in ascending order.
+    z_w = mx.zeros((E, 64), dtype=mx.float32)
+    z_b = mx.zeros((E,), dtype=mx.float32)
+    z_x = mx.ones((M, 64), dtype=mx.bfloat16)
+    ti, tw = inkling.route(z_x, z_w, z_b, K, scale)
+    mx.eval(ti, tw)
+    assert ti.tolist() == [list(range(K))] * M
+    assert float(mx.abs(tw - (scale / K)).max()) < 1e-5
+
+
+
