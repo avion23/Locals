@@ -496,86 +496,148 @@ _KV_SRC = """
 """
 
 _ATTEND_SRC = """
-    constexpr int NS = TG / 32;
-    constexpr int G = HQ / HKV;  // query heads of one key/value head: a threadgroup, the keys and values read once
-    constexpr int CH = TG / HD;  // the chunks of keys a value's sum is made in
-    constexpr int CK = (TG + CH - 1) / CH;
-    const uint kvh = threadgroup_position_in_grid.x;
+    constexpr int NS = 4;
+    constexpr int G = HQ / HKV;
+    constexpr int P4 = (HD + 127) / 128;
+    constexpr bool FULL = (HD == P4 * 128);
+    const uint block_id = threadgroup_position_in_grid.x;
+    const uint kvh = block_id / NSPLIT;
+    const uint sp = block_id % NSPLIT;
     const uint row = threadgroup_position_in_grid.y;
-    const uint t = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup;
     const uint sg = simdgroup_index_in_threadgroup;
     const int S = keys_shape[2], M = q_shape[0];
-    const int brow = SEQ ? 0 : int(row);  // (rows of one text share its keys)
-    const int idx = meta[0], count = counts[brow];
+    const int idx = meta[0];
+    const int brow = SEQ ? 0 : int(row);
+    const int count = counts[brow];
     const float scale = prm[0];
-    threadgroup float p[G][TG];
-    threadgroup float part[G][TG];
-    threadgroup float buf[G][NS];
-    threadgroup float red[G];
     const device T* kp = keys + size_t(brow) * keys_strides[0] + size_t(kvh) * keys_strides[1];
     const device T* vp = values + size_t(brow) * values_strides[0] + size_t(kvh) * values_strides[1];
-    const size_t qb = (size_t(row) * HQ + kvh * G) * HD;  // the first of the G query heads
+    const size_t ks2 = keys_strides[2], vs2 = values_strides[2];
+    const size_t qb = (size_t(row) * HQ + kvh * G) * HD;
 
-    // Keys by their place in time: the query's own is ``last`` (a text's tokens: the keys after it are later
-    // tokens of the pass), a thread takes the key ``first + t``, in slot (place + idx) % S of a window written
-    // round and round
     const int last = SEQ ? S - M + int(row) : S - 1;
-    const int first = max(0, last - (TG - 1));
-    const int place = first + int(t);
-    const bool seen = place <= last && place >= S - count && (WINDOW == 0 || last - place < WINDOW);
-    float sc[G], m[G], z[G];
-    for (int g = 0; g < G; g++) sc[g] = -INFINITY;
-    if (seen) {
-        const device T* ks = kp + size_t((place + idx) % S) * keys_strides[2];
-        for (int g = 0; g < G; g++) sc[g] = 0.0f;
-        for (int d = 0; d < HD; d++) {
-            const float kd = float(ks[d]);
-            for (int g = 0; g < G; g++) sc[g] += float(q[qb + g * HD + d]) * kd;
+    const int first = max(0, max(S - count, WINDOW > 0 ? last - WINDOW + 1 : 0));
+    const int total = max(0, last - first + 1);
+    const int chunk = (total + NSPLIT - 1) / NSPLIT;
+    const int k_beg = first + int(sp) * chunk;
+    const int k_end = min(last + 1, k_beg + chunk);
+
+    float4 qv[G][P4];
+    float4 oc[G][P4];
+    float mc[G], lc[G];
+    UNROLL for (int g = 0; g < G; g++) {
+        mc[g] = -INFINITY;
+        lc[g] = 0.0f;
+        UNROLL for (int c = 0; c < P4; c++) {
+            const int d = c * 128 + int(lane) * 4;
+            qv[g][c] = (FULL || d < HD) ? (load_f4_(q + qb + size_t(g) * HD + d) * scale) : float4(0.0f);
+            oc[g][c] = float4(0.0f);
+        }
+    }
+
+    for (int place = k_beg + int(sg); place < k_end; place += NS) {
+        const size_t slot = size_t((place + idx) % S);
+        const device T* ks = kp + slot * ks2;
+        const device T* vs = vp + slot * vs2;
+        float4 kk[P4], vv[P4];
+        UNROLL for (int c = 0; c < P4; c++) {
+            const int d = c * 128 + int(lane) * 4;
+            kk[c] = (FULL || d < HD) ? load_f4_(ks + d) : float4(0.0f);
+            vv[c] = (FULL || d < HD) ? load_f4_(vs + d) : float4(0.0f);
         }
         const int dist = last - place;
-        for (int g = 0; g < G; g++)
-            sc[g] = sc[g] * scale + (dist < R ? float(bias[(size_t(row) * HQ + kvh * G + g) * R + dist]) : 0.0f);
+        UNROLL for (int g = 0; g < G; g++) {
+            float dq = 0.0f;
+            UNROLL for (int c = 0; c < P4; c++) dq += dot(qv[g][c], kk[c]);
+            const float b_rel = dist < R ? float(bias[(size_t(row) * HQ + kvh * G + g) * R + dist]) : 0.0f;
+            const float s = simd_sum(dq) + b_rel;
+            if (s > mc[g]) {
+                const float alpha = (mc[g] == -INFINITY) ? 0.0f : metal::exp(mc[g] - s);
+                lc[g] = fma(lc[g], alpha, 1.0f);
+                UNROLL for (int c = 0; c < P4; c++) oc[g][c] = fma(oc[g][c], alpha, vv[c]);
+                mc[g] = s;
+            } else {
+                const float e = metal::exp(s - mc[g]);
+                lc[g] += e;
+                UNROLL for (int c = 0; c < P4; c++) oc[g][c] = fma(vv[c], e, oc[g][c]);
+            }
+        }
     }
-    for (int g = 0; g < G; g++) { const float v = simd_max(sc[g]); if (lane == 0) buf[g][sg] = v; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) for (int g = 0; g < G; g++) {
-        const float v = simd_max(lane < NS ? buf[g][lane] : -INFINITY);
-        if (lane == 0) red[g] = v;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int g = 0; g < G; g++) {
-        m[g] = max(red[g], float(sinks[size_t(row) * HQ + kvh * G + g]));
-        const float e = seen ? metal::precise::exp(sc[g] - m[g]) : 0.0f;
-        p[g][t] = e;
-        z[g] = simd_sum(e);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int g = 0; g < G; g++) if (lane == 0) buf[g][sg] = z[g];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0) for (int g = 0; g < G; g++) {
-        const float v = simd_sum(lane < NS ? buf[g][lane] : 0.0f);
-        if (lane == 0) red[g] = v;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    // (the sink takes weight and has no value)
-    for (int g = 0; g < G; g++) z[g] = red[g] + metal::precise::exp(float(sinks[size_t(row) * HQ + kvh * G + g]) - m[g]);
 
-    const int d = t % HD, ch = t / HD;
-    float o[G];
-    for (int g = 0; g < G; g++) o[g] = 0.0f;
-    for (int i = ch * CK; i < min(last - first + 1, (ch + 1) * CK); i++) {
-        const float vd = float(vp[size_t((first + i + idx) % S) * values_strides[2] + d]);
-        for (int g = 0; g < G; g++) o[g] += p[g][i] * vd;
+    threadgroup float sm[G][NS];
+    threadgroup float sl[G][NS];
+    threadgroup float4 so[G][NS][P4 * 32];
+    UNROLL for (int g = 0; g < G; g++) {
+        if (lane == 0) {
+            sm[g][sg] = mc[g];
+            sl[g][sg] = lc[g];
+        }
+        UNROLL for (int c = 0; c < P4; c++) {
+            so[g][sg][c * 32 + lane] = oc[g][c];
+        }
     }
-    for (int g = 0; g < G; g++) part[g][t] = o[g];
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (ch == 0) for (int g = 0; g < G; g++) {
-        float v = o[g];
-        for (int c = 1; c < CH; c++) v += part[g][c * HD + d];
-        v = float(T(v / z[g]));
-        const size_t at = (kvh * G + g) * HD + d;
-        out[size_t(row) * HQ * HD + at] = T(v * sigmoid_(float(gate[size_t(row) * GW + GOFF + at])));
+
+    for (int g = int(sg); g < G; g += NS) {
+        const size_t h = kvh * G + size_t(g);
+        if constexpr (NSPLIT == 1) {
+            const float sink = float(sinks[size_t(row) * HQ + h]);
+            float m = sink;
+            UNROLL for (int s_i = 0; s_i < NS; s_i++) m = max(m, sm[g][s_i]);
+            float z = metal::exp(sink - m);
+            float4 acc[P4];
+            UNROLL for (int c = 0; c < P4; c++) acc[c] = float4(0.0f);
+            UNROLL for (int s_i = 0; s_i < NS; s_i++) {
+                const float l_i = sl[g][s_i];
+                if (l_i > 0.0f) {
+                    const float w = metal::exp(sm[g][s_i] - m);
+                    z += l_i * w;
+                    UNROLL for (int c = 0; c < P4; c++) acc[c] = fma(so[g][s_i][c * 32 + lane], w, acc[c]);
+                }
+            }
+            const float inv_z = 1.0f / z;
+            UNROLL for (int c = 0; c < P4; c++) {
+                const int d = c * 128 + int(lane) * 4;
+                if (FULL || d < HD) {
+                    const size_t at = h * HD + size_t(d);
+                    const float4 gv = load_f4_(gate + size_t(row) * GW + GOFF + at);
+                    const size_t oo = size_t(row) * HQ * HD + at;
+                    out[oo + 0] = T(float(T(acc[c].x * inv_z)) * (1.0f / (1.0f + metal::exp(-gv.x))));
+                    out[oo + 1] = T(float(T(acc[c].y * inv_z)) * (1.0f / (1.0f + metal::exp(-gv.y))));
+                    out[oo + 2] = T(float(T(acc[c].z * inv_z)) * (1.0f / (1.0f + metal::exp(-gv.z))));
+                    out[oo + 3] = T(float(T(acc[c].w * inv_z)) * (1.0f / (1.0f + metal::exp(-gv.w))));
+                }
+            }
+        } else {
+            float m = -INFINITY;
+            UNROLL for (int s_i = 0; s_i < NS; s_i++) m = max(m, sm[g][s_i]);
+            float l = 0.0f;
+            float4 acc[P4];
+            UNROLL for (int c = 0; c < P4; c++) acc[c] = float4(0.0f);
+            if (m > -INFINITY) {
+                UNROLL for (int s_i = 0; s_i < NS; s_i++) {
+                    const float l_i = sl[g][s_i];
+                    if (l_i > 0.0f) {
+                        const float w = metal::exp(sm[g][s_i] - m);
+                        l += l_i * w;
+                        UNROLL for (int c = 0; c < P4; c++) acc[c] = fma(so[g][s_i][c * 32 + lane], w, acc[c]);
+                    }
+                }
+            }
+            const size_t ml_idx = size_t(sp * M + row) * HQ + h;
+            if (lane == 0) {
+                part_m[ml_idx] = m;
+                part_l[ml_idx] = l;
+            }
+            const size_t po = ml_idx * HD;
+            UNROLL for (int c = 0; c < P4; c++) {
+                const int d = c * 128 + int(lane) * 4;
+                if (FULL || d < HD) {
+                    *((device packed_float4*)(part_o + po + d)) = acc[c];
+                }
+            }
+        }
     }
 """
 
@@ -899,28 +961,38 @@ _ATTEND_SEQ_S1_SRC = """
 """
 
 _ATTEND_SEQ_S2_SRC = """
-    const uint h = threadgroup_position_in_grid.x;
+    constexpr int P4 = (HD + 127) / 128;
+    constexpr bool FULL = (HD == P4 * 128);
+    const uint h = thread_position_in_grid.x / 32;
     const uint r = threadgroup_position_in_grid.y;
-    const uint d = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    if (h >= HQ) return;
     const int M = gate_shape[0];
-    float m = float(sinks[size_t(r) * HQ + h]);
-    UNROLL for (int sp = 0; sp < NSPLIT; sp++) {
-        m = max(m, part_m[size_t(sp * M + r) * HQ + h]);
-    }
-    float z = metal::precise::exp(float(sinks[size_t(r) * HQ + h]) - m);
-    float acc = 0.0f;
-    UNROLL for (int sp = 0; sp < NSPLIT; sp++) {
-        const float ms = part_m[size_t(sp * M + r) * HQ + h];
-        const float ls = part_l[size_t(sp * M + r) * HQ + h];
-        if (ls > 0.0f) {
-            const float w = metal::precise::exp(ms - m);
-            z += ls * w;
-            acc = fma(part_o[(size_t(sp * M + r) * HQ + h) * HD + d], w, acc);
+    const float sink = float(sinks[size_t(r) * HQ + h]);
+    const float ms = lane < NSPLIT ? part_m[size_t(lane * M + r) * HQ + h] : -INFINITY;
+    const float ls = lane < NSPLIT ? part_l[size_t(lane * M + r) * HQ + h] : 0.0f;
+    const float m = max(sink, simd_max(ms));
+    const float ws = (lane < NSPLIT && ls > 0.0f) ? metal::exp(ms - m) : 0.0f;
+    const float z = simd_sum(ls * ws) + metal::exp(sink - m);
+    const float inv_z = 1.0f / z;
+    float w_sp[NSPLIT];
+    UNROLL for (ushort sp = 0; sp < NSPLIT; sp++) w_sp[sp] = simd_broadcast(ws, sp);
+    UNROLL for (int c = 0; c < P4; c++) {
+        const int d = c * 128 + int(lane) * 4;
+        if (FULL || d < HD) {
+            float4 acc = float4(0.0f);
+            UNROLL for (int sp = 0; sp < NSPLIT; sp++) {
+                acc = fma(*((const device packed_float4*)(part_o + (size_t(sp * M + r) * HQ + h) * HD + d)), w_sp[sp], acc);
+            }
+            const size_t at = size_t(h) * HD + size_t(d);
+            const float4 gv = load_f4_(gate + size_t(r) * GW + GOFF + at);
+            const size_t oo = size_t(r) * HQ * HD + at;
+            out[oo + 0] = T(float(T(acc.x * inv_z)) * (1.0f / (1.0f + metal::exp(-gv.x))));
+            out[oo + 1] = T(float(T(acc.y * inv_z)) * (1.0f / (1.0f + metal::exp(-gv.y))));
+            out[oo + 2] = T(float(T(acc.z * inv_z)) * (1.0f / (1.0f + metal::exp(-gv.z))));
+            out[oo + 3] = T(float(T(acc.w * inv_z)) * (1.0f / (1.0f + metal::exp(-gv.w))));
         }
     }
-    const float v = float(T(acc / z));
-    const size_t at = size_t(h) * HD + d;
-    out[size_t(r) * HQ * HD + at] = T(v * sigmoid_(float(gate[size_t(r) * GW + GOFF + at])));
 """
 
 _kernels: dict = {}
@@ -1087,20 +1159,42 @@ def window(hd: int) -> int:
 
 def attend(q, keys, values, bias, sinks, gate, idx: int, counts, scale: float, gate_at: int = 0, window_size: int = 0,
            seq: bool = False):
-    """Attention of each row's one query (M, heads, hd) over its window, ``keys`` and ``values`` (M, kv_heads, S,
-    hd) with S <= window(hd), as the cache holds them: ``idx`` is the slot after the newest key (0: the keys are in order) and
-    ``counts`` (M,) int32 each row's number of real keys, its newest (a batch's shorter rows are padded). With the bias by distance (M, heads, R), the sink logits (M, heads) and the sigmoid of
-    ``gate`` on the output (M, heads * hd, or wider with the gate at ``gate_at``): (M, heads * hd). ``seq``: the
-    M queries are one text's consecutive tokens over its keys (1, kv_heads, S, hd), which end with theirs, in
-    order (``idx`` 0): each sees the keys up to its own, the last ``window_size`` of them in a sliding layer."""
+    """Coalesced online-softmax Flash-Decode of each row's query (M, heads, hd) over ``keys`` and ``values``
+    (M or 1, kv_heads, S, hd), with distance ``bias`` (M, heads, R), ``sinks`` (M, heads) and output sigmoid ``gate``."""
     M, heads, hd = q.shape
+    kv_heads, S = keys.shape[1], keys.shape[2]
+    assert hd % 4 == 0 and heads % kv_heads == 0, (hd, heads, kv_heads)
     T = q.dtype
-    TG = window(hd)
-    return _kernel("attend", ["q", "keys", "values", "bias", "sinks", "gate", "meta", "counts", "prm"], ["out"], _ATTEND_SRC, False)(
+    eff = S if window_size == 0 else min(S, window_size)
+    nsplit = 1 if eff <= 64 else (8 if M == 2 else 16)
+    s1_shapes = (
+        [(M, heads * hd), (1,), (1,), (1,)]
+        if nsplit == 1
+        else [(1,), (nsplit * M, heads * hd), (nsplit * M, heads), (nsplit * M, heads)]
+    )
+    out, po, pm, pl = _kernel(
+        "attend", ["q", "keys", "values", "bias", "sinks", "gate", "meta", "counts", "prm"],
+        ["out", "part_o", "part_m", "part_l"], _ATTEND_SRC, False)(
         inputs=[q, keys, values, bias, sinks, gate, _small(mx.int32, (idx,)), counts, _f(scale)],
-        template=[("T", T), ("HQ", heads), ("HKV", keys.shape[1]), ("HD", hd), ("R", bias.shape[-1]), ("TG", TG), ("GW", gate.shape[-1]),
-                  ("GOFF", gate_at), ("WINDOW", window_size), ("SEQ", seq)],
-        grid=(keys.shape[1] * TG, M, 1), threadgroup=(TG, 1, 1), output_shapes=[(M, heads * hd)], output_dtypes=[T])[0]
+        template=[("T", T), ("HQ", heads), ("HKV", kv_heads), ("HD", hd), ("R", bias.shape[-1]),
+                  ("GW", gate.shape[-1]), ("GOFF", gate_at), ("WINDOW", window_size), ("SEQ", seq), ("NSPLIT", nsplit)],
+        grid=(kv_heads * nsplit * 128, M, 1), threadgroup=(128, 1, 1),
+        output_shapes=s1_shapes, output_dtypes=[T, _F32, _F32, _F32])
+    if nsplit == 1:
+        return out
+    return _attend_s2(po, pm, pl, sinks, gate, heads, hd, gate_at, nsplit)
+
+
+def _attend_s2(po, pm, pl, sinks, gate, heads: int, hd: int, gate_at: int, nsplit: int) -> mx.array:
+    M, T = gate.shape[0], sinks.dtype
+    tg2 = min(256, heads * 32)
+    g2 = ((heads * 32 + tg2 - 1) // tg2) * tg2
+    return _kernel("attend_seq_s2", ["part_o", "part_m", "part_l", "sinks", "gate"], ["out"],
+                   _ATTEND_SEQ_S2_SRC, True)(
+        inputs=[po, pm, pl, sinks, gate],
+        template=[("T", T), ("HQ", heads), ("HD", hd), ("GW", gate.shape[-1]), ("GOFF", gate_at), ("NSPLIT", nsplit)],
+        grid=(g2, M, 1), threadgroup=(tg2, 1, 1),
+        output_shapes=[(M, heads * hd)], output_dtypes=[T])[0]
 
 
 _mma_layout_ok = once.mma_layout_ok
@@ -1141,12 +1235,7 @@ def attend_seq_mma(q, keys, values, bias, sinks, gate, idx: int, counts, scale: 
         grid=(kv_heads * nsplit * G * 32, 1, 1), threadgroup=(G * 32, 1, 1),
         output_shapes=[(nsplit * M, heads * hd), (nsplit * M, heads), (nsplit * M, heads)],
         output_dtypes=[_F32, _F32, _F32])
-    return _kernel("attend_seq_s2", ["part_o", "part_m", "part_l", "sinks", "gate"], ["out"],
-                   _ATTEND_SEQ_S2_SRC, True, _MMA_HEADER)(
-        inputs=[po, pm, pl, sinks, gate],
-        template=[("T", T), ("HQ", heads), ("HD", hd), ("GW", gate.shape[-1]), ("GOFF", gate_at), ("NSPLIT", nsplit)],
-        grid=(heads * hd, M, 1), threadgroup=(hd, 1, 1),
-        output_shapes=[(M, heads * hd)], output_dtypes=[T])[0]
+    return _attend_s2(po, pm, pl, sinks, gate, heads, hd, gate_at, nsplit)
 
 
 _SOFT_SRC = """

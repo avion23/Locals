@@ -1259,3 +1259,38 @@ def test_dspark_multipole_kv_compaction_rewind_and_exact_target(monkeypatch, tmp
         got.extend(step_toks)
     assert got == want
 
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+@pytest.mark.parametrize("B", [1, 2, 4])
+def test_coalesced_splitk_attend_hd128_ring_and_zero_count(dtype, B):
+    """Coalesced load_f4_ split-K attend matches reference ink.attend at production HD=128 across wrapped rings,
+    ragged key counts (including count=0 sink-only singularity), and multi-row batches."""
+    if not mx.metal.is_available():
+        pytest.skip("Metal kernels")
+    mx.random.seed(91 + B)
+    H, KV, hd, S, WIN, R = 24, 8, 128, 300, 256, 256
+    q = mx.random.normal((B, H, hd)).astype(dtype)
+    keys = mx.random.normal((B, KV, S, hd)).astype(dtype)
+    values = mx.random.normal((B, KV, S, hd)).astype(dtype)
+    bias = mx.random.normal((B, H, R)).astype(dtype)
+    sinks = mx.random.normal((B, H)).astype(dtype)
+    gate = mx.random.normal((B, H * hd)).astype(dtype)
+    cnt_list = [300, 0, 137, 19][:B]
+    counts = mx.array(cnt_list, dtype=mx.int32)
+    idx = 113
+    got = inkling.attend(q, keys, values, bias, sinks, gate, idx, counts, hd**-0.5, 0, WIN, False)
+    mx.eval(got)
+    assert not bool(mx.isnan(got).any())
+
+    order = [(idx + i) % S for i in range(S)]
+    f32 = lambda a: a.astype(mx.float32)
+    k_ord, v_ord = f32(keys[:, :, order]), f32(values[:, :, order])
+    k_pos = mx.stack([mx.arange(S) - (S - n) for n in cnt_list])
+    q_pos = mx.array([[n - 1] for n in cnt_list])
+    want = ink.attend(f32(q)[:, :, None], k_ord, v_ord, f32(bias)[:, None], f32(sinks)[:, None],
+                      scale=hd**-0.5, window=WIN, q_pos=q_pos, k_pos=k_pos)
+    want = (want.reshape(B, -1).astype(dtype).astype(mx.float32) * mx.sigmoid(f32(gate))).astype(dtype)
+    tol = 1e-4 if dtype == mx.float32 else 2e-2
+    assert float(mx.abs(f32(got) - f32(want)).max()) <= tol * (1 + float(mx.abs(f32(want)).max()))
+
+
