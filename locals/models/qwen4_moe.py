@@ -21,8 +21,11 @@ The gated delta layers are mlx-lm's, with the output norm's gate a sigmoid where
 
 from __future__ import annotations
 
+import contextlib
 import json
+import math
 import os
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -32,8 +35,19 @@ import mlx.nn as nn
 import numpy as np
 from mlx_lm.models import qwen3_5
 from mlx_lm.models.base import BaseModelArgs
+from mlx_lm.models import cache as _mlx_cache
 from mlx_lm.models.cache import ArraysCache, KVCache
 from mlx_lm.models.qwen3_next import Qwen3NextAttention, Qwen3NextSparseMoeBlock
+
+from ..multipole_kv import (
+    MultipoleKVCache,
+    compact_multipole_kv,
+    has_multipole_bias,
+    multipole_bias,
+    multipole_delta,
+    multipole_mask,
+    prepare_q_var_weights,
+)
 
 # (norms the release stores as their distance from 1: every one but the gated delta layers' output norm)
 ZERO_CENTRED = (".hc_norm.weight", ".norm_key.weight", ".norm_query.weight", ".norm_conv.weight", ".q_norm.weight",
@@ -189,10 +203,11 @@ def rows_at(cache, rows: int) -> List[int]:
     of rows (BatchKVCache) has ``_idx`` columns, a row's first ones its padding."""
     if cache is None:
         return [0] * rows
+    delta = multipole_delta(cache)
     idx = getattr(cache, "_idx", None)
     if idx is None:
-        return [int(cache.offset)] * rows
-    return [int(idx) - p for p in pads_of(cache, rows)]
+        return [int(cache.offset) + delta] * rows
+    return [int(idx) - p + delta for p in pads_of(cache, rows)]
 
 
 class Indexer(nn.Module):
@@ -334,9 +349,12 @@ class Attention(Qwen3NextAttention):
         values = v.reshape(B, L, self.num_key_value_heads, -1).transpose(0, 2, 1, 3)
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
-        ix = self.indexer
-        qk = ix.index_qk_proj(x)
-        gvals = self._store(qk[..., ix.heads * ix.dims:], state, first)
+        if has_multipole_bias(cache):
+            qk = gvals = None
+        else:
+            ix = self.indexer
+            qk = ix.index_qk_proj(x)
+            gvals = self._store(qk[..., ix.heads * ix.dims:], state, first)
         out = self._attend(queries, keys, values, qk, pos, gvals, first, pads, (cache, state))
         return self.o_proj((out.astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))).astype(out.dtype))
 
@@ -345,7 +363,15 @@ class Attention(Qwen3NextAttention):
         (``caches``: the layer's two caches, for qwen4_fast's kernels, which read their buffers.)"""
         B, L, T = queries.shape[0], queries.shape[2], keys.shape[2]
         r, take = self.ratio, self.budget // self.ratio
-        if all((f + L) // r <= take for f in first):
+        c0 = caches[0] if caches else None
+        mp_mask = multipole_mask(c0, T, queries.shape[1], queries.dtype) if c0 is not None else None
+        if mp_mask is not None:
+            if L > 1:
+                cm = mx.triu(mx.full((L, T), -1e9, dtype=queries.dtype), k=T - L + 1)[None, None]
+                mask = mp_mask + cm
+            else:
+                mask = mp_mask
+        elif all((f + L) // r <= take for f in first):
             mask = self._plain(first, pads, L, T)
         elif L == 1:
             idx, valid = self._selected(self._index_queries(qk, pos), gvals, first, pads, T)
@@ -373,7 +399,7 @@ class NgramTable:
         self.dim = int(spec["dim"])
         self.fd, self.scales_fd = os.open(folder / spec["file"], os.O_RDONLY), os.open(folder / spec["scales"], os.O_RDONLY)
         self.seen: dict = {}
-        self.pool = None
+        self.pool: Optional[Any] = None
 
     def _read(self, ids: np.ndarray) -> np.ndarray:
         """Rows ``ids`` (n,) of the file, (n, dim) float32: each an int8 row times its float16 scale."""
@@ -385,6 +411,11 @@ class NgramTable:
                 if os.preadv(self.fd, [rows[i]], where[i] * D) != D or os.preadv(self.scales_fd, [scales[i : i + 1]], where[i] * 2) != 2:
                     raise OSError("the n-gram table ends before row %d" % where[i])
 
+        self._run_readers(n, read)
+        return rows.astype(np.float32) * scales.astype(np.float32)[:, None]
+
+    def _run_readers(self, n: int, read) -> None:
+        w = min(self.WORKERS, n)
         if w <= 1:
             read(0)
         else:
@@ -393,25 +424,150 @@ class NgramTable:
 
                 self.pool = ThreadPoolExecutor(self.WORKERS, thread_name_prefix="ngram")
             list(self.pool.map(read, range(w)))
-        return rows.astype(np.float32) * scales.astype(np.float32)[:, None]
+
+    def close(self) -> None:
+        if getattr(self, "pool", None) is not None:
+            self.pool.shutdown(wait=False)
+            self.pool = None
+        for attr in ("fd", "scales_fd"):
+            fd = getattr(self, attr, -1)
+            if isinstance(fd, int) and fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                setattr(self, attr, -1)
+        for fd in getattr(self, "_fds", ()):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if hasattr(self, "_fds"):
+            self._fds.clear()
+
+    def __del__(self):
+        self.close()
 
     def rows(self, ids: np.ndarray) -> np.ndarray:
-        uniq, inv = np.unique(ids.reshape(-1), return_inverse=True)
-        out, seen, keys, miss = np.empty((uniq.size, self.dim), np.float32), self.seen, uniq.tolist(), []
+        keep = self.KEEP
+        buf = getattr(self, "_cache_buf", None)
+        if buf is None or buf.shape[0] != keep:
+            buf = self._cache_buf = np.empty((keep, self.dim), np.float32)
+            self.seen.clear()
+            self._ring_keys = [None] * keep
+            self._ring_idx = 0
+        smap = self.seen
+        flat = ids.reshape(-1)
+        if flat.size <= 64:
+            slots = [smap.get(k, -1) for k in flat.tolist()]
+            if -1 not in slots:
+                return buf[slots].reshape(*ids.shape, self.dim)
+        uniq, inv = np.unique(flat, return_inverse=True)
+        out, keys, miss = np.empty((uniq.size, self.dim), np.float32), uniq.tolist(), []
         for i, r in enumerate(keys):
-            row = seen.get(r)
-            if row is None:
+            s = smap.get(r, -1)
+            if s < 0:
                 miss.append(i)
             else:
-                out[i] = row
+                out[i] = buf[s]
         if miss:
             got = self._read(uniq[miss])
             out[miss] = got
-            for j, i in enumerate(miss):
-                seen[keys[i]] = got[j]
-            while len(seen) > self.KEEP:
-                del seen[next(iter(seen))]  # (the row read longest ago)
+            rkeys, ridx = self._ring_keys, self._ring_idx
+            for j in range(max(0, len(miss) - keep), len(miss)):
+                k = keys[miss[j]]
+                old_k = rkeys[ridx]
+                if old_k is not None:
+                    smap.pop(old_k, None)
+                buf[ridx] = got[j]
+                smap[k] = ridx
+                rkeys[ridx] = k
+                ridx = (ridx + 1) % keep
+            self._ring_idx = ridx
         return out[inv].reshape(*ids.shape, -1)
+
+class SafetensorsNgramTable(NgramTable):
+    """N-gram rows read directly from quantized safetensors shards on disk (e.g. MLX oQ4e checkpoints)."""
+
+    def __init__(self, folder, quant: Optional[dict] = None, weight_scale: float = 1.0):
+        folder = Path(folder)
+        index_path = folder / "model.safetensors.index.json"
+        weight_map = json.loads(index_path.read_text())["weight_map"]
+        found = sorted(
+            (int(k.split(".ngram_embedding.shards.", 1)[1].split(".", 1)[0]), k.split(".ngram_embedding.shards.", 1)[0] + ".ngram_embedding.shards.")
+            for k in weight_map if ".ngram_embedding.shards." in k and k.endswith(".weight")
+        )
+        if not found or [i for i, _ in found] != list(range(len(found))):
+            raise FileNotFoundError(f"missing or non-contiguous ngram_embedding shards in {index_path}")
+        shard_prefix = found[0][1]
+
+        headers: Dict[str, tuple[int, int, dict]] = {}
+        self._fds: List[int] = []
+        self._shards: List[tuple[int, int, int, int]] = []
+        self.weight_scale, self.seen, self.pool = float(weight_scale), {}, None
+        quant = quant or {}
+        base_q = {k: v for k, v in quant.items() if k in ("group_size", "bits", "mode")}
+
+        def meta(key: str):
+            fname = weight_map[key]
+            if fname not in headers:
+                fd = os.open(folder / fname, os.O_RDONLY)
+                hlen = struct.unpack("<Q", os.pread(fd, 8, 0))[0]
+                headers[fname] = (fd, 8 + hlen, json.loads(os.pread(fd, hlen, 8)))
+                self._fds.append(fd)
+            fd, base, hdr = headers[fname]
+            return fd, base, hdr[key]
+
+        spec0 = None
+        for sid, _ in found:
+            (w_fd, wb, wm), (s_fd, sb, sm), (b_fd, bb, bm) = (meta(f"{shard_prefix}{sid}.{t}") for t in ("weight", "scales", "biases"))
+            qspec = quant.get(f"{shard_prefix}{sid}", base_q)
+            bits, gs = int(qspec.get("bits", 4)), int(qspec.get("group_size", 32))
+            rows, w_cols = wm["shape"]
+            n_groups = sm["shape"][1]
+            dim = w_cols * (32 // bits)
+            cur = (dim, rows, bits, gs, sm["dtype"])
+            if (not (w_fd == s_fd == b_fd) or wm["dtype"] != "U32" or sm["shape"] != [rows, n_groups] or bm["shape"] != [rows, n_groups]
+                    or bits not in (4, 8) or qspec.get("mode", "affine") != "affine" or dim != n_groups * gs or sm["dtype"] not in ("BF16", "F16")):
+                raise ValueError(f"invalid ngram shard {sid}: {wm}, {sm}, {qspec}")
+            if spec0 is None:
+                spec0 = cur
+                self.dim, self.shard_rows, self.bits, self.group_size = dim, rows, bits, gs
+                self._w_cols, self._n_groups, self._scale_dtype = w_cols, n_groups, sm["dtype"]
+                self._w_stride, self._s_stride = w_cols * 4, n_groups * 2
+                self._shifts = np.arange(0, 32, bits, dtype=np.uint32)
+                self._mask = np.uint32((1 << bits) - 1)
+            elif cur != spec0:
+                raise ValueError(f"inconsistent ngram shard {sid}: {cur} != {spec0}")
+            self._shards.append((w_fd, wb + wm["data_offsets"][0], sb + sm["data_offsets"][0], bb + bm["data_offsets"][0]))
+
+    def _read(self, ids: np.ndarray) -> np.ndarray:
+        n = ids.size
+        w_buf = np.empty((n, self._w_cols), np.uint32)
+        s_buf = np.empty((n, self._n_groups), np.uint16)
+        b_buf = np.empty((n, self._n_groups), np.uint16)
+        w_stride, s_stride, shard_rows, shards = self._w_stride, self._s_stride, self.shard_rows, self._shards
+        where = ids.tolist()
+        w_run = min(self.WORKERS, n)
+
+        def read(lo: int) -> None:
+            for i in range(lo, n, w_run):
+                sid, row = divmod(where[i], shard_rows)
+                fd, wo, so, bo = shards[sid]
+                if (os.preadv(fd, [w_buf[i]], wo + row * w_stride) != w_stride
+                        or os.preadv(fd, [s_buf[i]], so + row * s_stride) != s_stride
+                        or os.preadv(fd, [b_buf[i]], bo + row * s_stride) != s_stride):
+                    raise OSError("the n-gram shard ends before row %d" % where[i])
+
+        self._run_readers(n, read)
+        qvals = ((w_buf[:, :, None] >> self._shifts) & self._mask).reshape(n, self._n_groups, self.group_size).astype(np.float32)
+        match self._scale_dtype:
+            case "BF16":
+                sc = (s_buf.astype(np.uint32) << 16).view(np.float32)[:, :, None]
+                bi = (b_buf.astype(np.uint32) << 16).view(np.float32)[:, :, None]
+            case _:
+                sc = s_buf.view(np.float16).astype(np.float32)[:, :, None]
+                bi = b_buf.view(np.float16).astype(np.float32)[:, :, None]
+        out = (qvals * sc + bi).reshape(n, self.dim)
+        if self.weight_scale != 1.0:
+            out *= self.weight_scale
+        return out
 
 
 class PLE(nn.Module):
@@ -437,6 +593,20 @@ class PLE(nn.Module):
         """Table rows for each token of ``tokens`` (B, L) int64 after the ``before`` (B, 2) tokens: (B, L, 16)."""
         mult, offsets, sizes = self.consts
         B, L = tokens.shape
+        if L == 1 and self.context == 2:
+            t0 = tokens[:, 0]
+            if before is None:
+                b0 = b1 = np.full((B,), self.eos, dtype=np.int64)
+            else:
+                b0, b1 = before[:, 0], before[:, 1]
+            s2 = np.where(b1 == self.eos, self.eos, b0)
+            with np.errstate(over="ignore"):
+                m2 = np.bitwise_xor(t0 * mult[0], b1 * mult[1])
+                m3 = np.bitwise_xor(m2, s2 * mult[2])
+            out = np.empty((B, 1, 2 * self.per), dtype=np.int64)
+            out[:, 0, : self.per] = np.remainder(m2[:, None], sizes[: self.per]) + offsets[: self.per]
+            out[:, 0, self.per :] = np.remainder(m3[:, None], sizes[self.per :]) + offsets[self.per :]
+            return out
         hist = np.concatenate([np.full((B, self.context), self.eos, np.int64) if before is None else before, tokens], axis=1)
         n = hist.shape[1]
         at = np.arange(n)
@@ -463,12 +633,13 @@ class PLE(nn.Module):
             hist = np.concatenate([np.full((hist.shape[0], self.context - hist.shape[1]), self.eos, np.int64), hist], axis=1)
         return hist[:, -self.context:]
 
-    def __call__(self, streams: mx.array, tokens: mx.array, state: Optional[Any] = None) -> mx.array:
-        B, L, wide = streams.shape
-        toks = np.array(tokens).astype(np.int64)
-        before = np.array(state[1]).astype(np.int64) if state is not None and state[1] is not None else None
-        emb = mx.array(self.table.rows(self.ids(toks, before)).reshape(B, L, -1)).astype(streams.dtype)
-        # (rows read together and padded on the right: each row's state is the one at its own end)
+    def _lookup_embed(self, tokens: mx.array, state: Optional[Any], B: int, L: int, dtype):
+        toks = np.asarray(tokens, dtype=np.int64)
+        before = None
+        if state is not None and state[1] is not None:
+            hc = getattr(state, "_host_last", None)
+            before = hc[1] if (hc is not None and hc[0] is state[1]) else np.asarray(state[1], dtype=np.int64)
+        emb = mx.array(self.table.rows(self.ids(toks, before)).reshape(B, L, -1)).astype(dtype)
         lengths = getattr(state, "lengths", None)
         ends = None if lengths is None else [min(max(int(n), 0), L) for n in lengths.tolist()]
         if state is not None:
@@ -477,15 +648,26 @@ class PLE(nn.Module):
             else:
                 last = np.concatenate([self._last(None if before is None else before[b: b + 1], toks[b: b + 1, :n])
                                        if n or before is None else before[b: b + 1] for b, n in enumerate(ends)])
-            state[1] = mx.array(last.astype(np.float32))  # (as floats, exact: the engine keeps a layer's arrays as one kind)
-            if getattr(state, "want_states", False) and L > 1:  # (what the engine takes a pass back to: as fuse.py's layers)
+            last_mx = mx.array(last.astype(np.float32))
+            state[1] = last_mx
+            state._host_last = (last_mx, last)
+            if getattr(state, "want_states", False) and L > 1:
                 state.token_states = mx.array(np.stack([self._last(before, toks[:, : i + 1]) for i in range(L)]).astype(np.float32))
+        return emb, ends
+
+    def _project_kv(self, emb: mx.array):
+        return self.key_proj(emb), self.value_proj(emb)
+
+    def __call__(self, streams: mx.array, tokens: mx.array, state: Optional[Any] = None) -> mx.array:
+        B, L, wide = streams.shape
+        emb, ends = self._lookup_embed(tokens, state, B, L, streams.dtype)
         shape = (B, L, self.n, self.dims)
-        key = self.norm_key(self.key_proj(emb)).reshape(shape).astype(mx.float32)
+        k_raw, v_raw = self._project_kv(emb)
+        key = self.norm_key(k_raw).reshape(shape).astype(mx.float32)
         query = self.norm_query(streams).reshape(shape).astype(mx.float32)
         gate = (key * query).sum(axis=-1, keepdims=True) / (self.dims ** 0.5)
         gate = mx.sqrt(mx.maximum(mx.abs(gate), 1e-6)) * mx.sign(gate)
-        gated = (mx.sigmoid(gate) * self.value_proj(emb).astype(mx.float32)[..., None, :]).reshape(B, L, wide).astype(streams.dtype)
+        gated = (mx.sigmoid(gate) * v_raw.astype(mx.float32)[..., None, :]).reshape(B, L, wide).astype(streams.dtype)
         normed = self.norm_conv(gated)
         keep = (self.kernel - 1) * self.dilation
         prev = state[0] if state is not None and state[0] is not None else mx.zeros((B, keep, wide), dtype=normed.dtype)
@@ -577,6 +759,34 @@ class Body(nn.Module):
         return streams
 
 
+class MultipoleMtpCache(MultipoleKVCache):
+    """Causal 1D multipole tree KV cache for Qwen4's speculative MTP Draft head.
+
+    Keeps KVCache's native ``offset`` as occupied physical slots while ``_mp.delta`` tracks compacted logical
+    positions (for RoPE ``rows_at``), keeping 16 sinks + O(log T) multi-level cumulant cells + 256 exact tail slots.
+    """
+
+    SINK, CHUNK, TAIL, THRESH, RADIX, LEVEL_CAP = 16, 16, 256, 1792, 4, 256
+
+    def maybe_compact(self, scale: float = 0.0625, qw_sq=1.0) -> bool:
+        if self.keys is None or self.offset <= self.THRESH or os.environ.get("LOCALS_QWEN4_MULTIPOLE_MTP", "1") == "0":
+            return False
+        cap = int(os.environ.get("LOCALS_QWEN4_MULTIPOLE_CAP", str(self.LEVEL_CAP)))
+        return compact_multipole_kv(
+            self,
+            scale=scale,
+            qw_sq=qw_sq,
+            chunk=self.CHUNK,
+            sink=self.SINK,
+            tail=self.TAIL,
+            radix=self.RADIX,
+            level_cap=cap,
+        )
+
+
+_mlx_cache.MultipoleMtpCache = MultipoleMtpCache
+
+
 class Draft(nn.Module):
     """The release's drafting head (``mtp.``): one attention layer of its own that reads the model's streams at a
     position and the token after it, and whose mixed output, through the model's own head, is the token after that.
@@ -605,8 +815,9 @@ class Draft(nn.Module):
     depth = 2  # drafts a round: a third is kept too seldom to pay for its row of the model's pass
     min_p = 0.0  # a round stops at the draft the head gives no more than this (the model's ``draft_min_p``)
 
+
     def make_cache(self) -> List[Any]:
-        return [KVCache(), KVCache(), ArraysCache(size=2)]
+        return [MultipoleMtpCache(), KVCache(), ArraysCache(size=2)]
 
     def bind(self, target) -> "Draft":
         """Make the head ``target``'s (a TextModel): the model's passes then keep the head's caches (``absorb``), its
@@ -640,7 +851,7 @@ class Draft(nn.Module):
         beside rows that continue one gets a key from no streams before its first (seldom: prompts read together,
         some from the prompt cache)."""
         own, extra, state = cache
-        B, L, wide = streams.shape
+        B, L, _ = streams.shape
         before = state[1]
         if before is not None:
             src, after = mx.concatenate([before[:, None].astype(streams.dtype), streams[:, :-1]], axis=1), embeds
@@ -660,8 +871,35 @@ class Draft(nn.Module):
             state.token_states = mx.swapaxes(streams, 0, 1).astype(mx.float32)
             state.token_conv = (state[0], mx.zeros((B, L, 1), dtype=mx.float32))
         state.advance(L)
+        # Opt-in O(log T) multipole compaction for tight-memory / ultra-long runs (default 0 keeps the 2k sparse indexer).
+        own_phys = int(own._idx) if hasattr(own, "_idx") else int(own.offset)
+        if getattr(own, "_mp", None) is not None and own_phys > MultipoleMtpCache.THRESH and os.environ.get("LOCALS_QWEN4_MULTIPOLE_MTP", "0") == "1":
+            attn0 = self.layers[0].self_attn
+            qw_sq = getattr(self, "_qw_sq", None)
+            if qw_sq is None:
+                qw_sq = prepare_q_var_weights(attn0.q_norm.weight, attn0.rope_dims)
+                object.__setattr__(self, "_qw_sq", qw_sq)
+            cap = int(os.environ.get("LOCALS_QWEN4_MULTIPOLE_CAP", str(MultipoleMtpCache.LEVEL_CAP)))
+            compacted = compact_multipole_kv(
+                own,
+                scale=attn0.scale,
+                qw_sq=qw_sq,
+                chunk=MultipoleMtpCache.CHUNK,
+                sink=MultipoleMtpCache.SINK,
+                tail=MultipoleMtpCache.TAIL,
+                radix=MultipoleMtpCache.RADIX,
+                level_cap=cap,
+            )
+            if compacted and extra.keys is not None:
+                # Once multipole bias is active, the MTP head skips its sparse indexer cache completely.
+                extra.keys = extra.values = None
+                if hasattr(extra, "_idx"):
+                    extra.offset = mx.zeros_like(extra.offset)
+                    extra._idx = 0
+                else:
+                    extra.offset = 0
         # (nothing else reads these before the next pass or a draft: unevaluated, a text's passes would be one graph)
-        mx.async_eval([a for a in (own.keys, own.values, extra.keys, extra.values, last) if a is not None])
+        mx.async_eval([a for a in (own.keys, own.values, multipole_bias(own), extra.keys, extra.values, last) if a is not None])
 
     def draft(self, anchor: int, cache: List[Any], count: Optional[int] = None):
         """Up to ``count`` tokens after ``anchor`` (the token the model reads next), greedy, and the head's
@@ -676,19 +914,20 @@ class Draft(nn.Module):
             return None
         target = self._target
         body, count = target.model, self.depth if count is None else count
+        from ..qwen4_fast import logits_top1_prob
+
         marks = [(c.offset, getattr(c, "_idx", None)) for c in (own, extra)]
         tok, toks, probs, sure = mx.array([[anchor]], dtype=mx.int32), [], [], 1.0
         embed = body.embed_tokens(tok)
         h = pending[:, None].astype(embed.dtype)
         try:
-            for i in range(count):
+            for _ in range(count):
                 h = self(h, embed, [own, extra])
-                logits = target.lm_head(self.mixed(h))[:, -1].astype(mx.float32)
-                tok = mx.argmax(logits, axis=-1, keepdims=True).astype(mx.int32)
-                p = mx.exp(mx.max(logits, axis=-1) - mx.logsumexp(logits, axis=-1))
+                raw_logits = target.lm_head(self.mixed(h)[:, -1:])[:, -1]
+                tok, p = logits_top1_prob(raw_logits)
                 mx.eval(tok, p)
                 sure *= p.item()
-                toks.append(tok.item())
+                toks.append(tok[0, 0].item())
                 probs.append(sure)
                 if sure <= self.min_p:
                     break
@@ -702,12 +941,18 @@ class Draft(nn.Module):
 
 
 def load_draft(model, folder) -> Optional[Draft]:
-    """The build's drafting head (``model-mtp-*.safetensors``, quantized as ``mtp_quantization`` says), or None if
-    the build has none. Not one of ``model``'s modules: a model that drafts nothing loads and counts as before."""
+    """The build's drafting head (``model-mtp-*.safetensors`` or ``mtp.*`` shards via ``model.safetensors.index.json``,
+    quantized as ``mtp_quantization`` or ``quantization`` says), or None if the build has none."""
     folder = Path(folder)
     files = sorted(folder.glob("model-mtp-*.safetensors"))
     if not files:
-        return None
+        index_path = folder / "model.safetensors.index.json"
+        if not index_path.exists():
+            return None
+        wmap = json.loads(index_path.read_text()).get("weight_map") or {}
+        files = [folder / name for name in sorted({fn for k, fn in wmap.items() if k.startswith("mtp.")})]
+        if not files:
+            return None
     config = json.loads((folder / "config.json").read_text())
     text = model.language_model if hasattr(model, "language_model") else model
     draft = Draft(text.args)
@@ -719,8 +964,10 @@ def load_draft(model, folder) -> Optional[Draft]:
             if k.endswith(ZERO_CENTRED + (".pre_fc_norm_hidden.weight", ".pre_fc_norm_embedding.weight")):
                 v = (v.astype(mx.float32) + 1.0).astype(v.dtype)
             weights[k[len("mtp."):]] = v
-    base = {k: v for k, v in (config.get("quantization") or {}).items() if k in ("group_size", "bits", "mode")}
-    how = {k[len("mtp."):]: v for k, v in (config.get("mtp_quantization") or {}).items()}
+    qcfg = config.get("quantization") or {}
+    base = {k: v for k, v in qcfg.items() if k in ("group_size", "bits", "mode")}
+    how = {k[len("mtp."):]: v for k, v in qcfg.items() if isinstance(v, dict) and k.startswith("mtp.")}
+    how.update({k[len("mtp."):]: v for k, v in (config.get("mtp_quantization") or {}).items()})
 
     def pick(path, module):
         if not hasattr(module, "to_quantized") or f"{path}.scales" not in weights:
@@ -768,7 +1015,8 @@ class TextModel(nn.Module):
             return
         for c in cache:
             if not isinstance(c, ArraysCache):
-                c.trim(drop)
+                if c.keys is not None:
+                    c.trim(drop)
                 continue
             states = getattr(c, "token_states", None)
             if states is None:
@@ -826,11 +1074,14 @@ class Model(nn.Module):
 
     def sanitize(self, weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
         """The build's tensors (the release's names) under these modules' names; the norms stored as their distance
-        from 1 get it added; the hashing's numbers go to the n-gram layer as they are; the drafting head and the
-        vision tower are left out."""
+        from 1 get it added; the hashing's numbers go to the n-gram layer as they are; the drafting head, the vision
+        tower, and sharded n-gram weights are left out."""
         out, consts = {}, {}
         for k, v in weights.items():
-            if k.startswith(("mtp.", "model.visual.")):
+            if k.startswith(("mtp.", "model.visual.", "vision_tower.", "visual.")) or ".ngram_embedding.shards." in k:
+                continue
+            if k.endswith(".ngram_embedding.weight_scale"):
+                self._ngram_weight_scale = float(v.astype(mx.float32).item())
                 continue
             if k.split(".")[-1] in NGRAM_CONSTS:
                 consts[k.split(".")[-1]] = np.array(v).astype(np.int64)
@@ -852,9 +1103,14 @@ class Model(nn.Module):
         return out
 
     def locate(self, folder) -> None:
-        """Give the n-gram layer its table (the build's ``ngram.i8``) and its hashing numbers."""
-        spec = self.args.ngram_table or json.loads((Path(folder) / "config.json").read_text()).get("ngram_table")
-        table = NgramTable(folder, spec)
+        """Give the n-gram layer its table (the build's ``ngram.i8`` or safetensors shards) and its hashing numbers."""
+        folder = Path(folder)
+        cfg = json.loads((folder / "config.json").read_text())
+        spec = self.args.ngram_table or cfg.get("ngram_table")
+        if spec is not None:
+            table = NgramTable(folder, spec)
+        else:
+            table = SafetensorsNgramTable(folder, cfg.get("quantization"), getattr(self, "_ngram_weight_scale", 1.0))
         object.__setattr__(self.language_model, "_folder", str(folder))  # (where qwen4_fast finds the drafting head)
         for layer in self.layers:
             if "ple" in layer:

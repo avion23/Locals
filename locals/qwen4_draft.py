@@ -43,6 +43,10 @@ def write(text_model, draft, prompt: Sequence[int], max_tokens: int = 256, draft
     for lo in range(0, len(prompt), chunk):
         hidden = body(mx.array([prompt[lo: lo + chunk]]), cache)[:, -1:]
         mx.eval(hidden, [c.state for c in cache])
+        if mx.get_cache_memory() > (4 << 30):
+            mx.clear_cache()  # prefill chunks allocate unique T-sized buffers MLX's pool never reuses
+    if len(prompt) > chunk:
+        mx.clear_cache()
     token = int(mx.argmax(head(hidden), axis=-1).item())
     out = Written([token], prompt_s=time.perf_counter() - t0)
     stop = set(stop)

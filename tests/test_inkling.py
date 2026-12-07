@@ -226,6 +226,48 @@ def test_a_pass_past_the_window_in_mlxs_kernel_is_the_references(dtype, monkeypa
     assert worst <= (1e-5 if dtype == mx.float32 else 2e-2), worst
 
 
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+@pytest.mark.parametrize("B", [2, 4])
+@pytest.mark.parametrize("left_pad", [False, True])
+@pytest.mark.parametrize("case", ["past", "short", "sliding"])
+@pytest.mark.parametrize("sink_scale", [2, 15])
+def test_batched_decode_past_window_matches_reference(dtype, B, left_pad, case, sink_scale, monkeypatch):
+    from mlx_lm.models.cache import BatchKVCache, BatchRotatingKVCache
+
+    monkeypatch.setattr(ink, "BATCH_SDPA_MIN_S", 0)
+
+    def f(x):
+        return x.astype(mx.float32)
+
+    Hq, Hkv, D = 4, 2, 16
+    match case:
+        case "past":
+            R, S, sliding, step, idx = 1024, 1100, False, 200, 0
+        case "short":
+            R, S, sliding, step, idx = 1024, 300, False, 60, 0
+        case _:
+            R, S, sliding, step, idx = TEXT["sliding_window_size"], 16, True, 3, 5
+    pads = [i * step for i in range(B)] if left_pad else [0] * B
+    cache = BatchRotatingKVCache(S, pads) if sliding else BatchKVCache(pads)
+    if sliding:
+        cache._idx = idx
+    cache.offset = mx.array([S + idx - p for p in pads])
+    mx.random.seed(71 + B + (1 if left_pad else 0) + S + sink_scale)
+    q = mx.random.normal((B, Hq, 1, D)).astype(dtype)
+    k = mx.random.normal((B, Hkv, S, D)).astype(dtype)
+    v = mx.random.normal((B, Hkv, S, D)).astype(dtype)
+    bias = mx.random.normal((B, 1, Hq, R)).astype(dtype)
+    sinks = (mx.random.normal((B, 1, Hq)) * sink_scale).astype(dtype)
+    attn = ink.Attention(ink.TextArgs(**{**TEXT, "rel_extent": 1024}), sliding=sliding)
+    q_pos = (cache.offset - 1)[:, None]
+    k_pos = (cache.offset - S)[:, None] + ((mx.arange(S) - idx) % S if sliding else mx.arange(S))
+    want = ink.attend(f(q), f(k), f(v), f(bias), f(sinks), scale=attn.scale, window=attn.window, q_pos=q_pos, k_pos=k_pos)
+    got = attn._attend(q, k, v, bias, sinks, cache)
+    assert got.shape == (B, 1, Hq, D) and got.dtype == dtype
+    err = float(mx.abs(f(got) - want).max()) / (1 + float(mx.abs(want).max()))
+    assert err <= (1e-5 if dtype == mx.float32 else 5e-2 if sink_scale > 2 else 2e-2), err
+
+
 def test_sanitize_takes_the_releases_names_and_its_experts():
     """The release's layout: experts as bytes of 4-bit pairs with an amax and a denominator each, conv taps as
     (C, 1, K), the loop's queries in two tables, the routers in bfloat16."""
@@ -729,6 +771,64 @@ def test_the_draft_models_context_is_the_targets_passes(fused, prompt_len):
     assert _close(with_draft, m(mx.array([fed]), cache=b)[0])
 
 
+def test_the_draft_is_the_one_its_unquantized_head_makes(monkeypatch):
+    """8-bit folded Markov head matches float32 reference with active softcap."""
+    monkeypatch.setitem(DRAFT, "markov_rank", 64)
+    m = _model(seed=11, experts="q", fused=False, draft=True)
+    m.lm_head.weight = (m.lm_head.weight * 8.0).astype(mx.bfloat16)
+    m.lm_head = nn.QuantizedLinear.from_linear(m.lm_head, group_size=32, bits=8)
+    m.mtp.set_dtype(mx.bfloat16)
+    m.mtp.softcap = 5.0
+    mx.eval(m.parameters())
+    assert inkling.fuse(m) == TEXT["num_hidden_layers"]
+    assert m.mtp._fold[1] is not None
+    cache = _batch_of_one(m, [int(t) for t in mx.random.randint(0, 120, (14,), key=mx.random.key(8)).tolist()])
+    mx.eval(m(mx.array([[9]]), cache=cache))
+    d, own = m.mtp, cache[len(cache) - 3:]
+    toks, probs = d.draft(7, own)
+    embed = m.model.language_model.embed(mx.array([[7]]))
+    x, residual = mx.concatenate([embed, mx.broadcast_to(d.mask_embed.astype(embed.dtype), (1, d.block - 1, embed.shape[-1]))], axis=1), None
+    for layer, entry in zip(d.layers, own):
+        x, residual = layer(x, residual, entry)
+    x = d.norm(x.astype(mx.float32) + residual.astype(mx.float32)).astype(embed.dtype)[:, 1:]
+    head = d.markov_head
+    w = mx.dequantize(m.lm_head.weight, m.lm_head.scales, m.lm_head.biases,
+                      group_size=m.lm_head.group_size, bits=m.lm_head.bits).astype(mx.float32)
+    ctx, state = head.context(x, d.mix(own[0].ink_feats[:, -1:], -1, head.dflare_norm)), mx.zeros((1, 64), x.dtype)
+    prev, want_t, want_p = mx.array([7]), [], []
+    for i in range(d.block - 1):
+        state, latent = head.step(state, prev, ctx[:, i])
+        logits = m.lm_head(x[:, i]).astype(mx.float32) + head.hidden_out(latent).astype(mx.float32) @ w.T
+        logits = (d.softcap * mx.tanh(logits / d.softcap))[:, :120]
+        prev = mx.argmax(logits, axis=-1)
+        want_t.append(int(prev[0])), want_p.append(float(mx.softmax(logits, axis=-1).max()))
+    assert toks.tolist() == want_t and _close(probs, mx.array(want_p), 1e-2)
+    d.softcap = 0.0
+    _, uncapped_probs = d.draft(7, own)
+    assert float(mx.max(mx.abs(uncapped_probs - probs)).item()) > 0.05
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_a_window_not_yet_full_gives_the_draft_only_the_keys_written(batch):
+    """Rotating window returns only written keys before and after wrapping."""
+    from mlx_lm.models.cache import BatchRotatingKVCache, RotatingKVCache
+
+    from locals.inkling_draft import _stored
+
+    c = BatchRotatingKVCache(16, [0]) if batch else RotatingKVCache(max_size=16)
+    written = [mx.random.normal((1, 2, 3, 8), key=mx.random.key(1))]
+    c.update_and_fetch(written[0], written[0])
+    written.append(mx.random.normal((1, 2, 1, 8), key=mx.random.key(2)))
+    c.update_and_fetch(written[1], written[1])
+    assert c.keys.shape[2] == 16
+    keys, values = _stored(c)
+    assert keys.shape[2] == values.shape[2] == 4 and bool(mx.array_equal(keys, mx.concatenate(written, axis=2)))
+    for i in range(20):
+        one = mx.random.normal((1, 2, 1, 8), key=mx.random.key(10 + i))
+        c.update_and_fetch(one, one)
+    assert _stored(c)[0].shape[2] == 16
+
+
 def test_a_build_without_the_draft_model_has_none(monkeypatch):
     m = _model(fused=True)
     assert "mtp" not in m and getattr(m.model.language_model, "taps", None) is None
@@ -844,3 +944,318 @@ def test_an_adapter_build_leaves_the_base_build_as_it_is(tmp_path):
         conv.main(["--adapter", str(adapter), "--base", str(base)])  # (no --out: its default is a build's folder)
     assert (base / "model-00001-of-00004.safetensors").read_bytes() == b"weights"
     assert (taken / "model-00001-of-00004.safetensors").read_bytes() == b"other"
+
+
+def test_m1_step_skips_slots_with_exact_parity(monkeypatch):
+    ref, fused = _model(seed=13, experts="q"), _model(seed=13, experts="q", fused=True)
+    seen = []
+    real_slots = inkling.once.slots
+    a, b = _batch_of_one(ref, [1, 2, 3, 4]), _batch_of_one(fused, [1, 2, 3, 4])
+    monkeypatch.setattr(inkling.once, "slots", lambda *args: seen.append(args[0].shape) or real_slots(*args))
+    for tok in (10, 20, 30):
+        got, want = fused(mx.array([[tok]]), cache=b), ref(mx.array([[tok]]), cache=a)
+        assert float(mx.abs(got - want)[..., :120].max()) < 1e-5
+    assert seen == []
+    assert _close(fused(mx.array([[40, 50]]), cache=b), ref(mx.array([[40, 50]]), cache=a))
+    assert len(seen) > 0
+
+
+def test_parallel_slots_partitions_all_pairs():
+    """Parallel threadgroup slots (E=128) groups every (token, expert) pair exactly once."""
+    mx.random.seed(99)
+    inds = mx.array([[0, 5, 12, 33, 47, 64, 91, 127],
+                     [0, 5, 12, 33, 48, 65, 92, 127],
+                     [0, 5, 12, 34, 49, 66, 93, 127],
+                     [0, 5, 13, 35, 50, 67, 94, 127]], dtype=mx.uint32)
+    slot_e, slot_n, slot_p = inkling.once.slots(inds, 128, 8)
+    mx.eval(slot_e, slot_n, slot_p)
+    seen = []
+    flat = inds.reshape(-1).tolist()
+    for e, n, ps in zip(slot_e.tolist(), slot_n.tolist(), slot_p.tolist()):
+        if e < 0:
+            assert n == 0
+            continue
+        assert 1 <= n <= 8
+        for p in ps[:n]:
+            assert flat[p] == e
+            seen.append(p)
+    assert sorted(seen) == list(range(inds.size))
+
+
+@pytest.mark.parametrize("mode", ["nvfp4", "mxfp8"])
+def test_hybrid_moe_mma_matches_reference(mode):
+    """Hybrid NVFP4 and MXFP8 kernels (most=8, MMA for m>=3 and scalar for m<=2) match MLX SwitchLinear."""
+    from mlx_lm.models.switch_layers import SwitchLinear
+
+    mx.random.seed(17 if mode == "nvfp4" else 19)
+    E, IN, OUT, M, K = 32, 128, 128, 6, 4
+    lin = SwitchLinear(IN, OUT, E, bias=False)
+    lin.weight = (mx.random.normal((E, OUT, IN)) * 0.1).astype(mx.bfloat16)
+    if mode == "nvfp4":
+        q = lin.to_quantized(group_size=16, bits=4, mode="nvfp4")
+        q.global_scale = mx.ones((E,), dtype=mx.float32) * 2688.0
+    else:
+        q = lin.to_quantized(group_size=32, bits=8, mode="mxfp8")
+    x = (mx.random.normal((M, IN)) * 0.1).astype(mx.bfloat16)
+    # Include experts with multiplicity 1, 2, 3, and 6 in the same pass
+    inds = mx.array([[0, 1, 2, 3], [0, 1, 2, 4], [0, 1, 2, 5], [0, 6, 7, 8], [0, 6, 9, 10], [0, 11, 12, 13]], dtype=mx.uint32)
+    mx.eval(q.parameters(), x, inds)
+    tbl = inkling.once.slots(inds, E, 8)
+    got_act = inkling.once.xmm(q, x, tbl, inds.size, K, False, (4.0, 25.0))
+    got_lin = inkling.once.xmm(q, x, tbl, inds.size, K, False, None)
+    ref_raw = q(x.reshape(M, 1, 1, IN), inds).reshape(M * K, OUT)
+    if mode == "nvfp4":
+        ref_raw = ref_raw * (q.global_scale[inds.reshape(-1)][:, None] / 2688.0).astype(mx.bfloat16)
+    ref_lin = ref_raw
+    ref_act = inkling.act(ref_lin, 4.0, 25.0)
+    mx.eval(got_act, got_lin, ref_act, ref_lin)
+    assert float(mx.abs(got_lin.astype(mx.float32) - ref_lin.astype(mx.float32)).max()) < 2e-2
+    assert float(mx.abs(got_act.astype(mx.float32) - ref_act.astype(mx.float32)).max()) < 2e-2
+
+
+def test_qkv3_q8_matches_three_matmuls():
+    """Fused 3-input 8-bit QKV kernel matches three separate QuantizedLinear projections."""
+    mx.random.seed(23)
+    D, n1, n2, N = 128, 64, 96, 128
+    w_f = (mx.random.normal((N, D)) * 0.1).astype(mx.bfloat16)
+    qw, sc, bi = mx.quantize(w_f, group_size=64, bits=8)
+    xq = (mx.random.normal((1, D)) * 0.1).astype(mx.bfloat16)
+    xk = (mx.random.normal((1, D)) * 0.1).astype(mx.bfloat16)
+    xv = (mx.random.normal((1, D)) * 0.1).astype(mx.bfloat16)
+    mx.eval(qw, sc, bi, xq, xk, xv)
+    got = inkling._qkv3_q8(xq, xk, xv, (qw, sc, bi, 64, 8), n1, n2)
+    want = mx.concatenate([
+        mx.quantized_matmul(xq, qw[:n1], sc[:n1], bi[:n1], transpose=True, group_size=64, bits=8),
+        mx.quantized_matmul(xk, qw[n1:n2], sc[n1:n2], bi[n1:n2], transpose=True, group_size=64, bits=8),
+        mx.quantized_matmul(xv, qw[n2:], sc[n2:], bi[n2:], transpose=True, group_size=64, bits=8),
+    ], axis=-1)
+    mx.eval(got, want)
+    assert float(mx.abs(got.astype(mx.float32) - want.astype(mx.float32)).max()) < 1e-2
+
+
+@pytest.mark.parametrize("rank", [64, 128])
+def test_markov_gpu_early_exit_matches_full_prefix(rank, monkeypatch):
+    """GPU-side Markov early-exit emits exact prefix up to threshold and zeros skipped steps (both K=64 and fast K=128 paths)."""
+    monkeypatch.setitem(DRAFT, "markov_rank", rank)
+    m = _model(seed=15, experts="q", fused=False, draft=True)
+    m.lm_head = nn.QuantizedLinear.from_linear(m.lm_head, group_size=32, bits=8)
+    m.mtp.set_dtype(mx.bfloat16)
+    mx.eval(m.parameters())
+    assert inkling.fuse(m) == TEXT["num_hidden_layers"]
+    cache = _batch_of_one(m, [int(t) for t in mx.random.randint(0, 120, (14,), key=mx.random.key(12)).tolist()])
+    mx.eval(m(mx.array([[9]]), cache=cache))
+    own = cache[len(cache) - 3:]
+    full_t, full_p = m.mtp.draft(7, own)
+    mx.eval(full_t, full_p)
+    ft, fp = full_t.tolist(), full_p.tolist()
+    # Set min_p1=0.0, min_cum slightly below p0*p1 so it must stop after step 1 or 2
+    min_cum = fp[0] * fp[1] * 0.999 if len(fp) >= 2 else 0.5
+    early_t, early_p = m.mtp.draft(7, own, min_p1=0.0, min_cum=min_cum)
+    mx.eval(early_t, early_p)
+    et, ep = early_t.tolist(), early_p.tolist()
+    cum = 1.0
+    for i, (t0, p0) in enumerate(zip(ft, fp)):
+        assert et[i] == t0 and abs(ep[i] - p0) < 1e-4
+        cum *= p0
+        if cum <= min_cum:
+            assert all(p == 0.0 for p in ep[i + 1:])
+            break
+    # Impossible min_p1=0.999999 must skip steps 1..6
+    abort_t, abort_p = m.mtp.draft(7, own, min_p1=0.999999, min_cum=0.0)
+    mx.eval(abort_t, abort_p)
+    ap = abort_p.tolist()
+    if fp[0] <= 0.999999:
+        assert abs(ap[0] - fp[0]) < 1e-4 and all(p == 0.0 for p in ap[1:])
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("case", [
+    (16, 3, 1024, 0, 16, 0),
+    (256, 4, 1024, 0, 256, 64),
+    (256, 8, 1024, 73, 210, 0),
+    (1030, 8, 1024, 17, 1030, 128),
+    (1200, 5, 0, 0, 1200, 0),
+])
+def test_attend_seq_mma_matches_reference(dtype, case):
+    """Multi-query split-K MMA FlashAttention matches reference across sliding/global, ring wrap, tail tiles, and gate offset."""
+    S, M, win, idx, count, gate_at = case
+    mx.random.seed(41 + S + M + win + idx)
+    H, HKV, HD, R = 12, 4, 128, 1024
+    q = (mx.random.normal((M, H, HD)) * 0.1).astype(dtype)
+    keys = (mx.random.normal((1, HKV, S, HD)) * 0.1).astype(dtype)
+    values = (mx.random.normal((1, HKV, S, HD)) * 0.1).astype(dtype)
+    bias = (mx.random.normal((M, H, R)) * 0.1).astype(dtype)
+    sinks = (mx.random.normal((M, H)) * 0.5).astype(dtype)
+    gate = (mx.random.normal((M, gate_at + H * HD + 32)) * 0.5).astype(dtype)
+    counts = mx.array([count], dtype=mx.int32)
+    scale = HD ** -0.5
+    got = inkling.attend_seq_mma(q, keys, values, bias, sinks, gate, idx, counts, scale, gate_at, win)
+    order = [(idx + i) % S for i in range(S)]
+    k_ord, v_ord = keys[:, :, order].astype(mx.float32), values[:, :, order].astype(mx.float32)
+    k_pos = mx.arange(S) - (S - count)
+    q_pos = mx.arange(count - M, count)
+    want = ink.attend(q.transpose(1, 0, 2)[None].astype(mx.float32), k_ord, v_ord,
+                      bias[None].astype(mx.float32), sinks[None].astype(mx.float32),
+                      scale=scale, window=win, q_pos=q_pos, k_pos=k_pos)
+    g = gate[:, gate_at : gate_at + H * HD].astype(mx.float32)
+    want = (want.reshape(M, -1) * mx.sigmoid(g)).astype(dtype)
+    mx.eval(got, want)
+    err = float(mx.abs(got.astype(mx.float32) - want.astype(mx.float32)).max())
+    assert err <= (5e-3 if dtype == mx.bfloat16 else 2e-3), (case, dtype, err)
+
+
+def test_inplace_sliding_ring_update_and_rewind_across_wraparound(monkeypatch):
+    """Sliding caches with window >= 64 allocate ring slack (window + 32) and update/rewind in-place across wraparound."""
+    monkeypatch.setitem(TEXT, "sliding_window_size", 64)
+    monkeypatch.setitem(TEXT, "rel_extent", 64)
+    ref = _model(loop=False, seed=13, experts="q", fused=False)
+    fused = _model(loop=False, seed=13, experts="q", fused=True)
+    # Prompt past ring_size=96 so the ring is full and wraps around during seq=True passes and rewinds
+    prompt = [int(t) for t in mx.random.randint(0, 120, (104,), key=mx.random.key(51)).tolist()]
+    c_ref = ref.make_cache()
+    mx.eval(ref(mx.array([prompt]), cache=c_ref))
+    c_fused = _batch_of_one(fused, prompt)
+    assert c_fused[0].max_size == 96
+    for c in c_fused:
+        if type(c).__name__ == "ArraysCache":
+            c.want_states = True
+
+    # Multiple seq=True passes with rewinds that wrap _idx forward and backward across 0/96
+    batches = [
+        ([11, 22, 33, 44, 55, 66], 4),   # keep 2, drop 4
+        ([77, 88, 99, 10, 20], 3),       # keep 2, drop 3
+        ([30, 40, 50, 60, 70, 80, 90], 2),  # keep 5, drop 2
+    ]
+    # Advance close to the wrap boundary (96) with L=1 steps first, then wrap with L>1 + rewind
+    for step_idx in range(88):
+        t = (step_idx * 7 + 3) % 120
+        r_out = ref(mx.array([[t]]), cache=c_ref)[:, -1]
+        f_out = fused(mx.array([[t]]), cache=c_fused)[:, -1]
+        assert _close(f_out, r_out), f"step {step_idx}"
+    assert c_fused[0].rotated and c_fused[0].keys.shape[2] == 96
+
+    for b_idx, (toks, drop) in enumerate(batches):
+        f_out = fused(mx.array([toks]), cache=c_fused)[0]
+        assert c_fused[0].keys.shape[2] == 96 and c_fused[0].rotated
+        keep = len(toks) - drop
+        ref_kept = mx.concatenate([ref(mx.array([[t]]), cache=c_ref)[:, -1] for t in toks[:keep]])
+        assert _close(f_out[:keep], ref_kept), f"batch {b_idx}"
+        inkling.rewind(c_fused, drop)
+        assert c_fused[0].keys.shape[2] == 96
+
+    # Follow with L=1 steps, extract(), and reference-model continuation
+    for t in (5, 17, 63, 101):
+        assert _close(fused(mx.array([[t]]), cache=c_fused)[:, -1], ref(mx.array([[t]]), cache=c_ref)[:, -1]), t
+    extracted = [c.extract(0) if hasattr(c, "extract") else c for c in c_fused]
+    tail = mx.array([[12, 34, 56, 78]], dtype=mx.int32)
+    assert _close(ref(tail, cache=extracted), ref(tail, cache=c_ref))
+
+
+def test_quantized_sink_and_dynamic_conv_weights_match_reference():
+    """Models with quantized sink_proj and dynamic k/v conv weight_proj (e.g. 4-bit MLX quants) dequantize in _Consts."""
+    ref = _model(loop=False, seed=29, experts="", fused=False)
+    fused = _model(loop=False, seed=29, experts="", fused=False)
+    def pred(p, mod):
+        return isinstance(mod, nn.Linear) and p.endswith(("sink_proj", "weight_proj"))
+    nn.quantize(ref, group_size=64, bits=4, class_predicate=pred)
+    nn.quantize(fused, group_size=64, bits=4, class_predicate=pred)
+    mx.eval(ref.parameters(), fused.parameters())
+    assert inkling.fuse(fused) == TEXT["num_hidden_layers"]
+    toks = mx.random.randint(0, 120, (1, 14), key=mx.random.key(61))
+    c_r, c_f = ref.make_cache(), fused.make_cache()
+    assert _close(fused(toks[:, :10], cache=c_f), ref(toks[:, :10], cache=c_r))
+    for i in range(10, 14):
+        assert _close(fused(toks[:, i : i + 1], cache=c_f), ref(toks[:, i : i + 1], cache=c_r)), i
+
+def test_dspark_multipole_kv_compaction_rewind_and_exact_target(monkeypatch, tmp_path):
+    """Multi-level causal 1D multipole draft KV compaction bounds global draft KV size in O(log T), satisfies exact
+    parallel-axis variance conservation across L>=3 levels, round-trips .safetensors snapshots, supports tail rewind,
+    and keeps target tokens bit-exact."""
+    import math
+    from mlx_lm.models.cache import load_prompt_cache, save_prompt_cache
+    from locals import hybrid_batch
+    from locals.multipole_kv import MultipoleKVCache, compact_multipole_kv, prepare_q_var_weights
+
+    # 1. Exactness of SO(2) rotary prior + recursive Huygens-Steiner parallel-axis variance across 3 levels (4->8->16)
+    raw_w = mx.array([2.0, 0.0, 1.0, 3.0, 0.5, 1.5, 1.2, 0.8], dtype=mx.float32)
+    qw_sq = prepare_q_var_weights(raw_w, rope_dims=4)
+    assert mx.allclose(qw_sq, mx.array([2.5, 4.5, 2.5, 4.5, 0.25, 2.25, 1.44, 0.64], dtype=mx.float32), atol=1e-6)
+
+    mc = MultipoleKVCache(pinned_prefix=6)
+    k_src = mx.random.normal((1, 2, 72, 8), key=mx.random.key(5))
+    v_src = mx.random.normal((1, 2, 72, 8), key=mx.random.key(6))
+    for off in range(0, 72, 8):
+        mc.update_and_fetch(k_src[:, :, off : off + 8, :], v_src[:, :, off : off + 8, :])
+        compact_multipole_kv(mc, scale=0.25, qw_sq=qw_sq, chunk=4, sink=4, tail=8, radix=2, level_cap=2, min_batch_chunks=1)
+    mx.eval(mc.keys, mc.values, mc._mp.bias)
+    assert mc._mp.sink == 6 and len(mc._mp.level_counts) >= 3
+    assert mc._mp.delta == mc._mp.conserved_delta() and mc.logical_offset == 72
+    # Coarsest cell at [sink : sink + 1] pooled tokens [6 : 6 + 16] across 3 recursive merges (4 -> 8 -> 16)
+    span_k = k_src[:, :, 6:22, :]
+    want_k = mx.mean(span_k, axis=2)
+    want_var = mx.mean(mx.square(span_k - want_k[:, :, None, :]), axis=2)
+    want_b = math.log(16.0) + 0.5 * (0.25**2) * mx.sum(want_var * qw_sq[None, None, :], axis=-1)
+    assert mx.allclose(mc.keys[:, :, 6, :], want_k, atol=1e-5)
+    assert mx.allclose(mc._mp.bias[:, :, 0], want_b, atol=1e-5)
+
+    # Disk .safetensors snapshot round-trip + frozen MultipoleState across _marks/_rewind
+    snap = tmp_path / "mp_draft.safetensors"
+    save_prompt_cache(str(snap), [mc])
+    (loaded,) = load_prompt_cache(str(snap))
+    assert isinstance(loaded, MultipoleKVCache) and loaded.logical_offset == 72 and loaded.pinned_prefix == 6
+    assert loaded._mp.level_counts == mc._mp.level_counts and mx.allclose(loaded._mp.bias, mc._mp.bias, atol=1e-6)
+    snap_mp = loaded._mp
+    marks = hybrid_batch._marks([loaded])
+    loaded._mp = MultipoleKVCache()._mp
+    assert hybrid_batch._rewind([loaded], marks) and loaded._mp == snap_mp
+
+    # 2. End-to-end DSpark draft compaction + speculative verify + rewind bit-exactness
+    monkeypatch.setenv("LOCALS_DSPARK_MULTIPOLE_CHUNK", "4")
+    monkeypatch.setenv("LOCALS_DSPARK_MULTIPOLE_SINK", "4")
+    monkeypatch.setenv("LOCALS_DSPARK_MULTIPOLE_TAIL", "16")
+    monkeypatch.setenv("LOCALS_DSPARK_MULTIPOLE_RADIX", "2")
+    monkeypatch.setenv("LOCALS_DSPARK_MULTIPOLE_CAP", "8")
+    m = _model(seed=21, experts="q", fused=True, draft=True)
+    toks_in = [int(t) for t in mx.random.randint(0, 120, (180,), key=mx.random.key(31)).tolist()]
+
+    monkeypatch.setenv("LOCALS_DSPARK_MULTIPOLE_CHUNK", "0")
+    c_ref = _batch_of_one(m, toks_in)
+    logits_ref = m(mx.array([[toks_in[-1]]]), cache=c_ref)[0, -1]
+    want = []
+    for _ in range(16):
+        nxt = int(mx.argmax(logits_ref[:120]).item())
+        want.append(nxt)
+        logits_ref = m(mx.array([[nxt]]), cache=c_ref)[0, -1]
+
+    monkeypatch.setenv("LOCALS_DSPARK_MULTIPOLE_CHUNK", "4")
+    c_mp = _batch_of_one(m, toks_in)
+    global_draft_cache = c_mp[-2]  # DRAFT local_layer_ids=[0, 2], so index 1 (-2) is the global draft cache
+    mp_state = getattr(global_draft_cache, "_mp", None)
+    assert mp_state is not None and mp_state.cells > 0 and len(mp_state.level_counts) >= 2
+    assert mp_state.delta == mp_state.conserved_delta() and mp_state.delta > 100
+    assert global_draft_cache._idx <= 48  # O(log T) bounded well below 180 tokens
+
+    logits0 = m(mx.array([[toks_in[-1]]]), cache=c_mp)[0, -1]
+    cur = int(mx.argmax(logits0[:120]).item())
+    got = [cur]
+    while len(got) < 16:
+        d_tail = c_mp[len(c_mp) - 3:]
+        dt, _ = m.mtp.draft(cur, d_tail, count=4)
+        ids = [int(x) % 120 for x in dt.tolist()]
+        from mlx_lm.models.cache import ArraysCache
+
+        for c in c_mp:
+            if isinstance(c, ArraysCache):
+                c.want_states = True
+        out = m(mx.array([[cur, *ids]]), cache=c_mp)[0, :, :120]
+        own_pred = [int(x) for x in mx.argmax(out, axis=-1).tolist()]
+        a = 0
+        while a < len(ids) and ids[a] == own_pred[a]:
+            a += 1
+        if len(ids) - a > 0:
+            inkling.rewind(c_mp, len(ids) - a)
+        step_toks = [*ids[:a], own_pred[a]][: 16 - len(got)]
+        cur = step_toks[-1]
+        got.extend(step_toks)
+    assert got == want
+

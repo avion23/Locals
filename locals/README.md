@@ -80,6 +80,7 @@ More in [Constrained decoding](../docs/decoding/README.md).
 | `gdn_kernel.py` | One Metal kernel for a Gated DeltaNet decode step |
 | `norm_kernel.py` | Fused residual add and RMS norm |
 | `attention.py` | Ragged batch decode attention: one kernel launch for all rows |
+| `multipole_kv.py` | Causal 1D multipole tree (`O(log T)`) KV compaction for speculative draft heads (Inkling DSpark, Qwen4 MTP), keeping exact sinks, parallel-axis 2nd-cumulant cells, and an exact tail for `O(1)` rewind |
 | `defaults.py` | The tested models, their short names, the default for this Mac's memory, size checks before a download |
 | `presets/` | Kernel tuning results shipped with the package (one preset, for the `applegpu_g14s` GPU architecture), so a first start on such a GPU skips most tuning |
 

@@ -411,7 +411,8 @@ def test_writing_with_drafts_is_the_models_own_text():
     for drafts in (0, 2, 5):
         w = qwen4_draft.write(m, head, prompt, max_tokens=30, drafts=drafts)
         assert w.tokens == plain and w.kept <= w.drafted <= w.rounds * drafts, drafts
-    assert qwen4_draft.write(m, head, prompt, max_tokens=30, drafts=3, stop=[plain[9]]).tokens == plain[:10]
+    stop_idx = next(i for i in range(5, len(plain)) if plain[i] not in plain[:i])
+    assert qwen4_draft.write(m, head, prompt, max_tokens=30, drafts=3, stop=[plain[stop_idx]]).tokens == plain[: stop_idx + 1]
 
 
 def test_a_fused_gated_delta_step_is_the_reference_step():
@@ -439,3 +440,265 @@ def test_a_fused_gated_delta_step_is_the_reference_step():
     for i in range(6, 20):
         x, y = ref(toks[:, i:i + 1], a), fused(toks[:, i:i + 1], b)
         assert float(mx.abs(x - y).max()) < 1e-4 * (1 + float(mx.abs(x).max())), i
+
+
+def test_safetensors_ngram_table_matches_mlx_dequantize(tmp_path):
+    """SafetensorsNgramTable reads 4-bit group-32 affine shards via preadv and matches mx.dequantize."""
+    import json
+
+    mx.random.seed(7)
+    rows_per_shard, dim = 40, 64
+    prefix = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shards."
+    tensors_a, tensors_b, ref_rows, quant = {}, {}, [], {}
+    for sid, target in ((0, tensors_a), (1, tensors_b)):
+        w = mx.random.normal((rows_per_shard, dim)).astype(mx.bfloat16)
+        wq, sc, bi = mx.quantize(w, group_size=32, bits=4)
+        mx.eval(wq, sc, bi)
+        ref_rows.append(np.array(mx.dequantize(wq, sc, bi, group_size=32, bits=4, dtype=mx.float32)))
+        target[f"{prefix}{sid}.weight"] = wq
+        target[f"{prefix}{sid}.scales"] = sc
+        target[f"{prefix}{sid}.biases"] = bi
+        quant[f"{prefix}{sid}"] = {"bits": 4, "group_size": 32, "mode": "affine"}
+    mx.save_safetensors(str(tmp_path / "model-00001-of-00002.safetensors"), tensors_a)
+    mx.save_safetensors(str(tmp_path / "model-00002-of-00002.safetensors"), tensors_b)
+    wmap = dict.fromkeys(tensors_a, "model-00001-of-00002.safetensors")
+    wmap.update(dict.fromkeys(tensors_b, "model-00002-of-00002.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wmap}))
+    table = q.SafetensorsNgramTable(tmp_path, quant, weight_scale=0.5)
+    table.KEEP = 16
+    ref = np.concatenate(ref_rows, axis=0) * 0.5
+    rs = np.random.RandomState(2)
+    for shape in ((1, 3, 4), (2, 10, 8)):
+        ids = rs.randint(0, rows_per_shard * 2, shape)
+        got = table.rows(ids)
+        want = ref[ids.reshape(-1)].reshape(*shape, dim)
+        assert np.allclose(got, want, rtol=1e-2, atol=5e-3) and len(table.seen) <= 16
+        assert mx.array_equal(mx.array(got).astype(mx.bfloat16), mx.array(want).astype(mx.bfloat16))
+
+
+def test_load_draft_from_index_with_mixed_quant(tmp_path):
+    """load_draft falls back to model.safetensors.index.json and mixes unquantized gate with quantized layers."""
+    import json
+
+    import mlx.nn as nn
+
+    mx.random.seed(11)
+    args = q.TextArgs(**ARGS)
+    m = q.TextModel(args)
+    d = q.Draft(args)
+    qspec = {"group_size": 32, "bits": 4, "mode": "affine"}
+    per_tensor = {}
+
+    def pick(path, mod):
+        if not hasattr(mod, "to_quantized") or path.endswith("mlp.gate") or mod.weight.shape[-1] % 32:
+            return False
+        if "shared_expert." in path:
+            spec = {"group_size": 32, "bits": 8, "mode": "affine"}
+            per_tensor["mtp." + path] = spec
+            return spec
+        return qspec
+
+    nn.quantize(d, class_predicate=pick)
+    mx.eval(d.parameters())
+    from mlx.utils import tree_flatten
+
+    weights = {"mtp." + k: v for k, v in tree_flatten(d.parameters())}
+    weights["other.dummy"] = mx.zeros((2,), dtype=mx.bfloat16)
+    mx.save_safetensors(str(tmp_path / "model-00001-of-00001.safetensors"), weights)
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(weights, "model-00001-of-00001.safetensors")})
+    )
+    (tmp_path / "config.json").write_text(json.dumps({"quantization": {**qspec, **per_tensor}}))
+    loaded = q.load_draft(m, tmp_path)
+    assert loaded is not None
+    assert isinstance(loaded.layers[0].mlp.gate, nn.Linear)
+    assert isinstance(loaded.layers[0].mlp.shared_expert.gate_proj, nn.QuantizedLinear)
+    assert loaded.layers[0].mlp.shared_expert.gate_proj.bits == 8
+
+
+def test_fuse_moe_mixed_unquantized_router_matches_plain():
+    """FusedMoe matches plain Qwen3NextSparseMoeBlock when gate is unquantized nn.Linear and shared_expert_gate is 8-bit."""
+    import mlx.nn as nn
+
+    from locals import qwen4_fast
+
+    def make_model():
+        mx.random.seed(19)
+        m = q.TextModel(q.TextArgs(**{**ARGS, "hidden_size": 64, "head_dim": 64, "linear_key_head_dim": 64,
+                                      "linear_value_head_dim": 64, "moe_intermediate_size": 64,
+                                      "shared_expert_intermediate_size": 64, "num_experts": 32,
+                                      "num_experts_per_tok": 4, "hc_lowrank": 64, "ple_layer_ids": []}))
+        qspec = {"group_size": 64, "bits": 4, "mode": "affine"}
+
+        def pick(path, mod):
+            if not hasattr(mod, "to_quantized") or path.endswith(".mlp.gate"):
+                return False
+            if path.endswith(".mlp.shared_expert_gate"):
+                return {"group_size": 64, "bits": 8, "mode": "affine"}
+            return qspec
+
+        m.set_dtype(mx.bfloat16)
+        nn.quantize(m, class_predicate=pick)
+        mx.eval(m.parameters())
+        return m
+
+    ref, fused = make_model(), make_model()
+    assert qwen4_fast.fuse(fused) == len(fused.layers)
+    assert all(type(lyr).__name__ == "FusedQwen4Layer" for lyr in fused.layers)
+    assert isinstance(fused.layers[0].mlp.route_proj, nn.Linear)
+    x = mx.random.normal((1, 256), key=mx.random.key(5)).astype(mx.bfloat16)
+    r_x, r_w = ref.layers[0].mlp_hyper_connection(x[None])
+    ref_out = ref.layers[0].mlp_hyper_connection.put(x[None], ref.layers[0].mlp(r_x), r_w)
+    f_x, f_w = fused.layers[0].mlp_hyper_connection(x[None])
+    fused_out = fused.layers[0].mlp.into(f_x, x[None], f_w, fused.layers[0].mlp_hyper_connection.n)
+    assert fused_out is not None
+    assert float(mx.abs(ref_out - fused_out).max()) < 1e-2
+
+
+def test_fused_body_feed_norm_matches_layerwise_execution():
+    """FusedBody's cross-layer _FEED_NORM fusion (including across PLE and into hyper_connection_mixer)
+    produces identical outputs to unfused Body layer-by-layer stepping."""
+    from locals import qwen4_fast
+
+    m_body = _built(fused=True)
+    m_plain = _built(fused=True)
+    # Strip FusedBody from m_plain so it runs Body.__call__ with standalone FusedLayer calls
+    m_plain.model.__class__ = q.Body
+    assert isinstance(m_body.model, qwen4_fast.FusedBody) and not isinstance(m_plain.model, qwen4_fast.FusedBody)
+
+    toks = mx.random.randint(0, 98, (2, 12), key=mx.random.key(99))
+    c1, c2 = [m_body.make_cache() for _ in range(2)], [m_plain.make_cache() for _ in range(2)]
+    from locals.hybrid_batch import _merge_layerwise
+
+    bc1, bc2 = _merge_layerwise(c1), _merge_layerwise(c2)
+    y1, y2 = m_body(toks[:, :8], bc1), m_plain(toks[:, :8], bc2)
+    mx.eval(y1, y2)
+    assert _near(y1, y2, 1e-5)
+    for step in range(8, 12):
+        s1, s2 = m_body(toks[:, step : step + 1], bc1), m_plain(toks[:, step : step + 1], bc2)
+        mx.eval(s1, s2)
+        assert float(mx.abs(s1.astype(mx.float32) - s2.astype(mx.float32)).max()) == 0.0
+
+
+def test_sparse_flash_decode_matches_reference_split_and_multitoken():
+    """Zero-copy split-K sparse GQA Flash-Decode (DH=256, IK=128, SPLIT=16/8) matches plain Attention across L=1, L=4,
+    L=16, budget-straddling segments, and padded multi-row batches."""
+    import mlx.nn as nn
+    from mlx_lm.models.cache import BatchKVCache, KVCache
+
+    from locals import qwen4_fast
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal kernels")
+
+    def make_attn(dtype=mx.float32):
+        mx.random.seed(23)
+        args = q.TextArgs(hidden_size=256, num_hidden_layers=1, num_attention_heads=16, num_key_value_heads=2,
+                          head_dim=256, indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=128,
+                          indexer_budget=68, indexer_compress_ratio=4, layer_types=["full_attention"], ple_layer_ids=[])
+        attn = q.Attention(args)
+        nn.quantize(attn, group_size=64, bits=4, class_predicate=lambda p, m: isinstance(m, nn.Linear) and "index" not in p)
+        if dtype != mx.float32:
+            attn.set_dtype(dtype)
+        mx.eval(attn.parameters())
+        return attn
+
+    ref, fused = make_attn(mx.float32), make_attn(mx.float32)
+    assert qwen4_fast.fuse_attention(fused)
+    x = mx.random.normal((1, 140, 256), key=mx.random.key(9))
+    rc, re, fc, fe = KVCache(), KVCache(), KVCache(), KVCache()
+    # Prefill 66 tokens (just below 68 budget), straddle budget with L=6 (66..72), then L=1, L=4, L=16 past budget
+    for lo, hi in ((0, 66), (66, 72), (72, 73), (73, 77), (77, 93), (93, 94), (94, 98), (98, 140)):
+        yr = ref(x[:, lo:hi], rc, re)
+        yf = fused(x[:, lo:hi], fc, fe)
+        assert _near(yf, yr, 1e-5), (lo, hi)
+
+    # Multi-row batch with left-padding (one row under budget at len 20, two rows past budget at len 85 and 110)
+    lens = [20, 85, 110]
+    xs = [mx.random.normal((1, n + 4, 256), key=mx.random.key(30 + n)).astype(mx.bfloat16) for n in lens]
+    ref_b, fused_b = make_attn(mx.bfloat16), make_attn(mx.bfloat16)
+    assert qwen4_fast.fuse_attention(fused_b)
+    f_cs, f_es, want = [], [], []
+    for xb, n in zip(xs, lens):
+        rc_i, re_i = KVCache(), KVCache()
+        ref_b(xb[:, :n], rc_i, re_i)
+        fc_i, fe_i = KVCache(), KVCache()
+        fused_b(xb[:, :n], fc_i, fe_i)
+        want.append([ref_b(xb[:, n + s : n + s + 1], rc_i, re_i) for s in range(4)])
+        f_cs.append(fc_i)
+        f_es.append(fe_i)
+    bc, be = BatchKVCache.merge(f_cs), BatchKVCache.merge(f_es)
+    for s in range(4):
+        step_x = mx.concatenate([xb[:, n + s : n + s + 1] for xb, n in zip(xs, lens)], axis=0)
+        got = fused_b(step_x, bc, be)
+        for b in range(3):
+            assert _near(got[b : b + 1], want[b][s], 2e-2), (b, s)
+
+
+def test_logits_top1_prob_and_multipole_mtp_cache(tmp_path):
+    """logits_top1_prob matches f32 argmax+logsumexp (including -inf masks), and MultipoleMtpCache compacts in O(log T)
+    (>40x at 32k, >130x at 128k) while keeping FusedAttention, BatchKVCache/_only_row/_reserve/safetensors round-trips,
+    RoPE logical_offset, and trim exact."""
+    import mlx.nn as nn
+    from mlx_lm.models.cache import KVCache, load_prompt_cache, save_prompt_cache
+    from locals import hybrid_batch, qwen4_fast
+
+    mx.random.seed(77)
+    for masked in (False, True):
+        lg = (mx.random.normal((1, 4099)) * 3.0).astype(mx.bfloat16)
+        if masked:
+            lg = mx.concatenate([mx.full((1, 517), -mx.inf, dtype=mx.bfloat16), lg[:, 517:]], axis=-1)
+        mx.eval(lg)
+        f = lg.astype(mx.float32)
+        want_t = int(mx.argmax(f, axis=-1).item())
+        want_p = float(mx.exp(mx.max(f, axis=-1) - mx.logsumexp(f, axis=-1)).item())
+        got_t, got_p = qwen4_fast.logits_top1_prob(lg)
+        mx.eval(got_t, got_p)
+        assert int(got_t[0, 0].item()) == want_t and abs(float(got_p[0].item()) - want_p) < 1e-6
+
+    mc = q.MultipoleMtpCache()
+    for _ in range(128):
+        kv = (mx.random.normal((1, 2, 1024, 64)) * 0.2).astype(mx.bfloat16)
+        mc.update_and_fetch(kv, kv)
+        mc.maybe_compact(scale=0.125, qw_sq=1.0)
+    mx.eval(mc.keys, mc.values, mc._mp.bias)
+    assert mc.logical_offset == 131072 and mc.offset <= 1024 and len(mc._mp.level_counts) >= 3
+    assert mc._mp.delta == mc._mp.conserved_delta() and q.rows_at(mc, 1) == [131072]
+    # _reserve must size physical slots (offset + L), never expanding compacted buffers back to 131k
+    hybrid_batch._reserve([mc], mc.logical_offset + 64)
+    assert mc.keys.shape[2] <= 1280
+    snap = tmp_path / "mtp_cache.safetensors"
+    save_prompt_cache(str(snap), [mc])
+    (restored,) = load_prompt_cache(str(snap))
+    assert isinstance(restored, q.MultipoleMtpCache) and restored.logical_offset == 131072
+    assert restored._mp.level_counts == mc._mp.level_counts and mx.allclose(restored._mp.bias, mc._mp.bias, atol=1e-6)
+    merged = mc.merge([mc])
+    assert merged.keys.shape[2] == mc.offset and q.rows_at(merged, 1) == [131072]
+    unwrapped = hybrid_batch._only_row(merged)
+    rewrapped = hybrid_batch._wrap_one(unwrapped)
+    assert isinstance(unwrapped, q.MultipoleKVCache) and q.rows_at(rewrapped, 1) == [131072]
+    mc.trim(4)
+    assert mc.logical_offset == 131068
+    # Empty indexer cache (extra.keys is None) after multipole compaction must ignore rewind safely
+    tm = q.TextModel(q.TextArgs(**{**ARGS, "num_hidden_layers": 1, "layer_types": ["full_attention"], "ple_layer_ids": []}))
+    empty_extra = KVCache()
+    tm.rewind([mc, empty_extra], 2)
+    assert mc.logical_offset == 131066 and empty_extra.offset == 0
+
+    args = q.TextArgs(**{**ARGS, "head_dim": 64, "indexer_head_dim": 64})
+    ref_a, fus_a = q.Attention(args), q.Attention(args)
+    for m in (ref_a, fus_a):
+        nn.quantize(m, group_size=64, bits=4, class_predicate=lambda p, mod: isinstance(mod, nn.Linear) and "index" not in p)
+        m.set_dtype(mx.bfloat16)
+        mx.eval(m.parameters())
+    fus_a.update(ref_a.parameters())
+    assert qwen4_fast.fuse_attention(fus_a)
+    mc_ref, mc_fus = q.MultipoleMtpCache(), q.MultipoleMtpCache()
+    kv0 = (mx.random.normal((1, 2, 1856, 64)) * 0.1).astype(mx.bfloat16)
+    for c in (mc_ref, mc_fus):
+        c.update_and_fetch(kv0, kv0)
+        assert c.maybe_compact(scale=ref_a.scale, qw_sq=1.0)
+    x_step = mx.random.normal((1, 1, 64), key=mx.random.key(9)).astype(mx.bfloat16)
+    y_ref = ref_a(x_step, mc_ref, KVCache())
+    y_fus = fus_a(x_step, mc_fus, KVCache())
+    assert _near(y_fus, y_ref, 2e-2)

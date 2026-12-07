@@ -689,6 +689,16 @@ carry it like the rest: the draft model needs the whole prompt (6.2 of 7 tokens 
 2.8 when it sees the reply alone). The computation is mlx-vlm's `speculative/drafters/inkling2_dspark` (adapted
 there from vLLM's).
 
+Its non-sliding context cache uses `multipole_kv.MultipoleKVCache` instead of a flat `KVCache`: past the 1,024-token
+exact tail (`LOCALS_DSPARK_MULTIPOLE_TAIL=1024`, matching the local draft layers' window and keeping rejected drafts
+trimmable in `O(1)`), older tokens after the 16 exact boundary sinks (`LOCALS_DSPARK_MULTIPOLE_SINK`) pool `16:1`
+(`LOCALS_DSPARK_MULTIPOLE_CHUNK`) and cascade by radix 4 (`LOCALS_DSPARK_MULTIPOLE_RADIX`) whenever a level passes
+256 cells (`LOCALS_DSPARK_MULTIPOLE_CAP`). Each cell holds key/value centroids and a scalar 2nd-order cumulant
+log-mass bias merged across levels via the Huygens-Steiner parallel-axis variance identity: on an M4 Max, an 8-query
+pass of the global draft layer drops from 1.78 to 0.33 ms at 32k tokens (96 to 4.2 MB, 1,433 slots) and from 2.50 to
+0.38 ms at 64k (192 to 4.6 MB, 1,561 slots), while the target model's caches and verification remain exact
+(`LOCALS_DSPARK_MULTIPOLE_CHUNK=0` disables compaction).
+
 The engine uses it where it verifies lookup drafts, for a request alone (`hybrid_batch._solo_model_draft`): the
 draft's tokens while the draft model gives each over 0.8 (it is right nine times in ten on a token it gives 0.9) and
 while the request's grammar allows them, fed after the next token in one pass, the unconfirmed end taken back. A try
@@ -859,7 +869,12 @@ output layer. Passes of different widths round differently in bfloat16, so text 
 agree until a near-tie between two tokens (the first 77 of 200 tokens in one check). `LOCALS_QWEN4_DRAFT=0` loads
 no head (prompt states saved on the SSD are kept apart, `@nodraft`); `LOCALS_QWEN4_DRAFT_MIN_P`,
 `LOCALS_QWEN4_DRAFT_DEPTH`, `LOCALS_QWEN4_DRAFT_TOKEN_COST` and `LOCALS_QWEN4_DRAFT_MODEL_COST` set what the engine
-weighs a draft by. [The numbers](../benchmarks/README.md#14-alibabas-qwen4-35b-a3b-m4-pro-24-gb).
+weighs a draft by. By default the head uses its own 2,048-token sparse indexer (94.5% draft acceptance and 106.6 to
+108.3 tok/s at 32k on an M4 Max, 80 MB of KV and indexer caches); setting `LOCALS_QWEN4_MULTIPOLE_MTP=1` compacts the
+head's KV cache past 1,792 tokens into `multipole_kv.py`'s `O(log T)` 1D multipole cumulant tree and drops the head's
+indexer cache (`LOCALS_QWEN4_MULTIPOLE_CAP=256`), cutting the head's 32k cache from 80 to 1.34 MB (682 slots, 3.59 ms
+a 2-token draft, 84.6% acceptance and 88.1 tok/s, identical greedy tokens) while preserving `logical_offset` across
+batch merges, prompt caches and `.safetensors` disk snapshots. [The numbers](../benchmarks/README.md#14-alibabas-qwen4-35b-a3b-m4-pro-24-gb).
 
 ## Quantized matmul routing (`kernels.py`)
 

@@ -23,7 +23,7 @@ import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache, BatchKVCache, BatchRotatingKVCache, KVCache, make_prompt_cache
 
 from .engine import LocalsController, row_key, sample_each, sample_logits
-from .kernels import head_logits, packed_rows, text_model
+from .kernels import head_logits, head_module, packed_rows, text_model
 from .packed import NEG_INF, BatchEngine, BatchStats, Request, _common
 
 
@@ -99,7 +99,9 @@ def _reserve(cache, upto: int) -> None:
         if k is None or not isinstance(c, (BatchKVCache, KVCache)):
             continue
         step = getattr(c, "step", 256)
-        need = -(-upto // step) * step
+        mp = getattr(c, "_mp", None)
+        phys_upto = max(0, upto - mp.delta) if mp is not None else upto
+        need = -(-phys_upto // step) * step
         have = k.shape[2]
         if have >= need:
             continue
@@ -196,6 +198,12 @@ def _wrap_one(kv):
         b.keys, b.values = kv.keys, kv.values
         b.offset = b.offset + kv.offset
         b._idx = kv.offset
+    mp = getattr(kv, "_mp", None)
+    if mp is not None:
+        b._mp = mp
+        pp = getattr(kv, "pinned_prefix", 0)
+        if pp:
+            b.pinned_prefix = pp
     return b
 
 
@@ -203,7 +211,14 @@ def _only_row(c):
     """A batch-of-one cache layer as a single-stream one, sharing its buffers."""
     if isinstance(c, BatchKVCache) and c.keys is not None:
         pad = int(c.left_padding.tolist()[0])
-        k = KVCache()
+        mp = getattr(c, "_mp", None)
+        if mp is not None:
+            from .multipole_kv import MultipoleKVCache
+
+            k = MultipoleKVCache(getattr(c, "pinned_prefix", 0))
+            k._mp = mp
+        else:
+            k = KVCache()
         k.keys, k.values = c.keys[..., pad:c._idx, :], c.values[..., pad:c._idx, :]
         k.offset = c._idx - pad
         return k
@@ -1255,19 +1270,37 @@ class HybridBatchEngine(BatchEngine):
 
     def _solo_model_draft(self, r, cache) -> List[int]:
         """The draft model's tokens after the row's last one, as far as it is sure of them (each token's probability
-        over ``draft_min_p``: a token it gives 0.9 is the target's nine times in ten, one it gives 0.3 seldom) and
+        over ``draft_min_p``, or cumulative probability over ``draft_min_cum`` once token 0 clears ``draft_min_p``) and
         as far as the row's grammar allows them."""
         mtp = self.lm.mtp
+        least = getattr(self.lm, "draft_min_p", 0.7)
+        min_cum = getattr(self.lm, "draft_min_cum", None)
         # (``cache_entries``: Qwen4's head only, which keeps three entries for its one layer)
-        got = mtp.draft(r.out[-1], cache[len(cache) - getattr(mtp, "cache_entries", len(mtp.layers)):])
+        tail = cache[len(cache) - getattr(mtp, "cache_entries", len(mtp.layers)):]
+        if hasattr(mtp, "markov_head"):
+            if min_cum is not None:
+                got = mtp.draft(r.out[-1], tail, min_p1=least, min_cum=min_cum)
+            else:
+                got = mtp.draft(r.out[-1], tail, per_step_min_p=least)
+        else:
+            got = mtp.draft(r.out[-1], tail)
         if got is None:
             return []
+        mx.eval(*got)
         toks, probs = got[0].tolist(), got[1].tolist()
-        least = getattr(self.lm, "draft_min_p", 0.7)
         eos = set(r.controller.eos_ids) or set(self.tokenizer.eos_token_ids)
         draft = []
-        for tok, p in zip(toks, probs):
-            if p <= least or tok in eos:
+        cum = 1.0
+        for i, (tok, p) in enumerate(zip(toks, probs)):
+            if not (p > 0.0) or tok in eos:
+                break
+            if min_cum is not None:
+                if i == 0 and not (p > least):
+                    break
+                cum *= p
+                if not (cum > min_cum):
+                    break
+            elif not (p > least):
                 break
             draft.append(tok)
         constrained = self._drafts_allowed(r, cache)[1]
@@ -1495,18 +1528,45 @@ class HybridBatchEngine(BatchEngine):
             self.counters["rows"] += 1
             self.counters["solo_steps"] = self.counters.get("solo_steps", 0) + 1
             self._growth_trim(1, 64)  # (a pass feeds up to 33 tokens)
-            logits = head_logits(self.lm, h[:, len(span):, :])[0]  # the last certain token, then each draft token
+            h_tail = h[:, len(span):, :]
             gs = g
             if constrained and span:
                 for tok in span:
                     gs = self._advance([r], mx.array([tok], dtype=mx.int32), gs)
             r.fed.extend(span)
-            if draft:
-                picked = self._solo_verify(self._solo_masked(r, logits, gs, draft) if constrained else logits, draft, t_r, r)
+            # Greedy unconstrained Inkling verify: post_logits (tanh softcap + padding mask) is strictly monotone,
+            # so argmax over raw lm_head[:, :unpadded] is exact while avoiding f32 cast + 1.6M tanh calls.
+            if draft and not t_r and not constrained and self._inkling():
+                mod = head_module(self.lm)
+                raw = (mod.as_linear(h_tail) if mod is self.lm.model.embed_tokens else mod(h_tail))[0]
+                unpadded = getattr(getattr(self.lm, "args", None), "text", None)
+                unpadded = getattr(unpadded, "unpadded_vocab_size", None)
+                if unpadded and unpadded < raw.shape[-1]:
+                    raw = raw[:, :unpadded]
+                preds_arr = mx.argmax(raw, axis=-1)
+                mx.async_eval(preds_arr)
+                if "mtp" in self.lm and len(cache) >= len(self.lm.mtp.layers):
+                    dkeys = [c.keys for c in cache[len(cache) - len(self.lm.mtp.layers):] if getattr(c, "keys", None) is not None]
+                    if dkeys:
+                        mx.async_eval(*dkeys)
+                preds = preds_arr.tolist()
+                picked = []
+                for j, d in enumerate(draft):
+                    if preds[j] != d:
+                        picked.append(preds[j])
+                        break
+                    picked.append(d)
+                else:
+                    picked.append(preds[len(draft)])
                 a = len(picked) - 1
             else:
-                y = self._pick(logits[-1:], gs if constrained else None, t_r, ([r], [r.max_tokens - len(r.out)]))
-                picked, a = [int(y.item())], 0
+                logits = head_logits(self.lm, h_tail)[0]  # the last certain token, then each draft token
+                if draft:
+                    picked = self._solo_verify(self._solo_masked(r, logits, gs, draft) if constrained else logits, draft, t_r, r)
+                    a = len(picked) - 1
+                else:
+                    y = self._pick(logits[-1:], gs if constrained else None, t_r, ([r], [r.max_tokens - len(r.out)]))
+                    picked, a = [int(y.item())], 0
             n0 = len(r.out)
             kept = a  # draft tokens that stay in the cache
             nxt = None  # the next token to feed

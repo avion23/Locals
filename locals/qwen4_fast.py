@@ -33,6 +33,7 @@ import mlx.nn as nn
 from mlx_lm.models.cache import ArraysCache, BatchKVCache
 
 from .fuse import FusedGatedDeltaNet, _concat_quantized, _fusable
+from .multipole_kv import has_multipole_bias
 
 _HEADER = """
 #define REDUCE2(n, vals, tots) \\
@@ -43,48 +44,91 @@ _HEADER = """
         const float s_ = simd_sum(lane < NS ? buf[i_][lane] : 0.0f); if (lane == 0) red[i_] = s_; } \\
     threadgroup_barrier(mem_flags::mem_threadgroup); \\
     for (int i_ = 0; i_ < (n); i_++) (tots)[i_] = red[i_];
+template <typename T> inline float4 load_f4_(const device T* p);
+template <> inline float4 load_f4_<float>(const device float* p) { return *((const device packed_float4*)p); }
+template <> inline float4 load_f4_<half>(const device half* p) { return float4(*((const device packed_half4*)p)); }
+template <> inline float4 load_f4_<bfloat16_t>(const device bfloat16_t* p) {
+    const uint2 u = *((const device packed_uint2*)p);
+    return float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xffff0000u),
+                  as_type<float>(u.y << 16), as_type<float>(u.y & 0xffff0000u));
+}
+template <typename T> inline float4 load_f4_(const constant T* p) {
+    return float4(float(p[0]), float(p[1]), float(p[2]), float(p[3]));
+}
+template <typename T> inline void store_f4_(device T* p, float4 v);
+template <> inline void store_f4_<float>(device float* p, float4 v) { *((device packed_float4*)p) = v; }
+template <> inline void store_f4_<half>(device half* p, float4 v) { *((device packed_half4*)p) = half4(v); }
+template <> inline void store_f4_<bfloat16_t>(device bfloat16_t* p, float4 v) {
+    p[0] = bfloat16_t(v.x); p[1] = bfloat16_t(v.y); p[2] = bfloat16_t(v.z); p[3] = bfloat16_t(v.w);
+}
+template <typename T> inline float4 round_f4_(float4 v) {
+    return float4(float(T(v.x)), float(T(v.y)), float(T(v.z)), float(T(v.w)));
+}
+inline float sigmoid_(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
+#define TOP1_PUSH(v_expr, idx_expr) do { \
+    const float v_ = (v_expr); \
+    const int ix_ = (idx_expr); \
+    if (v_ > my_m || (v_ == my_m && ix_ < my_i)) { \
+        my_s = (my_m > -INFINITY ? my_s * metal::precise::exp(my_m - v_) : 0.0f) + (v_ > -INFINITY ? 1.0f : 0.0f); \
+        my_m = v_; my_i = ix_; \
+    } else if (v_ > -INFINITY) { \
+        my_s += metal::precise::exp(v_ - my_m); \
+    } \
+} while (0)
+#define TOP1_TG_REDUCE(gm_out, gi_out, gs_out) \
+    const float w_m = simd_max(my_m); \
+    const int w_i = simd_min(my_m == w_m ? my_i : 2147483647); \
+    const float w_s = simd_sum(w_m > -INFINITY && my_m > -INFINITY ? my_s * metal::precise::exp(my_m - w_m) : 0.0f); \
+    if (lane == 0) { smx[sg] = w_m; sid[sg] = w_i; ssm[sg] = w_s; } \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    float gm_out = -INFINITY, gs_out = 0.0f; int gi_out = 2147483647; \
+    if (sg == 0) { \
+        const float vm = lane < 8 ? smx[lane] : -INFINITY; \
+        const int vi = lane < 8 ? sid[lane] : 2147483647; \
+        const float vs = lane < 8 ? ssm[lane] : 0.0f; \
+        gm_out = simd_max(vm); \
+        gi_out = simd_min(vm == gm_out ? vi : 2147483647); \
+        gs_out = simd_sum(gm_out > -INFINITY && vm > -INFINITY ? vs * metal::precise::exp(vm - gm_out) : 0.0f); \
+    }
 """
 
-# Each stream of a row normed on its own: a threadgroup a row, a thread the dimensions TG apart of every stream. With
-# PUT, the streams are first the ones given plus a sublayer's output by each stream's weight (``_PUT``), and those are
-# written too: the add after a layer's first sublayer and the read before its second in one launch.
+# Each stream of a row normed in its own threadgroup (N * M threadgroups, vectorized float4 loads): 4x core occupancy
+# at M=1 and 1 scalar reduction per threadgroup. With PUT, first adds a sublayer's output weighted by inj.
 _NORM = """
-    constexpr int NS = TG / 32, P = D / TG;
-    const uint t = thread_position_in_threadgroup.x, row = threadgroup_position_in_grid.y;
+    constexpr int NS = TG / 32, P4 = (D / 4 + TG - 1) / TG;
+    constexpr bool FULL = (P4 * 4 * TG == D);
+    const uint t = thread_position_in_threadgroup.x, sr = threadgroup_position_in_grid.y;
+    const uint row = sr / N, s = sr % N;
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-    threadgroup float buf[N][NS];
-    threadgroup float red[N];
-    float part[N], tot[N], val[N * P];
-    const device T* x = streams + size_t(row) * N * D;
-    for (int s = 0; s < N; s++) {
-        part[s] = 0.0f;
-        const float w = PUT ? 2.0f / (1.0f + metal::precise::exp(-float(inj[row * N + s]) / float(N))) : 0.0f;
-        for (int c = 0; c < P; c++) {
-            const int d = int(t) + c * TG;
-            float v = float(x[s * D + d]);
-            if (PUT) {
-                const T nv = T(v + float(y[size_t(row) * D + d]) * w);
-                moved[size_t(row) * N * D + s * D + d] = nv;
-                v = float(nv);
+    threadgroup float buf[1][NS];
+    threadgroup float red[1];
+    const float w_inj = PUT ? 2.0f * sigmoid_(float(inj[row * N + s]) / float(N)) : 0.0f;
+    const size_t base = (size_t(row) * N + s) * D;
+    float4 val[P4];
+    float part[1] = {0.0f}, tot[1];
+    for (int c = 0; c < P4; c++) {
+        const int d = (int(t) + c * TG) * 4;
+        if (FULL || d < D) {
+            float4 v = load_f4_<T>(streams + base + d);
+            if constexpr (PUT) {
+                v = round_f4_<T>(v + load_f4_<T>(y + size_t(row) * D + d) * w_inj);
+                store_f4_<T>(moved + base + d, v);
             }
-            val[s * P + c] = v;
-            part[s] += v * v;
+            val[c] = v;
+            part[0] += dot(v, v);
         }
     }
-    REDUCE2(N, part, tot)
-    for (int s = 0; s < N; s++) {
-        const float r = metal::rsqrt(tot[s] / float(D) + prm[0]);
-        for (int c = 0; c < P; c++) {
-            const int d = s * D + int(t) + c * TG;
-            normed[size_t(row) * N * D + d] = T(val[s * P + c] * r * weight[d]);
-        }
+    REDUCE2(1, part, tot)
+    const float r = metal::rsqrt(tot[0] / float(D) + prm[0]);
+    for (int c = 0; c < P4; c++) {
+        const int d = (int(t) + c * TG) * 4;
+        if (FULL || d < D)
+            store_f4_<T>(normed + base + d, val[c] * r * (*((const device packed_float4*)(weight + s * D + d))));
     }
 """
 
 # The low-rank gate's first product for M rows, 8-bit weights in groups of 64 (four values a word): a simdgroup an
-# output, a lane the groups 32 apart, each word read once for every row (a row a launch of its own read the weights
-# again: 0.34 GB a token and a row). The first RANK outputs leave as the SiLU the second product reads (``_ACT``),
-# the others (the weights a sublayer's output goes back by, before their sigmoid) as they are.
+# output, a lane the groups 32 apart, each word unpacked via native uchar4 -> float4 and paired with load_f4_.
 _DOWN = """
     constexpr int NG = (N * D) / 64;
     const uint lane = thread_index_in_simdgroup;
@@ -96,13 +140,11 @@ _DOWN = """
         float qs[M], xs[M];
         for (int m = 0; m < M; m++) { qs[m] = 0.0f; xs[m] = 0.0f; }
         for (int k = 0; k < 16; k++) {
-            const uint word = wp[k];
-            const float w0 = float(word & 0xffu), w1 = float((word >> 8) & 0xffu), w2 = float((word >> 16) & 0xffu), w3 = float(word >> 24);
+            const float4 wv = float4(as_type<uchar4>(wp[k]));
             for (int m = 0; m < M; m++) {
-                const device T* xp = normed + size_t(m) * N * D + g * 64 + 4 * k;
-                const float x0 = float(xp[0]), x1 = float(xp[1]), x2 = float(xp[2]), x3 = float(xp[3]);
-                qs[m] += w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3;
-                xs[m] += (x0 + x1) + (x2 + x3);
+                const float4 xv = load_f4_<T>(normed + size_t(m) * N * D + g * 64 + 4 * k);
+                qs[m] += dot(wv, xv);
+                xs[m] += (xv.x + xv.y) + (xv.z + xv.w);
             }
         }
         const float sc = float(scales[size_t(j) * NG + g]), bi = float(biases[size_t(j) * NG + g]);
@@ -121,9 +163,8 @@ _DOWN = """
     }
 """
 
-# The gate's second product and the gated mean (``_MIX``) for M rows: a simdgroup a dimension, its lanes split among
-# the streams, a stream's among its row's groups of 64 inputs (8-bit), a group's among its words, each read once for
-# every row.
+# The gate's second product and the gated mean (``_MIX``) for M rows: uchar4 + load_f4_ inner loop and subgroup
+# simd_shuffle_xor / simd_shuffle_down epilogue (replacing 4 full-simdgroup simd_sums and 4x redundant exp/loads).
 _UPMIX = """
     constexpr int NG = RANK / 64, LPS = 32 / N, LPG = LPS / NG, WPL = 16 / LPG;
     const uint lane = thread_index_in_simdgroup;
@@ -134,24 +175,33 @@ _UPMIX = """
     float qs[M], xs[M];
     for (int m = 0; m < M; m++) { qs[m] = 0.0f; xs[m] = 0.0f; }
     for (int k = 0; k < WPL; k++) {
-        const uint word = wp[k];
-        const float w0 = float(word & 0xffu), w1 = float((word >> 8) & 0xffu), w2 = float((word >> 16) & 0xffu), w3 = float(word >> 24);
+        const float4 wv = float4(as_type<uchar4>(wp[k]));
         for (int m = 0; m < M; m++) {
-            const device T* a = act + size_t(m) * RANK + g * 64 + (h * WPL + k) * 4;
-            const float x0 = float(a[0]), x1 = float(a[1]), x2 = float(a[2]), x3 = float(a[3]);
-            qs[m] += w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3;
-            xs[m] += (x0 + x1) + (x2 + x3);
+            const float4 xv = load_f4_<T>(act + size_t(m) * RANK + g * 64 + (h * WPL + k) * 4);
+            qs[m] += dot(wv, xv);
+            xs[m] += (xv.x + xv.y) + (xv.z + xv.w);
         }
     }
     const float sc = float(scales[r * NG + g]), bi = float(biases[r * NG + g]);
     for (int m = 0; m < M; m++) {
         const float part = sc * qs[m] + bi * xs[m];
-        float sum = 0.0f;
-        for (uint t = 0; t < N; t++) {
-            const float up = float(T(simd_sum(s == t ? part : 0.0f)));
-            sum += float(T(1.0f / (1.0f + metal::precise::exp(-up)))) * float(normed[(size_t(m) * N + t) * D + d]);
+        if constexpr ((LPS & (LPS - 1)) == 0) {
+            float up_s = part;
+            for (uint off = LPS / 2; off > 0; off >>= 1) up_s += simd_shuffle_xor(up_s, off);
+            up_s = float(T(up_s));
+            float sum = (lane % LPS == 0)
+                ? float(T(1.0f / (1.0f + metal::precise::exp(-up_s)))) * float(normed[(size_t(m) * N + s) * D + d])
+                : 0.0f;
+            for (uint off = 16; off >= LPS; off >>= 1) sum += simd_shuffle_down(sum, off);
+            if (lane == 0) out[size_t(m) * D + d] = T(sum / float(N));
+        } else {
+            float sum = 0.0f;
+            for (uint t = 0; t < N; t++) {
+                const float up = float(T(simd_sum(s == t ? part : 0.0f)));
+                sum += float(T(1.0f / (1.0f + metal::precise::exp(-up)))) * float(normed[(size_t(m) * N + t) * D + d]);
+            }
+            if (lane == 0) out[size_t(m) * D + d] = T(sum / float(N));
         }
-        if (lane == 0) out[size_t(m) * D + d] = T(sum / float(N));
     }
 """
 
@@ -188,10 +238,11 @@ _ROUTE = """
     constexpr int PER = E / 32, S = NR * K, W = E + 1;
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     const uint tid = thread_position_in_threadgroup.x;
-    threadgroup uint pick_e[S];
-    threadgroup float pick_p[S];
-    threadgroup uint cnt[E], start[E];
-    if (sg < NR) {
+    threadgroup uint pick_e[NR > 1 || K > 32 ? S : 1];
+    threadgroup float pick_p[NR > 1 || K > 32 ? S : 1];
+    uint my_e = 0;
+    float my_p = 0.0f, v0 = 0.0f;
+    if (NR == 1 || sg < NR) {
         float lg[PER];
         uint taken = 0;
         for (int i = 0; i < PER; i++) lg[i] = float(logits[sg * W + lane + 32 * i]);
@@ -205,49 +256,82 @@ _ROUTE = """
             const float mv = simd_max(bv);
             const uint mi = min(simd_min(bv == mv ? bi : uint(E)), uint(E - 1));
             if (mi % 32 == lane) taken |= 1u << (mi / 32);
-            if (lane == 0) { pick_e[sg * K + k] = mi; pick_p[sg * K + k] = mv; }
+            if constexpr (NR == 1 && K <= 32) {
+                if (k == 0) v0 = mv;
+                if (int(lane) == k) { my_e = mi; my_p = metal::exp(mv - v0); }
+            } else if (lane == 0) {
+                pick_e[sg * K + k] = mi; pick_p[sg * K + k] = mv;
+            }
         }
+    }
+    if constexpr (NR == 1 && K <= 32) {
+        const float z = simd_sum(int(lane) < K ? my_p : 0.0f);
+        if (int(lane) < K) {
+            inds[lane] = my_e;
+            weights[lane] = my_p / z;
+            uint rnk = 0;
+            for (int j = 0; j < K; j++) {
+                const uint ej = simd_broadcast(my_e, ushort(j));
+                rnk += (ej < my_e || (ej == my_e && j < int(lane))) ? 1u : 0u;
+            }
+            order[rnk] = lane;
+        }
+        if (lane == 0) gate[0] = sigmoid_(float(logits[E]));
+        return;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg < NR && lane == 0) {
-        const float v0 = pick_p[sg * K];
+        const float p0 = pick_p[sg * K];
         float z = 0.0f;
-        for (int k = 0; k < K; k++) z += metal::exp(pick_p[sg * K + k] - v0);
+        for (int k = 0; k < K; k++) z += metal::exp(pick_p[sg * K + k] - p0);
         for (int k = 0; k < K; k++) {
             inds[sg * K + k] = pick_e[sg * K + k];
-            weights[sg * K + k] = metal::exp(pick_p[sg * K + k] - v0) / z;
+            weights[sg * K + k] = metal::exp(pick_p[sg * K + k] - p0) / z;
         }
-        gate[sg] = 1.0f / (1.0f + metal::precise::exp(-float(logits[sg * W + E])));
+        gate[sg] = sigmoid_(float(logits[sg * W + E]));
     }
-    if (tid < E) {
-        uint c = 0;
-        for (int j = 0; j < S; j++) c += pick_e[j] == tid;
-        cnt[tid] = c;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        uint c = 0;
-        for (int e = 0; e < E; e++) { start[e] = c; c += cnt[e]; }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < S) {
         const uint e = pick_e[tid];
-        uint before = 0;
-        for (uint j = 0; j < tid; j++) before += pick_e[j] == e;
-        order[start[e] + before] = tid;
+        uint rnk = 0;
+        for (uint j = 0; j < S; j++) rnk += (pick_e[j] < e || (pick_e[j] == e && j < tid)) ? 1u : 0u;
+        order[rnk] = tid;
     }
 """
 
-# a row's routed experts summed by their weights, plus its gated shared expert, added to each stream by its weight
-_FEED = """
-    const uint i = thread_position_in_grid.x, row = thread_position_in_grid.y;
-    const uint s = i / D, d = i % D;
-    float acc = 0.0f;
-    for (int k = 0; k < K; k++) acc += float(ys[(size_t(row) * K + k) * D + d]) * weights[row * K + k];
-    const T part = T(float(T(gate[row])) * float(shared[size_t(row) * D + d]));
-    const T y = T(float(T(acc)) + float(part));
-    const float w = 2.0f / (1.0f + metal::precise::exp(-float(inj[row * N + s]) / float(N)));
-    out[size_t(row) * N * D + i] = T(float(streams[size_t(row) * N * D + i]) + float(y) * w);
+# Vectorized float4 expert + shared residual stream injection, optionally fusing the next layer's hc_norm (NEXT_NORM).
+_FEED_NORM = """
+    constexpr int NS = TG / 32, P4 = (D / 4 + TG - 1) / TG;
+    constexpr bool FULL = (P4 * 4 * TG == D);
+    const uint t = thread_position_in_threadgroup.x, sr = threadgroup_position_in_grid.y;
+    const uint row = sr / N, s = sr % N;
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    threadgroup float buf[1][NS];
+    threadgroup float red[1];
+    const float w_inj = 2.0f * sigmoid_(float(inj[row * N + s]) / float(N));
+    const float g_sh = float(T(gate[row]));
+    const size_t sbase = (size_t(row) * N + s) * D;
+    float4 val[P4];
+    float part[1] = {0.0f}, tot[1];
+    for (int c = 0; c < P4; c++) {
+        const int d = (int(t) + c * TG) * 4;
+        if (FULL || d < D) {
+            float4 acc = float4(0.0f);
+            for (int k = 0; k < K; k++) acc = fma(load_f4_<T>(ys + (size_t(row) * K + k) * D + d), weights[row * K + k], acc);
+            const float4 yv = round_f4_<T>(round_f4_<T>(acc) + round_f4_<T>(load_f4_<T>(shared + size_t(row) * D + d) * g_sh));
+            const float4 nv = round_f4_<T>(load_f4_<T>(streams + sbase + d) + yv * w_inj);
+            store_f4_<T>(out + sbase + d, nv);
+            if constexpr (NEXT_NORM) { val[c] = nv; part[0] += dot(nv, nv); }
+        }
+    }
+    if constexpr (NEXT_NORM) {
+        REDUCE2(1, part, tot)
+        const float r = metal::rsqrt(tot[0] / float(D) + prm[0]);
+        for (int c = 0; c < P4; c++) {
+            const int d = (int(t) + c * TG) * 4;
+            if (FULL || d < D)
+                store_f4_<T>(next_normed + sbase + d, val[c] * r * (*((const device packed_float4*)(next_w + s * D + d))));
+        }
+    }
 """
 
 ROUTE_ROWS = 32  # one threadgroup, a simdgroup a row
@@ -260,27 +344,44 @@ _HEADS = """
     constexpr int HALF = ROT / 2, W = (2 * H + 2 * HK) * DH;
     const uint lane = thread_index_in_simdgroup, tx = thread_position_in_grid.x;
     const uint g = tx / 32, row = thread_position_in_grid.y;
-    if (tx < IK) tail[row * IK + tx] = ik[row * IW + (IW - IK) + tx];
+    if constexpr (IW > 0) { if (tx < IK) tail[row * IK + tx] = ik[row * IW + (IW - IK) + tx]; }
     const int kind = g < H ? 0 : (g < H + HK ? 1 : 2);
-    const int dims = kind == 2 ? IK : DH;
-    const device T* x = kind == 0 ? qkv + size_t(row) * W + g * 2 * DH
-                      : (kind == 1 ? qkv + size_t(row) * W + 2 * H * DH + (g - H) * DH : ik + size_t(row) * IW + (g - H - HK) * IK);
-    const device float* w = kind == 0 ? qw : (kind == 1 ? kw : iw);
+    int dims;
+    const device T* x;
+    const device float* w;
+    device T* dst;
+    switch (kind) {
+        case 0:
+            dims = DH; w = qw;
+            x = qkv + size_t(row) * W + g * 2 * DH;
+            dst = queries + (size_t(row) * H + g) * DH;
+            break;
+        case 1:
+            dims = DH; w = kw;
+            x = qkv + size_t(row) * W + 2 * H * DH + (g - H) * DH;
+            dst = keys + (size_t(row) * HK + (g - H)) * DH;
+            break;
+        default:
+            dims = IK; w = iw;
+            x = (IW == 0 ? qkv : ik) + size_t(row) * IW + (g - H - HK) * IK;
+            dst = iq + (size_t(row) * IH + (g - H - HK)) * IK;
+            break;
+    }
     float part = 0.0f;
     for (int d = lane; d < dims; d += 32) { const float v = float(x[d]); part += v * v; }
     const float r = metal::precise::rsqrt(simd_sum(part) / float(dims) + prm[0]);
-    for (int d = lane; d < dims; d += 32) {
-        float v = float(T(float(x[d]) * r * w[d]));
-        if (d < ROT) {
-            const int i = d < HALF ? d : d - HALF, o = d < HALF ? d + HALF : d - HALF;
-            const float other = float(T(float(x[o]) * r * w[o]));
-            const float ang = pos[row] * inv[i];
-            const float cs = metal::precise::cos(ang), sn = metal::precise::sin(ang);
-            v = d < HALF ? v * cs - other * sn : v * cs + other * sn;
-        }
-        if (kind == 0) queries[(size_t(row) * H + g) * DH + d] = T(v);
-        else if (kind == 1) keys[(size_t(row) * HK + (g - H)) * DH + d] = T(v);
-        else iq[(size_t(row) * IH + (g - H - HK)) * IK + d] = T(v);
+    const float p_row = pos[row];
+    for (int i = lane; i < HALF; i += 32) {
+        const int o = i + HALF;
+        const float v0 = float(T(float(x[i]) * r * w[i]));
+        const float v1 = float(T(float(x[o]) * r * w[o]));
+        float cs;
+        const float sn = metal::precise::sincos(p_row * inv[i], cs);
+        dst[i] = T(v0 * cs - v1 * sn);
+        dst[o] = T(v1 * cs + v0 * sn);
+    }
+    for (int d = ROT + int(lane); d < dims; d += 32) {
+        dst[d] = T(float(x[d]) * r * w[d]);
     }
 """
 
@@ -292,45 +393,194 @@ _HEADS = """
 _SCORE = """
     const uint lane = thread_index_in_simdgroup;
     const uint j = thread_position_in_grid.x / 32, row = thread_position_in_grid.y;
+    if (j >= uint(sizes[2])) return;
     const int fin = meta[row * 4], pad = meta[row * 4 + 1], text = meta[row * 4 + 3];
     float total = -INFINITY;
     if (int(j) < fin) {
         const device T* key = gvals + (size_t(text) * sizes[1] + pad + j * R + (R - 1)) * IK;
         total = 0.0f;
-        for (int h = 0; h < IH; h++) {
-            float acc = 0.0f;
-            for (int d = lane; d < IK; d += 32) acc += float(iq[(row * IH + h) * IK + d]) * float(key[d]);
-            total += max(simd_sum(acc), 0.0f);
+        if constexpr (IK == 128) {
+            const float4 k4 = load_f4_<T>(key + lane * 4);
+            for (int h = 0; h < IH; h++)
+                total += max(simd_sum(dot(load_f4_<T>(iq + (size_t(row) * IH + h) * 128 + lane * 4), k4)), 0.0f);
+        } else {
+            for (int h = 0; h < IH; h++) {
+                float acc = 0.0f;
+                for (int d = int(lane); d < IK; d += 32) acc += float(iq[(size_t(row) * IH + h) * IK + d]) * float(key[d]);
+                total += max(simd_sum(acc), 0.0f);
+            }
         }
-        total /= metal::sqrt(float(IK));
+        total *= metal::rsqrt(float(IK));
     }
-    if (lane == 0) scores[row * sizes[2] + j] = total;
+    if (lane == 0) scores[size_t(row) * sizes[2] + j] = total;
 """
 
-# The keys and values a query attends to, copied out of the buffers: the TAKE chosen groups' (four columns
-# each), then its unfinished group's up to its own column; a column that is not one (a group that was no choice, the
-# unfinished group's tokens to come) is the query's own, masked.
-_PICK = """
-    const uint d = thread_position_in_grid.x, n = thread_position_in_grid.y, row = thread_position_in_grid.z;
-    constexpr int N = TAKE * R + R;
+# Zero-copy indirect sparse GQA Flash-Decode + fused output gate over the TAKE chosen groups and unfinished tail.
+# Reads keys and values directly from cache buffers (eliminating _PICK's 46 MB/tok gather copy) and supports both
+# batched 1-token decode and multi-token (1 <= L <= 16) draft verification / forced spans.
+_SPARSE_PASS1 = """
+    constexpr int DPT = DH / 32;
+    constexpr int G_ALL = H / HK;
+    constexpr int G_SUB = G_ALL / GH;
+    constexpr int N_SEL = TAKE * R + R;
+    constexpr int W = (2 * H + 2 * HK) * DH;
+    const uint split_id = threadgroup_position_in_grid.x;
+    const uint yg = threadgroup_position_in_grid.y;
+    const uint row = threadgroup_position_in_grid.z;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint kvh = yg / G_SUB;
+    const uint q0 = kvh * G_ALL + (yg % G_SUB) * GH;
     const int fin = meta[row * 4], pad = meta[row * 4 + 1], own = meta[row * 4 + 2], text = meta[row * 4 + 3];
-    int col;
-    bool ok;
-    if (n < TAKE * R) {
-        const uint g = gid[row * TAKE + n / R];
-        ok = scores[row * sizes[2] + g] > -INFINITY;
-        col = pad + int(g) * R + int(n % R);
-    } else {
-        col = pad + fin * R + int(n - TAKE * R);
-        ok = col <= own;
+    const float sc = prm[0];
+
+    float qv[GH][DPT], o[GH][DPT], mx_[GH], se[GH];
+    for (int g = 0; g < GH; g++) {
+        const device T* qp = queries + (size_t(row) * H + q0 + g) * DH + lane * DPT;
+        for (int i = 0; i < DPT; i++) { qv[g][i] = float(qp[i]) * sc; o[g][i] = 0.0f; }
+        mx_[g] = -INFINITY;
+        se[g] = 0.0f;
     }
-    if (!ok) col = own;
-    for (int h = 0; h < HK; h++) {
-        const size_t from = ((size_t(text) * HK + h) * sizes[0] + col) * DH + d, to = ((size_t(row) * HK + h) * N + n) * DH + d;
-        kg[to] = keys[from];
-        vg[to] = values[from];
+
+    for (int n = int(split_id * NSG + sg); n < N_SEL; n += SPLIT * NSG) {
+        int col;
+        bool ok;
+        if (n < TAKE * R) {
+            const uint grp = gid[size_t(row) * TAKE + n / R];
+            ok = scores[size_t(row) * sizes[2] + grp] > -INFINITY;
+            col = pad + int(grp) * R + (n % R);
+        } else {
+            col = pad + fin * R + (n - TAKE * R);
+            ok = col <= own;
+        }
+        if (!ok) continue;
+        const size_t kv_off = ((size_t(text) * HK + kvh) * sizes[0] + col) * DH + lane * DPT;
+        float kk[DPT], vv[DPT];
+        if constexpr (DPT % 4 == 0) {
+            for (int c = 0; c < DPT; c += 4) {
+                const float4 k4 = load_f4_<T>(keys + kv_off + c);
+                const float4 v4 = load_f4_<T>(values + kv_off + c);
+                kk[c] = k4.x; kk[c + 1] = k4.y; kk[c + 2] = k4.z; kk[c + 3] = k4.w;
+                vv[c] = v4.x; vv[c + 1] = v4.y; vv[c + 2] = v4.z; vv[c + 3] = v4.w;
+            }
+        } else {
+            for (int i = 0; i < DPT; i++) { kk[i] = float(keys[kv_off + i]); vv[i] = float(values[kv_off + i]); }
+        }
+        for (int g = 0; g < GH; g++) {
+            float dotp = 0.0f;
+            for (int i = 0; i < DPT; i++) dotp = fma(qv[g][i], kk[i], dotp);
+            const float score = simd_sum(dotp);
+            const float m2 = max(mx_[g], score);
+            const float corr = mx_[g] == -INFINITY ? 0.0f : metal::precise::exp(mx_[g] - m2);
+            const float e = metal::precise::exp(score - m2);
+            mx_[g] = m2;
+            se[g] = fma(se[g], corr, e);
+            for (int i = 0; i < DPT; i++) o[g][i] = fma(o[g][i], corr, e * vv[i]);
+        }
     }
-    if (d == 0) mask[row * N + n] = ok ? T(0.0f) : T(-INFINITY);
+
+    threadgroup float tm[GH][NSG], tl[GH][NSG], to[GH][NSG][DH];
+    for (int g = 0; g < GH; g++) {
+        if (lane == 0) { tm[g][sg] = mx_[g]; tl[g][sg] = se[g]; }
+        for (int i = 0; i < DPT; i++) to[g][sg][lane * DPT + i] = o[g][i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int g = int(sg); g < GH; g += NSG) {
+        float M = tm[g][0];
+        for (int u = 1; u < NSG; u++) M = max(M, tm[g][u]);
+        float Lsum = 0.0f, O[DPT];
+        for (int i = 0; i < DPT; i++) O[i] = 0.0f;
+        for (int u = 0; u < NSG; u++) {
+            const float w = tm[g][u] == -INFINITY ? 0.0f : metal::precise::exp(tm[g][u] - M);
+            Lsum += tl[g][u] * w;
+            for (int i = 0; i < DPT; i++) O[i] = fma(to[g][u][lane * DPT + i], w, O[i]);
+        }
+        const uint qh = q0 + uint(g);
+        if constexpr (SPLIT == 1) {
+            const float inv = Lsum > 0.0f ? (1.0f / Lsum) : 0.0f;
+            for (int i = 0; i < DPT; i++) {
+                const int d = int(lane) * DPT + i;
+                const float att_v = float(T(O[i] * inv));
+                const float gv = float(qkv[size_t(row) * W + qh * 2 * DH + DH + d]);
+                out[(size_t(row) * H + qh) * DH + d] = T(att_v / (1.0f + metal::precise::exp(-gv)));
+            }
+        } else {
+            const size_t part = (size_t(row) * H + qh) * SPLIT + split_id;
+            if (lane == 0) { pm[part] = M; pl[part] = Lsum; }
+            for (int i = 0; i < DPT; i++) po[part * DH + lane * DPT + i] = O[i];
+        }
+    }
+"""
+
+_SPARSE_PASS2 = """
+    constexpr int DPT = DH / 32;
+    constexpr int W = (2 * H + 2 * HK) * DH;
+    const uint qh = thread_position_in_grid.x / 32;
+    const uint row = thread_position_in_grid.y;
+    const uint lane = thread_index_in_simdgroup;
+    if (qh >= H) return;
+    const size_t base = (size_t(row) * H + qh) * SPLIT;
+    const float m_l = lane < SPLIT ? pm[base + lane] : -INFINITY;
+    const float l_l = lane < SPLIT ? pl[base + lane] : 0.0f;
+    const float M = simd_max(m_l);
+    const float w_l = (lane < SPLIT && m_l > -INFINITY) ? metal::precise::exp(m_l - M) : 0.0f;
+    const float Lsum = simd_sum(l_l * w_l);
+    const float inv = Lsum > 0.0f ? (1.0f / Lsum) : 0.0f;
+    for (int i = 0; i < DPT; i++) {
+        const int d = int(lane) * DPT + i;
+        float acc = 0.0f;
+        for (ushort s = 0; s < SPLIT; s++) {
+            acc = fma(po[(base + s) * DH + d], simd_broadcast(w_l, s), acc);
+        }
+        const float att_v = float(T(acc * inv));
+        const float gv = float(qkv[size_t(row) * W + qh * 2 * DH + DH + d]);
+        out[(size_t(row) * H + qh) * DH + d] = T(att_v / (1.0f + metal::precise::exp(-gv)));
+    }
+"""
+
+# Fused 1-simdgroup-per-(b, l) indexer group-key pooling + RMSNorm + partial RoPE (replaces 18 MLX ops in _group_values).
+_GVALS = """
+    constexpr int HALF = ROT / 2;
+    const uint lane = thread_index_in_simdgroup;
+    const uint b = thread_position_in_grid.y;
+    const uint i = thread_position_in_grid.z;
+    const int f = first_a[b];
+    const int at = f + int(i);
+    device T* dst = out + (size_t(b) * L + i) * IK;
+    if ((at + 1) % R != 0) {
+        for (int d = int(lane); d < IK; d += 32) dst[d] = T(0.0f);
+        return;
+    }
+    const int idx = meta[0], cap = meta[1];
+    threadgroup float pooled[IK];
+    float part = 0.0f;
+    for (int d = int(lane); d < IK; d += 32) {
+        float sum = 0.0f;
+        for (int j = 0; j < R; j++) {
+            const int rel = int(i) - (R - 1) + j;
+            if (rel >= 0) {
+                sum += float(raw[(size_t(b) * L + rel) * IK + d]);
+            } else if (HAS_HIST && idx + rel >= 0) {
+                sum += float(hist[(size_t(b) * cap + (idx + rel)) * IK + d]);
+            }
+        }
+        const float pm = float(T(sum / float(R)));
+        pooled[d] = pm;
+        part += pm * pm;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    const float r = metal::precise::rsqrt(simd_sum(part) / float(IK) + prm[0]);
+    const float pos_g = float(at - (R - 1));
+    for (int ii = int(lane); ii < HALF; ii += 32) {
+        const int oo = ii + HALF;
+        const float v0 = float(T(pooled[ii] * r * ikw[ii]));
+        const float v1 = float(T(pooled[oo] * r * ikw[oo]));
+        float cs;
+        const float sn = metal::precise::sincos(pos_g * inv[ii], cs);
+        dst[ii] = T(v0 * cs - v1 * sn);
+        dst[oo] = T(v1 * cs + v0 * sn);
+    }
+    for (int d = ROT + int(lane); d < IK; d += 32) dst[d] = T(pooled[d] * r * ikw[d]);
 """
 
 _GATE = """
@@ -338,6 +588,93 @@ _GATE = """
     const uint i = thread_position_in_grid.x, row = thread_position_in_grid.y;
     const float g = float(qkv[size_t(row) * W + (i / DH) * 2 * DH + DH + i % DH]);
     out[size_t(row) * H * DH + i] = T(float(att[size_t(row) * H * DH + i]) / (1.0f + metal::precise::exp(-g)));
+"""
+
+_PLE_STEP = """
+    constexpr int NS = TG / 32, WIDE = N * D, KVW = (N + 1) * D, KEEP = 9;
+    constexpr int P4 = (D / 4 + TG - 1) / TG;
+    constexpr bool FULL = (P4 * 4 * TG == D);
+    const uint t = thread_position_in_threadgroup.x, bs = threadgroup_position_in_grid.y;
+    const uint b = bs / N, s = bs % N;
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    threadgroup float buf[2][NS];
+    threadgroup float red[2];
+    const float eps = prm[0], inv_sqrt_d = metal::rsqrt(float(D));
+
+    for (int l = 0; l < L; l++) {
+        const size_t row = size_t(b) * L + l;
+        float4 kv[P4], qv[P4], gv[P4], nm[P4];
+        float two[2] = {0.0f, 0.0f}, tot2[2];
+        for (int c = 0; c < P4; c++) {
+            const int d = (int(t) + c * TG) * 4;
+            if (FULL || d < D) {
+                kv[c] = load_f4_(kv_in + row * KVW + s * D + d);
+                qv[c] = load_f4_(streams + row * WIDE + s * D + d);
+                two[0] += dot(kv[c], kv[c]);
+                two[1] += dot(qv[c], qv[c]);
+            }
+        }
+        REDUCE2(2, two, tot2)
+        const float rk = metal::rsqrt(tot2[0] / float(D) + eps);
+        const float rq = metal::rsqrt(tot2[1] / float(D) + eps);
+        float dkq[1] = {0.0f}, tkq[1];
+        for (int c = 0; c < P4; c++) {
+            const int d = (int(t) + c * TG) * 4;
+            if (FULL || d < D) {
+                const float4 kn = round_f4_<T>(kv[c] * rk * (*((const device packed_float4*)(wk + s * D + d))));
+                const float4 qn = round_f4_<T>(qv[c] * rq * (*((const device packed_float4*)(wq + s * D + d))));
+                dkq[0] += dot(kn, qn);
+            }
+        }
+        REDUCE2(1, dkq, tkq)
+        const float g_raw = tkq[0] * inv_sqrt_d;
+        const float g_sgn = g_raw > 0.0f ? 1.0f : (g_raw < 0.0f ? -1.0f : 0.0f);
+        const float sig = sigmoid_(metal::sqrt(max(metal::abs(g_raw), 1e-6f)) * g_sgn);
+
+        float sqg[1] = {0.0f}, tsqg[1];
+        for (int c = 0; c < P4; c++) {
+            const int d = (int(t) + c * TG) * 4;
+            if (FULL || d < D) {
+                gv[c] = round_f4_<T>(load_f4_(kv_in + row * KVW + WIDE + d) * sig);
+                sqg[0] += dot(gv[c], gv[c]);
+            }
+        }
+        REDUCE2(1, sqg, tsqg)
+        const float rc = metal::rsqrt(tsqg[0] / float(D) + eps);
+        for (int c = 0; c < P4; c++) {
+            const int d = (int(t) + c * TG) * 4;
+            if (FULL || d < D) {
+                const int ch = int(s * D + d);
+                nm[c] = round_f4_<T>(gv[c] * rc * (*((const device packed_float4*)(wc + ch))));
+                store_f4_(normed_seq + row * WIDE + ch, nm[c]);
+                float4 csum = float4(0.0f);
+                for (int j = 0; j < 4; j++) {
+                    const int wpos = l + j * 3;
+                    const float4 xtap = (j == 3) ? nm[c] : ((wpos < KEEP)
+                        ? (HAS_PREV ? load_f4_(prev + (size_t(b) * KEEP + wpos) * WIDE + ch) : float4(0.0f))
+                        : load_f4_(normed_seq + (size_t(b) * L + (wpos - KEEP)) * WIDE + ch));
+                    const float4 cw4 = float4(conv_w[ch * 4 + j], conv_w[(ch + 1) * 4 + j],
+                                              conv_w[(ch + 2) * 4 + j], conv_w[(ch + 3) * 4 + j]);
+                    csum = fma(xtap, cw4, csum);
+                }
+                const float4 pout = round_f4_<T>(gv[c] + csum / (float4(1.0f) + metal::precise::exp(-csum)));
+                store_f4_(out + row * WIDE + ch, ADD_STREAMS ? (qv[c] + pout) : pout);
+            }
+        }
+    }
+    for (int kp = 0; kp < KEEP; kp++) {
+        const int wpos = L + kp;
+        for (int c = 0; c < P4; c++) {
+            const int d = (int(t) + c * TG) * 4;
+            if (FULL || d < D) {
+                const int ch = int(s * D + d);
+                const float4 v = (wpos < KEEP)
+                    ? (HAS_PREV ? load_f4_(prev + (size_t(b) * KEEP + wpos) * WIDE + ch) : float4(0.0f))
+                    : load_f4_(normed_seq + (size_t(b) * L + (wpos - KEEP)) * WIDE + ch);
+                store_f4_(new_prev + (size_t(b) * KEEP + kp) * WIDE + ch, v);
+            }
+        }
+    }
 """
 
 STEP_ROWS = 16  # tokens of one text the attention kernels take (more: a prompt, the module's own graph)
@@ -352,11 +689,32 @@ def _kernel(name, inputs, outputs, source):
     return _K[name]
 
 
+def _frozen_linear(weight: mx.array) -> nn.Linear:
+    proj = nn.Linear.__new__(nn.Linear)
+    nn.Module.__init__(proj)
+    proj.weight = weight
+    proj.freeze()
+    return proj
+
+
+_SIMD_WIDTH = 32
+_NORM_VEC_MIN_DIMS = 128
+_NORM_MAX_TG4 = 512
+_NORM_MAX_TG = 1024
+
+
 def _tg(dims: int) -> int:
-    """The threadgroup a row's norm takes: up to 1,024 threads, a count that divides the stream's width."""
-    tg = min(1024, dims) // 32 * 32
-    while tg > 32 and dims % tg:
-        tg -= 32
+    """The threadgroup a single stream's norm takes: prefers 4-wide float4 threads (up to 512) when dims >= 128."""
+    if dims >= _NORM_VEC_MIN_DIMS and dims % 4 == 0:
+        d4 = dims // 4
+        tg = min(_NORM_MAX_TG4, d4) // _SIMD_WIDTH * _SIMD_WIDTH
+        while tg > _SIMD_WIDTH and d4 % tg:
+            tg -= _SIMD_WIDTH
+        if d4 % tg == 0:
+            return tg
+    tg = min(_NORM_MAX_TG, dims) // _SIMD_WIDTH * _SIMD_WIDTH
+    while tg > _SIMD_WIDTH and dims % tg:
+        tg -= _SIMD_WIDTH
     return tg
 
 
@@ -374,7 +732,7 @@ class FusedGatedResidual:
         y, inj = (none, none) if put is None else (put[0].reshape(M, D), put[1])
         normed, moved = _kernel("norm", ["streams", "weight", "prm", "y", "inj"], ["normed", "moved"], _NORM)(
             inputs=[rows, self._w, self._eps, y, inj], template=[("T", T), ("N", n), ("D", D), ("TG", tg), ("PUT", put is not None)],
-            grid=(tg, M, 1), threadgroup=(tg, 1, 1), output_shapes=[rows.shape, rows.shape if put is not None else (1,)],
+            grid=(tg, n * M, 1), threadgroup=(tg, 1, 1), output_shapes=[rows.shape, rows.shape if put is not None else (1,)],
             output_dtypes=[T, T])
         return normed if put is None else (normed, moved.reshape(streams.shape))
 
@@ -443,7 +801,8 @@ _CHOSEN: dict = {}
 # Kernels that read the 4-bit weights as they are, once for all rows, with every buffer one of MLX's own. Not the
 # fragment-shader ones (frag, fragq), the fastest for these shapes: their textures are memory MLX does not count, and
 # beside this model's 16 GB of weights 8 rows of them left a 24 GB Mac 5% of its memory.
-_KINDS = ("mma", "multi", "small", "v3")
+_HIGH_MEM = mx.metal.is_available() and mx.device_info().get("memory_size", 0) >= (36 << 30)
+_KINDS = ("frag", "fragq", "fragh", "mma", "multi", "small", "v3") if _HIGH_MEM else ("mma", "multi", "small", "v3")
 
 
 def product(mod, x: mx.array) -> mx.array:
@@ -466,10 +825,11 @@ def product(mod, x: mx.array) -> mx.array:
             tune = kernels._load_tune()
             times = (tune.get("__times__") or {}).get(name) or {}
             if kernels._tunable(mod) and "mlx" in times and not kernels._is_stale(tune, name):
-                best = min((k for k in _KINDS if k in times and tune.get(name + "|" + k)), key=times.get, default=None)
+                kinds = _KINDS if x.dtype == mx.float16 else tuple(k for k in _KINDS if k != "fragh")
+                best = min((k for k in kinds if k in times and tune.get(name + "|" + k)), key=times.get, default=None)
                 if best is not None and times[best] < 0.93 * times["mlx"]:
                     choice = tuple(tune[name + "|" + best])
-        except Exception:  # noqa: BLE001  # (no tuning to read: MLX's product)
+        except Exception:  # (no tuning to read: MLX's product)
             choice = None
         _CHOSEN[key] = choice
     if choice is None:
@@ -481,8 +841,8 @@ def product(mod, x: mx.array) -> mx.array:
 
 class FusedQwen4GatedDeltaNet(FusedGatedDeltaNet):
     def __call__(self, inputs, mask=None, cache=None):
-        proj = mx.concatenate([product(self.in_proj_qz, inputs), self.in_proj_ba(inputs)], axis=-1)
-        return product(self.out_proj, self._mix(proj, mask, cache))
+        qz, ba = product(self.in_proj_qz, inputs), self.in_proj_ba(inputs)
+        return product(self.out_proj, self._mix(qz, mask, cache, ba=ba))
 
 
 def fuse_gdn(lin) -> bool:
@@ -521,57 +881,98 @@ class FusedAttention:
         ix, H, HK, DH, T = self.indexer, self.num_attention_heads, self.num_key_value_heads, self.head_dim, x.dtype
         first, pads = rows_at(cache, B), pads_of(cache, B)
         pos = mx.array(first)[:, None] + mx.arange(L)
-        # (a token's step with a row past the budget: its indexer and the keys it picks in kernels)
-        picked = L == 1 and any((f + 1) // self.ratio > self.budget // self.ratio for f in first)
-        p, qk = product(self.qkv_proj, x).reshape(rows, -1), ix.index_qk_proj(x)
+        has_mp = has_multipole_bias(cache)
+        r, take = self.ratio, self.budget // self.ratio
+        # (steps of 1..16 rows with any query past the budget: indirect sparse Flash-Decode, no _PICK gather or full-T mask)
+        picked = (not has_mp) and any((f + i + 1) // r > take for f in first for i in range(L))
+        p = product(self.qkv_proj, x).reshape(rows, -1)
+        qk = p if has_mp else ix.index_qk_proj(x)
         dims = [("T", T), ("H", H), ("HK", HK), ("DH", DH)]
         queries, keys, raw, iq = _kernel("heads", ["qkv", "ik", "qw", "kw", "iw", "inv", "pos", "prm"], ["queries", "keys", "tail", "iq"], _HEADS)(
-            inputs=[p, qk.reshape(rows, -1), self._qw, self._kw, self._iw, self._inv, pos.reshape(rows).astype(mx.float32), self._eps],
-            template=dims + [("ROT", self.rope_dims), ("IK", ix.dims), ("IW", qk.shape[-1]), ("IH", ix.heads)],
+            inputs=[p, p if has_mp else qk.reshape(rows, -1), self._qw, self._kw, self._iw, self._inv, pos.reshape(rows).astype(mx.float32), self._eps],
+            template=[*dims, ("ROT", self.rope_dims), ("IK", ix.dims), ("IW", qk.shape[-1] if not has_mp else 0), ("IH", ix.heads)],
             grid=((H + HK + (ix.heads if picked else 0)) * 32, rows, 1), threadgroup=(32, 1, 1),
-            output_shapes=[(rows, H, DH), (rows, HK, DH), (rows, ix.dims), (rows, ix.heads, ix.dims) if picked else (1,)],
+            output_shapes=[(rows, H, DH), (rows, HK, DH), (1,) if has_mp else (rows, ix.dims), (rows, ix.heads, ix.dims) if picked else (1,)],
             output_dtypes=[T, T, T, T])
         values = p[:, (2 * H + HK) * DH:]
+        q_flat = queries
         if L == 1:
             queries, keys, values = queries.reshape(B, H, 1, DH), keys.reshape(B, HK, 1, DH), values.reshape(B, HK, 1, DH)
         else:
             queries, keys, values = (a.reshape(1, L, -1, DH).swapaxes(1, 2) for a in (queries, keys, values))
         keys, values = cache.update_and_fetch(keys, values)
-        gvals = self._store(raw.reshape(B, L, -1), state, first)
-        mx.async_eval(state.keys, state.values)  # (the indexer's keys: part of what the step computes, not a graph kept)
-        if picked:
-            r = self.ratio
-            meta = [[(f + 1) // r, p, p + f, b] for b, (f, p) in enumerate(zip(first, pads))]
-            att = self._picked(queries, cache, state, iq, meta).reshape(B, 1, -1)
+        if has_mp:
+            gvals = None
         else:
-            att = self._attend(queries, keys, values, qk, pos, gvals, first, pads, (cache, state))
+            gvals = self._fast_store(raw.reshape(B, L, -1), state, first)
+            mx.async_eval(state.keys, state.values)  # (the indexer's keys: part of what the step computes, not a graph kept)
+        if picked:
+            meta = [[(f + i + 1) // r, pd, pd + f + i, b] for b, (f, pd) in enumerate(zip(first, pads)) for i in range(L)]
+            out = self._picked(q_flat, p, cache, state, iq, meta)
+            return product(self.o_proj, out.reshape(B, L, -1))
+        att = self._attend(queries, keys, values, qk, pos, gvals, first, pads, (cache, state))
         out = _kernel("gate", ["att", "qkv"], ["out"], _GATE)(
             inputs=[att.reshape(rows, H * DH), p], template=dims, grid=(H * DH, rows, 1), threadgroup=(256, 1, 1),
             output_shapes=[(rows, H * DH)], output_dtypes=[T])[0]
         return product(self.o_proj, out.reshape(B, L, -1))
 
-    def _picked(self, queries, cache, state, iq, meta) -> mx.array:
-        """The attention of queries past the budget, a row each (rows, heads, 1, head_dim): (rows, heads x head_dim).
-        The groups scored in one kernel, MLX's partition of the scores, the chosen keys and values copied out of the
-        buffers in another (the module's step: about 25 operations a layer, 3 ms a token of the 10 layers on an M4
-        Pro). ``meta``: ``_SCORE``'s, a list a row. For a token's step only: a pass of several tokens keeps the
-        module's attention over every key under a mask, which at 12,000 tokens read a prompt at 500 tokens a second
-        where this, a query a row in parts of 128, read it at 380 with 2 GB more at its peak."""
-        ix, HK, DH, T, R = self.indexer, self.num_key_value_heads, self.head_dim, queries.dtype, len(meta)
+    def _picked(self, queries, qkv, cache, state, iq, meta) -> mx.array:
+        """Zero-copy indirect sparse GQA Flash-Decode + fused sigmoid gate for ``R`` query rows (1 <= R <= 16) past
+        the budget: scores groups in ``_SCORE``, partitions top ``take`` group IDs, and reads ``cache.keys``/``values``
+        in-place across split-K threadgroups without materializing gathered KV copies."""
+        ix, H, HK, DH, T, R = self.indexer, self.num_attention_heads, self.num_key_value_heads, self.head_dim, queries.dtype, len(meta)
         r, take = self.ratio, self.budget // self.ratio
         G, N = max(max(m[0] for m in meta), take), take * r + r
-        meta = mx.array(meta, dtype=mx.int32)
+        meta_a = mx.array(meta, dtype=mx.int32)
         sizes = mx.array([cache.keys.shape[2], state.values.shape[2], G], dtype=mx.int32)
         scores = _kernel("score", ["iq", "gvals", "meta", "sizes"], ["scores"], _SCORE)(
-            inputs=[iq, state.values, meta, sizes], template=[("T", T), ("IH", ix.heads), ("IK", ix.dims), ("R", r)],
-            grid=(G * 32, R, 1), threadgroup=(32, 1, 1), output_shapes=[(R, G)], output_dtypes=[mx.float32])[0]
+            inputs=[iq, state.values, meta_a, sizes], template=[("T", T), ("IH", ix.heads), ("IK", ix.dims), ("R", r)],
+            grid=(((G + 3) // 4) * 128, R, 1), threadgroup=(128, 1, 1), output_shapes=[(R, G)], output_dtypes=[mx.float32])[0]
         gid = mx.argpartition(-scores, kth=take - 1, axis=-1)[:, :take]
-        kg, vg, mask = _kernel("pick", ["keys", "values", "gid", "scores", "meta", "sizes"], ["kg", "vg", "mask"], _PICK)(
-            inputs=[cache.keys, cache.values, gid, scores, meta, sizes],
-            template=[("T", T), ("HK", HK), ("DH", DH), ("R", r), ("TAKE", take)], grid=(DH, N, R),
-            threadgroup=(min(256, DH), 1, 1), output_shapes=[(R, HK, N, DH), (R, HK, N, DH), (R, N)], output_dtypes=[T, T, T])
-        out = mx.fast.scaled_dot_product_attention(queries, kg, vg, scale=self.scale, mask=mask[:, None, None, :])
-        return out.reshape(R, -1)
+        g_all = H // HK
+        gh = 4 if g_all >= 4 and g_all % 4 == 0 else (2 if g_all >= 2 and g_all % 2 == 0 else 1)
+        g_sub = g_all // gh
+        nsg = 4
+        split = 1 if N <= 64 else (16 if R <= 2 else 8)
+        scale_a = getattr(self, "_scale_f32", None)
+        if scale_a is None:
+            scale_a = self._scale_f32 = mx.array([self.scale], dtype=mx.float32)
+        p1_shapes = [(1,), (1,), (1,), (R, H * DH)] if split == 1 else [(R * H * split,), (R * H * split,), (R * H * split * DH,), (1,)]
+        pm, pl, po, out = _kernel("sparse_p1",
+                                  ["queries", "keys", "values", "gid", "scores", "meta", "sizes", "prm", "qkv"],
+                                  ["pm", "pl", "po", "out"], _SPARSE_PASS1)(
+            inputs=[queries, cache.keys, cache.values, gid, scores, meta_a, sizes, scale_a, qkv],
+            template=[("T", T), ("H", H), ("HK", HK), ("DH", DH), ("R", r), ("TAKE", take), ("GH", gh), ("SPLIT", split), ("NSG", nsg)],
+            grid=(split * nsg * 32, HK * g_sub, R), threadgroup=(nsg * 32, 1, 1),
+            output_shapes=p1_shapes, output_dtypes=[mx.float32, mx.float32, mx.float32, T])
+        if split == 1:
+            return out
+        tg2 = min(H, 8) * 32
+        (out,) = _kernel("sparse_p2", ["pm", "pl", "po", "qkv"], ["out"], _SPARSE_PASS2)(
+            inputs=[pm, pl, po, qkv],
+            template=[("T", T), ("H", H), ("HK", HK), ("DH", DH), ("SPLIT", split)],
+            grid=(((H * 32 + tg2 - 1) // tg2) * tg2, R, 1), threadgroup=(tg2, 1, 1),
+            output_shapes=[(R, H * DH)], output_dtypes=[T])
+        return out
+
+    def _fast_store(self, raw: mx.array, state, first) -> mx.array:
+        B, seq_len, D = raw.shape
+        r = self.ratio
+        if seq_len < r and all((f + i + 1) % r for f in first for i in range(seq_len)):
+            vals = mx.zeros((B, 1, seq_len, D), dtype=raw.dtype)
+            return state.update_and_fetch(raw[:, None], vals)[1]
+        has_hist = state.keys is not None
+        idx = (int(state.offset) if getattr(state, "_idx", None) is None else int(state._idx)) if has_hist else 0
+        has_hist = has_hist and idx > 0
+        hist = state.keys if has_hist else self._eps
+        cap = state.keys.shape[2] if has_hist else 1
+        vals = _kernel("gvals", ["raw", "hist", "ikw", "inv", "prm", "first_a", "meta"], ["out"], _GVALS)(
+            inputs=[raw, hist, self._ikw, self._inv, self._ik_eps, mx.array(first, dtype=mx.int32),
+                    mx.array([idx, cap], dtype=mx.int32)],
+            template=[("T", raw.dtype), ("IK", D), ("ROT", self.rope_dims), ("R", r), ("L", seq_len), ("HAS_HIST", has_hist)],
+            grid=(32, B, seq_len), threadgroup=(32, 1, 1),
+            output_shapes=[(B, 1, seq_len, D)], output_dtypes=[raw.dtype])[0]
+        return state.update_and_fetch(raw[:, None], vals)[1]
 
 
 def fuse_attention(attn) -> bool:
@@ -586,11 +987,13 @@ def fuse_attention(attn) -> bool:
                and attn.rope_dims <= attn.indexer.dims and attn.indexer.q_layernorm.eps == attn.q_norm.eps)
     if kernels:
         attn._iw = mx.contiguous(attn.indexer.q_layernorm.weight.astype(mx.float32))
+        attn._ikw = mx.contiguous(attn.indexer.k_layernorm.weight.astype(mx.float32))
+        attn._ik_eps = mx.array([attn.indexer.k_layernorm.eps], dtype=mx.float32)
         attn._qw = mx.contiguous(attn.q_norm.weight.astype(mx.float32))
         attn._kw = mx.contiguous(attn.k_norm.weight.astype(mx.float32))
         attn._eps = mx.array([attn.q_norm.eps], dtype=mx.float32)
         attn._inv = 1.0 / (attn.theta ** (mx.arange(0, attn.rope_dims, 2, dtype=mx.float32) / attn.rope_dims))
-        mx.eval(attn._qw, attn._kw, attn._iw, attn._inv)
+        mx.eval(attn._qw, attn._kw, attn._iw, attn._ikw, attn._ik_eps, attn._inv)
     attn.__class__ = type("FusedQwen4Attention", (FusedAttention if kernels else FusedProjections, type(attn)), {})
     return True
 
@@ -604,8 +1007,9 @@ def route(logits: mx.array, k: int):
     (rows, k) float32, the slots in expert order, the shared expert's gate (rows,) float32)."""
     R, E = logits.shape[0], logits.shape[1] - 1
     S = R * k
+    tg = 32 if (R == 1 and k <= 32) else min(1024, max(R * 32, ((S + 31) // 32) * 32))
     inds, weights, order, gate = _kernel("route", ["logits"], ["inds", "weights", "order", "gate"], _ROUTE)(
-        inputs=[logits], template=[("E", E), ("K", k), ("NR", R)], grid=(1024, 1, 1), threadgroup=(1024, 1, 1),
+        inputs=[logits], template=[("E", E), ("K", k), ("NR", R)], grid=(tg, 1, 1), threadgroup=(tg, 1, 1),
         output_shapes=[(S,), (S,), (S,), (R,)], output_dtypes=[mx.uint32, mx.float32, mx.uint32, mx.float32])
     return inds.reshape(R, k), weights.reshape(R, k), order, gate
 
@@ -635,9 +1039,9 @@ class FusedMoe:
         gu = product(se.gate_up_proj, rows)
         return product(se.down_proj, swiglu(gu[..., : se.hidden], gu[..., se.hidden:]))
 
-    def into(self, x: mx.array, streams: mx.array, inj: mx.array, n: int):
+    def into(self, x: mx.array, streams: mx.array, inj: mx.array, n: int, next_hc=None):
         """``streams`` (..., n * D) with the block's output for ``x`` (..., D) added to each by ``inj`` (rows, n), the
-        weights before their sigmoid; None where the kernels do not take these (a prompt, another dtype)."""
+        weights before their sigmoid; with ``next_hc``, also computes ``next_hc.norm(out)`` in the same kernel."""
         from .moe import experts_down, experts_fit, experts_up
 
         sw, D, k, E = self.switch_mlp, x.shape[-1], self.top_k, self.num_experts
@@ -646,15 +1050,23 @@ class FusedMoe:
         if not (self.norm_topk_prob and R <= ROUTE_ROWS and E % 32 == 0 and E <= 1024 and R * k <= 1024 and k <= E
                 and experts_fit(rows, sw.gate_up_proj, sw.down_proj)):
             return None
-        inds, weights, order, gate = route(self.route_proj(rows), k)
+        from .moe import router as moe_router
+
+        r_logits = moe_router(rows, self.route_proj.weight) if (R == 1 and isinstance(self.route_proj, nn.Linear)) else self.route_proj(rows)
+        inds, weights, order, gate = route(r_logits, k)
         ys = experts_down(experts_up(rows, inds, sw.gate_up_proj, order), inds, weights, sw.down_proj, order=order, raw=True)
         T = rows.dtype
-        out = _kernel("feed", ["ys", "weights", "gate", "shared", "streams", "inj"], ["out"], _FEED)(
-            inputs=[ys, weights, gate, self._shared(rows), streams.reshape(R, n * D), inj],
-            template=[("T", T), ("N", n), ("D", D), ("K", k)], grid=(n * D, R, 1), threadgroup=(256, 1, 1),
-            output_shapes=[(R, n * D)], output_dtypes=[T])[0]
-        return out.reshape(streams.shape)
-
+        has_next = next_hc is not None
+        tg = next_hc._tg if has_next else _tg(D)
+        nw = next_hc._w if has_next else weights
+        ne = next_hc._eps if has_next else weights
+        out, next_normed = _kernel("feed_norm", ["ys", "weights", "gate", "shared", "streams", "inj", "next_w", "prm"],
+                                   ["out", "next_normed"], _FEED_NORM)(
+            inputs=[ys, weights, gate, self._shared(rows), streams.reshape(R, n * D), inj, nw, ne],
+            template=[("T", T), ("N", n), ("D", D), ("K", k), ("TG", tg), ("NEXT_NORM", has_next)],
+            grid=(tg, n * R, 1), threadgroup=(tg, 1, 1),
+            output_shapes=[(R, n * D), (R, n * D) if has_next else (1,)], output_dtypes=[T, T])
+        return (out.reshape(streams.shape), next_normed) if has_next else out.reshape(streams.shape)
 
 def fuse_moe(block) -> bool:
     """A layer's experts in place; False (unchanged) where the router or the experts are not the build's."""
@@ -664,12 +1076,23 @@ def fuse_moe(block) -> bool:
     sw, routers = block.switch_mlp, [block.gate, block.shared_expert_gate]
     if type(block).__name__ != "Qwen3NextSparseMoeBlock" or block.sharding_group is not None:
         return False
-    if not all(isinstance(m, nn.QuantizedLinear) and "bias" not in m for m in routers) or not _fusable(routers):
+    if any("bias" in m or not isinstance(m, (nn.Linear, nn.QuantizedLinear)) for m in routers):
         return False
     if (type(sw).__name__ != "SwitchGLU" or not hasattr(sw.gate_proj, "bits") or sw.gate_proj.bits != sw.up_proj.bits
             or not fuse_switch_glu(sw)):
         return False
-    block.route_proj = _concat_quantized(routers)
+    if all(isinstance(m, nn.QuantizedLinear) for m in routers) and _fusable(routers):
+        block.route_proj = _concat_quantized(routers)
+    else:
+        # (oQ4e checkpoints keep block.gate unquantized while quantizing shared_expert_gate: dequantize the 1-row gate)
+        dt = next((m.weight.dtype for m in routers if isinstance(m, nn.Linear)), None) or routers[0].scales.dtype
+        ws = [
+            m.weight.astype(dt) if isinstance(m, nn.Linear)
+            else mx.dequantize(m.weight, m.scales, m.get("biases"), group_size=m.group_size, bits=m.bits,
+                               mode=getattr(m, "mode", "affine"), dtype=dt)
+            for m in routers
+        ]
+        block.route_proj = _frozen_linear(mx.concatenate(ws, axis=0))
     del block.gate, block.shared_expert_gate
     se = block.shared_expert
     if isinstance(getattr(se, "gate_proj", None), nn.QuantizedLinear) and _fusable([se.gate_proj, se.up_proj]) and _swiglu_mlp(se):
@@ -680,19 +1103,97 @@ def fuse_moe(block) -> bool:
     return True
 
 
+class FusedPLE:
+    """PLE with fused ``kv_proj`` and single-launch ``_PLE_STEP`` Metal kernel (replacing 28 MLX ops on Layer 2)."""
+
+    def step_into(self, streams: mx.array, tokens: mx.array, state=None, *, add_streams: bool = False) -> mx.array:
+        B, L, wide = streams.shape
+        if L > STEP_ROWS or (state is not None and getattr(state, "lengths", None) is not None):
+            out = super().__call__(streams, tokens, state)
+            return (streams.astype(mx.float32) + out.astype(mx.float32)).astype(streams.dtype) if add_streams else out
+        emb, _ = self._lookup_embed(tokens, state, B, L, streams.dtype)
+        kv_in = product(self.kv_proj, emb).reshape(B * L, -1)
+        T = streams.dtype
+        if kv_in.dtype != T:
+            kv_in = kv_in.astype(T)
+        has_prev = state is not None and state[0] is not None
+        prev_in = state[0] if has_prev else self._none_t(T)
+        out, new_prev, normed_seq = _kernel("ple_step", ["streams", "kv_in", "prev", "wk", "wq", "wc", "conv_w", "prm"],
+                                            ["out", "new_prev", "normed_seq"], _PLE_STEP)(
+            inputs=[streams.reshape(B * L, wide), kv_in, prev_in, self._wk, self._wq, self._wc, self._cw, self._eps],
+            template=[("T", T), ("N", self.n), ("D", self.dims), ("TG", self._tg), ("L", L),
+                      ("HAS_PREV", has_prev), ("ADD_STREAMS", add_streams)],
+            grid=(self._tg, B * self.n, 1), threadgroup=(self._tg, 1, 1),
+            output_shapes=[(B, L, wide), (B, 9, wide), (B, L, wide)],
+            output_dtypes=[T, T, T])
+        if state is not None:
+            if getattr(state, "want_states", False) and L > 1:
+                keep_prev = state[0] if has_prev else mx.zeros((B, 9, wide), dtype=T)
+                state.token_conv = (keep_prev, normed_seq)
+            state[0] = new_prev
+            state.advance(L)
+        return out
+
+    def _project_kv(self, emb: mx.array):
+        kv = self.kv_proj(emb)
+        wide = self.n * self.dims
+        return kv[..., :wide], kv[..., wide:]
+
+    def _none_t(self, dtype):
+        z = self._zeros.get(dtype)
+        if z is None:
+            z = self._zeros[dtype] = mx.zeros((4,), dtype=dtype)
+        return z
+
+    def __call__(self, streams: mx.array, tokens: mx.array, state=None) -> mx.array:
+        return self.step_into(streams, tokens, state, add_streams=False)
+
+
+def fuse_ple(ple) -> bool:
+    if not (mx.metal.is_available() and ple.kernel == 4 and ple.dilation == 3 and ple.dims % 32 == 0):
+        return False
+    parts = [ple.key_proj, ple.value_proj]
+    if all(isinstance(m, nn.QuantizedLinear) and "bias" not in m for m in parts) and _fusable(parts):
+        ple.kv_proj = _concat_quantized(parts)
+    elif all(isinstance(m, nn.Linear) and "bias" not in m for m in parts):
+        ple.kv_proj = _frozen_linear(mx.concatenate([m.weight for m in parts], axis=0))
+    else:
+        return False
+    del ple.key_proj, ple.value_proj
+    ple._wk = mx.contiguous(ple.norm_key.weight.astype(mx.float32))
+    ple._wq = mx.contiguous(ple.norm_query.weight.astype(mx.float32))
+    ple._wc = mx.contiguous(ple.norm_conv.weight.astype(mx.float32))
+    ple._cw = mx.contiguous(ple.conv1d.weight[:, :, 0].astype(mx.float32))
+    ple._eps = mx.array([ple.eps], dtype=mx.float32)
+    ple._tg = _tg(ple.dims)
+    ple._zeros = {}
+    mx.eval(ple.kv_proj.parameters(), ple._wk, ple._wq, ple._wc, ple._cw, ple._eps)
+    ple.__class__ = type("FusedQwen4PLE", (FusedPLE, type(ple)), {})
+    return True
+
+
 class FusedLayer:
     """A decoder layer with the add after its first sublayer in the kernel that norms the streams for its second,
-    and its experts and the add after them ``FusedMoe.into`` where that takes the rows."""
+    and its experts and the add after them ``FusedMoe.into`` (fusing the next layer's ``attn_hyper_connection.norm``
+    when ``next_hc`` is given)."""
 
-    def __call__(self, streams: mx.array, tokens: mx.array, cache=None, extra=None) -> mx.array:
+    def __call__(self, streams: mx.array, tokens: mx.array, cache=None, extra=None, *, normed=None, next_hc=None):
         a, m = self.attn_hyper_connection, self.mlp_hyper_connection
         if not (isinstance(a, FusedGatedResidual) and isinstance(m, FusedGatedResidual)):
-            return super().__call__(streams, tokens, cache, extra)
+            out = super().__call__(streams, tokens, cache, extra)
+            return (out, None) if next_hc is not None else out
         if "ple" in self:
-            streams = (streams.astype(mx.float32) + self.ple(streams, tokens, extra).astype(mx.float32)).astype(streams.dtype)
-        x, weights = a(streams)
-        normed, streams = m.norm(streams, (self.mixed(x, cache, extra), weights))
-        x, weights = m.read(normed, streams.shape[:-1])
+            if isinstance(self.ple, FusedPLE):
+                streams = self.ple.step_into(streams, tokens, extra, add_streams=True)
+            else:
+                streams = (streams.astype(mx.float32) + self.ple(streams, tokens, extra).astype(mx.float32)).astype(streams.dtype)
+            normed = None
+        x, weights = a.read(normed, streams.shape[:-1]) if normed is not None else a(streams)
+        normed_m, streams = m.norm(streams, (self.mixed(x, cache, extra), weights))
+        x, weights = m.read(normed_m, streams.shape[:-1])
+        if next_hc is not None:
+            res = self.mlp.into(x, streams, weights, m.n, next_hc=next_hc)
+            return res if res is not None else (m.put(streams, self.mlp(x), weights), None)
         out = self.mlp.into(x, streams, weights, m.n)
         return out if out is not None else m.put(streams, self.mlp(x), weights)
 
@@ -706,6 +1207,50 @@ class FusedLayer:
         return hc.put(streams, self.mlp(x), weights)
 
 
+class FusedBody:
+    """Body with cross-layer ``_FEED_NORM`` fusion across consecutive fused layers and the final mixer."""
+
+    def _run_streams(self, inputs: mx.array, cache=None, want_final_norm: bool = False):
+        h = self.embed_tokens(inputs)
+        streams = mx.concatenate([h] * self.args.hc_count, axis=-1)
+        at, n_layers, normed = 0, len(self.layers), None
+        mixer = self.hyper_connection_mixer
+        for i, (layer, two) in enumerate(zip(self.layers, self.extras())):
+            own = cache[at] if cache is not None else None
+            extra = cache[at + 1] if cache is not None and two else None
+            at += 2 if two else 1
+            next_hc = None
+            if isinstance(layer, FusedLayer):
+                if i + 1 < n_layers:
+                    nxt = self.layers[i + 1]
+                    if isinstance(nxt, FusedLayer) and "ple" not in nxt and isinstance(nxt.attn_hyper_connection, FusedGatedResidual):
+                        next_hc = nxt.attn_hyper_connection
+                elif want_final_norm and isinstance(mixer, FusedGatedResidual):
+                    next_hc = mixer
+                if next_hc is not None:
+                    streams, normed = layer(streams, inputs, own, extra, normed=normed, next_hc=next_hc)
+                else:
+                    streams, normed = layer(streams, inputs, own, extra, normed=normed), None
+            else:
+                streams, normed = layer(streams, inputs, own, extra), None
+            if self.hand_over:
+                mx.async_eval(streams, normed) if normed is not None else mx.async_eval(streams)
+        draft = getattr(self, "draft", None)
+        if draft is not None and cache is not None and len(cache) >= at + draft.cache_entries:
+            draft.absorb(streams, h, cache[at: at + draft.cache_entries])
+        return streams, normed
+
+    def streams(self, inputs: mx.array, cache=None) -> mx.array:
+        return self._run_streams(inputs, cache, want_final_norm=False)[0]
+
+    def __call__(self, inputs: mx.array, cache=None) -> mx.array:
+        streams, final_normed = self._run_streams(inputs, cache, want_final_norm=True)
+        if final_normed is not None:
+            x, _ = self.hyper_connection_mixer.read(final_normed, streams.shape[:-1])
+            return x
+        return self.hyper_connection_mixer(streams)
+
+
 def fuse_layer(layer) -> bool:
     """A decoder layer in place; whether its gated delta layer or its attention was fused."""
     lin, done = getattr(layer, "linear_attn", None), False
@@ -713,6 +1258,8 @@ def fuse_layer(layer) -> bool:
         done = fuse_gdn(lin)
     elif lin is None:
         done = fuse_attention(layer.self_attn)
+    if "ple" in layer:
+        fuse_ple(layer.ple)
     fuse_hyper(layer.attn_hyper_connection), fuse_hyper(layer.mlp_hyper_connection)
     if fuse_moe(layer.mlp):
         layer.__class__ = type("FusedQwen4Layer", (FusedLayer, type(layer)), {})
@@ -769,9 +1316,77 @@ def fuse(model) -> int:
     """Fuse a Qwen4 text model in place. Returns the number of layers changed."""
     n = sum(fuse_layer(layer) for layer in model.model.layers)
     fuse_hyper(model.model.hyper_connection_mixer)
+    if not isinstance(model.model, FusedBody):
+        model.model.__class__ = type("FusedQwen4Body", (FusedBody, type(model.model)), {})
     model.model.hand_over = True  # (a layer at a time to the GPU: see Body)
     mx.eval(model.parameters())
     # (what a token more in a pass costs, in steps: the engine's prompt-lookup drafts weigh it too)
     object.__setattr__(model, "draft_token_cost", float(os.environ.get("LOCALS_QWEN4_DRAFT_TOKEN_COST", DRAFT_TOKEN_COST)))
     bind_draft(model)
     return n
+
+# Single-pass online (argmax, softmax_max_prob) over V logits in native dtype T (replacing astype(f32) + argmax + max + logsumexp).
+_LOGITS_TOP1_PART = """
+    const uint bid = threadgroup_position_in_grid.x, tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    threadgroup float smx[8], ssm[8];
+    threadgroup int sid[8];
+    float my_m = -INFINITY, my_s = 0.0f;
+    int my_i = 2147483647;
+    const int base = int(bid) * CHUNK, end = min(base + CHUNK, V);
+    const int end4 = base + ((end - base) & ~3);
+    for (int i = base + int(tid) * 4; i < end4; i += 1024) {
+        const float4 v4 = load_f4_<T>(logits + i);
+        TOP1_PUSH(v4.x, i + 0); TOP1_PUSH(v4.y, i + 1);
+        TOP1_PUSH(v4.z, i + 2); TOP1_PUSH(v4.w, i + 3);
+    }
+    for (int i = end4 + int(tid); i < end; i += 256) TOP1_PUSH(float(logits[i]), i);
+    TOP1_TG_REDUCE(gm, gi, gs)
+    if (sg == 0 && lane == 0) { b_max[bid] = gm; b_idx[bid] = gi; b_sum[bid] = gs; }
+"""
+
+_LOGITS_TOP1_RED = """
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    threadgroup float smx[8], ssm[8];
+    threadgroup int sid[8];
+    float my_m = -INFINITY, my_s = 0.0f;
+    int my_i = 2147483647;
+    for (int b = int(tid); b < NB; b += 256) {
+        const float v = b_max[b], s = b_sum[b];
+        const int ix = b_idx[b];
+        if (s <= 0.0f || v == -INFINITY) continue;
+        if (v > my_m || (v == my_m && ix < my_i)) {
+            my_s = (my_m > -INFINITY ? my_s * metal::precise::exp(my_m - v) : 0.0f) + s;
+            my_m = v; my_i = ix;
+        } else {
+            my_s += s * metal::precise::exp(v - my_m);
+        }
+    }
+    TOP1_TG_REDUCE(gm, gi, gs)
+    if (sg == 0 && lane == 0) { tok_out[0] = gi; prob_out[0] = gs > 0.0f ? (1.0f / gs) : 0.0f; }
+"""
+
+
+def logits_top1_prob(logits_2d: mx.array):
+    """Single-pass online (argmax [[tok]], softmax max prob [p]) over ``logits_2d`` (1, V) in native dtype."""
+    V = logits_2d.shape[-1]
+    if not mx.metal.is_available() or V < 512:
+        f = logits_2d.astype(mx.float32)
+        tok = mx.argmax(f, axis=-1, keepdims=True).astype(mx.int32)
+        p = mx.exp(mx.max(f, axis=-1) - mx.logsumexp(f, axis=-1))
+        return tok, p
+    chunk = 2048
+    nb = (V + chunk - 1) // chunk
+    b_max, b_sum, b_idx = _kernel(
+        "logits_top1_part", ["logits"], ["b_max", "b_sum", "b_idx"], _LOGITS_TOP1_PART)(
+        inputs=[logits_2d.reshape(V)],
+        template=[("T", logits_2d.dtype), ("V", V), ("CHUNK", chunk)],
+        grid=(nb * 256, 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(nb,), (nb,), (nb,)], output_dtypes=[mx.float32, mx.float32, mx.int32])
+    tok_out, prob_out = _kernel(
+        "logits_top1_red", ["b_max", "b_sum", "b_idx"], ["tok_out", "prob_out"], _LOGITS_TOP1_RED)(
+        inputs=[b_max, b_sum, b_idx],
+        template=[("NB", nb)], grid=(256, 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(1, 1), (1,)], output_dtypes=[mx.int32, mx.float32])
+    return tok_out, prob_out
