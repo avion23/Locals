@@ -885,14 +885,16 @@ class FusedAttention:
         r, take = self.ratio, self.budget // self.ratio
         # (steps of 1..16 rows with any query past the budget: indirect sparse Flash-Decode, no _PICK gather or full-T mask)
         picked = (not has_mp) and any((f + i + 1) // r > take for f in first for i in range(L))
+        scratch = getattr(state, "_scratch", False)
+        skip_ix = has_mp or (scratch and not picked)
         p = product(self.qkv_proj, x).reshape(rows, -1)
-        qk = p if has_mp else ix.index_qk_proj(x)
+        qk = p if skip_ix else ix.index_qk_proj(x)
         dims = [("T", T), ("H", H), ("HK", HK), ("DH", DH)]
         queries, keys, raw, iq = _kernel("heads", ["qkv", "ik", "qw", "kw", "iw", "inv", "pos", "prm"], ["queries", "keys", "tail", "iq"], _HEADS)(
-            inputs=[p, p if has_mp else qk.reshape(rows, -1), self._qw, self._kw, self._iw, self._inv, pos.reshape(rows).astype(mx.float32), self._eps],
-            template=[*dims, ("ROT", self.rope_dims), ("IK", ix.dims), ("IW", qk.shape[-1] if not has_mp else 0), ("IH", ix.heads)],
+            inputs=[p, p if skip_ix else qk.reshape(rows, -1), self._qw, self._kw, self._iw, self._inv, pos.reshape(rows).astype(mx.float32), self._eps],
+            template=[*dims, ("ROT", self.rope_dims), ("IK", ix.dims), ("IW", qk.shape[-1] if not skip_ix else 0), ("IH", ix.heads)],
             grid=((H + HK + (ix.heads if picked else 0)) * 32, rows, 1), threadgroup=(32, 1, 1),
-            output_shapes=[(rows, H, DH), (rows, HK, DH), (1,) if has_mp else (rows, ix.dims), (rows, ix.heads, ix.dims) if picked else (1,)],
+            output_shapes=[(rows, H, DH), (rows, HK, DH), (1,) if skip_ix else (rows, ix.dims), (rows, ix.heads, ix.dims) if picked else (1,)],
             output_dtypes=[T, T, T, T])
         values = p[:, (2 * H + HK) * DH:]
         q_flat = queries
@@ -901,11 +903,12 @@ class FusedAttention:
         else:
             queries, keys, values = (a.reshape(1, L, -1, DH).swapaxes(1, 2) for a in (queries, keys, values))
         keys, values = cache.update_and_fetch(keys, values)
-        if has_mp:
+        if skip_ix:
             gvals = None
         else:
             gvals = self._fast_store(raw.reshape(B, L, -1), state, first)
-            mx.async_eval(state.keys, state.values)  # (the indexer's keys: part of what the step computes, not a graph kept)
+            if not scratch:
+                mx.async_eval(state.keys, state.values)  # (the indexer's keys: part of what the step computes, not a graph kept)
         if picked:
             meta = [[(f + i + 1) // r, pd, pd + f + i, b] for b, (f, pd) in enumerate(zip(first, pads)) for i in range(L)]
             out = self._picked(q_flat, p, cache, state, iq, meta)
@@ -961,9 +964,27 @@ class FusedAttention:
         if seq_len < r and all((f + i + 1) % r for f in first for i in range(seq_len)):
             vals = mx.zeros((B, 1, seq_len, D), dtype=raw.dtype)
             return state.update_and_fetch(raw[:, None], vals)[1]
-        has_hist = state.keys is not None
-        idx = (int(state.offset) if getattr(state, "_idx", None) is None else int(state._idx)) if has_hist else 0
-        has_hist = has_hist and idx > 0
+        has_buf = state.keys is not None
+        idx = (int(state.offset) if getattr(state, "_idx", None) is None else int(state._idx)) if has_buf else 0
+        if has_buf and idx + seq_len <= state.keys.shape[2] and getattr(state, "right_padding", None) is None:
+            # Write state.keys in-place before _GVALS reads hist=state.keys[..., :idx, :] so state.keys keeps
+            # use_count == 1 (avoiding a full-buffer Copy-on-Write of state.keys every 4th decode token).
+            state.keys[..., idx : idx + seq_len, :] = raw[:, None]
+            has_hist = idx > 0
+            hist = state.keys if has_hist else self._eps
+            cap = state.keys.shape[2]
+            vals = _kernel("gvals", ["raw", "hist", "ikw", "inv", "prm", "first_a", "meta"], ["out"], _GVALS)(
+                inputs=[raw, hist, self._ikw, self._inv, self._ik_eps, mx.array(first, dtype=mx.int32),
+                        mx.array([idx, cap], dtype=mx.int32)],
+                template=[("T", raw.dtype), ("IK", D), ("ROT", self.rope_dims), ("R", r), ("L", seq_len), ("HAS_HIST", has_hist)],
+                grid=(32, B, seq_len), threadgroup=(32, 1, 1),
+                output_shapes=[(B, 1, seq_len, D)], output_dtypes=[raw.dtype])[0]
+            state.values[..., idx : idx + seq_len, :] = vals
+            state.offset = state.offset + seq_len
+            if getattr(state, "_idx", None) is not None:
+                state._idx = idx + seq_len
+            return state.keys_and_values()[1]
+        has_hist = has_buf and idx > 0
         hist = state.keys if has_hist else self._eps
         cap = state.keys.shape[2] if has_hist else 1
         vals = _kernel("gvals", ["raw", "hist", "ikw", "inv", "prm", "first_a", "meta"], ["out"], _GVALS)(
@@ -1272,8 +1293,14 @@ def drafts_ok(lm, cache) -> bool:
     n-gram layer's two tokens and the drafting head's streams."""
     from .fuse import USE_GDN_KERNEL
 
-    lin = [layer.linear_attn for layer in lm.model.layers if layer.is_linear]
-    if not USE_GDN_KERNEL or not all(getattr(m, "_gdn_ok", False) for m in lin):
+    if not USE_GDN_KERNEL:
+        return False
+    gdn_ok = getattr(lm, "_qwen4_gdn_ok", None)
+    if gdn_ok is None:
+        lin = [layer.linear_attn for layer in lm.model.layers if layer.is_linear]
+        gdn_ok = all(getattr(m, "_gdn_ok", False) for m in lin)
+        object.__setattr__(lm, "_qwen4_gdn_ok", gdn_ok)
+    if not gdn_ok:
         return False
     for c in cache:
         if isinstance(c, ArraysCache):
@@ -1285,9 +1312,9 @@ def drafts_ok(lm, cache) -> bool:
     return True
 
 
-# What the engine weighs a draft by, in steps of one token (an M4 Pro, 4-bit and 3-bit build): a token more in a
-# pass, and a round of the head's drafting.
-DRAFT_TOKEN_COST, DRAFT_MODEL_COST, DRAFT_MIN_P = 0.3, 0.4, 0.6
+# What the engine weighs a draft by, in steps of one token (M4 Max roofline: +1.48 ms marginal verify row vs 10.3 ms
+# M=1 step = 0.144..0.18, ~3.2 ms MTP round = 0.31..0.35; step-0 min_p=0.60 and cumulative 2-step min_cum=0.36).
+DRAFT_TOKEN_COST, DRAFT_MODEL_COST, DRAFT_MIN_P, DRAFT_MIN_CUM = 0.18, 0.35, 0.6, 0.36
 
 
 def bind_draft(model, folder=None, head=None) -> bool:
@@ -1305,7 +1332,7 @@ def bind_draft(model, folder=None, head=None) -> bool:
     fuse_layer(head.layers[0]), fuse_hyper(head.hyper_connection_mixer)
     mx.eval(head.parameters())
     head.bind(model)
-    for name, default in (("draft_model_cost", DRAFT_MODEL_COST), ("draft_min_p", DRAFT_MIN_P)):
+    for name, default in (("draft_model_cost", DRAFT_MODEL_COST), ("draft_min_p", DRAFT_MIN_P), ("draft_min_cum", DRAFT_MIN_CUM)):
         object.__setattr__(model, name, float(os.environ.get("LOCALS_QWEN4_" + name.upper(), default)))
     head.min_p = model.draft_min_p
     head.depth = int(os.environ.get("LOCALS_QWEN4_DRAFT_DEPTH", head.depth))
@@ -1317,7 +1344,8 @@ def fuse(model) -> int:
     n = sum(fuse_layer(layer) for layer in model.model.layers)
     fuse_hyper(model.model.hyper_connection_mixer)
     if not isinstance(model.model, FusedBody):
-        model.model.__class__ = type("FusedQwen4Body", (FusedBody, type(model.model)), {})
+        orig_body = type(model.model)
+        model.model.__class__ = type("FusedQwen4Body", (FusedBody, orig_body), {"__module__": orig_body.__module__})
     model.model.hand_over = True  # (a layer at a time to the GPU: see Body)
     mx.eval(model.parameters())
     # (what a token more in a pass costs, in steps: the engine's prompt-lookup drafts weigh it too)

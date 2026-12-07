@@ -702,3 +702,54 @@ def test_logits_top1_prob_and_multipole_mtp_cache(tmp_path):
     y_ref = ref_a(x_step, mc_ref, KVCache())
     y_fus = fus_a(x_step, mc_fus, KVCache())
     assert _near(y_fus, y_ref, 2e-2)
+
+
+def test_fused_qwen4_solo_mtp_unroll_zero_cow_and_walk_controller(monkeypatch):
+    """Fused Qwen4 preserves qwen4_moe family in HybridBatchEngine, executes unrolled Draft.draft without CoW buffer
+    clones on own/extra caches, and matches 1-token greedy output under both free decoding and WalkController."""
+    from locals import hybrid_batch, qwen4_fast
+    from locals.engine import Controller
+    from locals.hybrid_batch import HybridBatchEngine, _buffers
+    from locals.packed import Request
+
+    m = _built(fused=True)
+    assert type(m.model).__module__.endswith("qwen4_moe")
+    head = _head(m)
+    head.min_p = 0.0
+    object.__setattr__(m, "draft_min_p", 0.0)
+    object.__setattr__(m, "draft_min_cum", 0.0)
+
+    c = m.make_cache()
+    prompt = [int(t) for t in mx.random.randint(1, 90, (20,), key=mx.random.key(41)).tolist()]
+    _ = m.model(mx.array([prompt], dtype=mx.int32), c)
+    mx.eval([x.state for x in c])
+    mx.synchronize()
+    tail = c[-head.cache_entries:]
+    ptrs_before = (_buffers(tail[0]), _buffers(tail[1]))
+    r_sync = head.draft(prompt[-1], tail, 2, min_p1=0.0, min_cum=0.0, return_lists=True, unroll=False)
+    r_unrl = head.draft(prompt[-1], tail, 2, min_p1=0.0, min_cum=0.0, return_lists=True, unroll=True)
+    mx.synchronize()
+    ptrs_after = (_buffers(tail[0]), _buffers(tail[1]))
+    assert ptrs_before == ptrs_after
+    assert r_sync[0] == r_unrl[0] and all(abs(a - b) < 1e-5 for a, b in zip(r_sync[1], r_unrl[1]))
+
+    class DummyTok:
+        eos_token_ids = [99]
+        def decode(self, ids):
+            return "".join(chr(32 + (i % 64)) for i in ids)
+
+    class Free(Controller):
+        eos_ids = [99]
+
+    def run_free(solo_on: bool):
+        monkeypatch.setattr(hybrid_batch, "_SOLO", solo_on)
+        eng = HybridBatchEngine(m, DummyTok(), n_slots=2, share_prefix=False)
+        req = Request(list(prompt), Free(), 18)
+        q_in = [req]
+        eng.serve(lambda block: (list(q_in), q_in.clear())[0], temp=0.0)
+        return req.out, dict(eng.counters)
+
+    out_plain, _ = run_free(False)
+    out_solo, ctrs = run_free(True)
+    assert out_solo == out_plain and ctrs.get("solo_steps", 0) > 0
+

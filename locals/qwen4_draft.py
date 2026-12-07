@@ -58,8 +58,10 @@ def write(text_model, draft, prompt: Sequence[int], max_tokens: int = 256, draft
             n = max(0, min(drafts, max_tokens - len(out.tokens) - 1, 15))
             ids = []
             if n:
-                toks, probs = draft.draft(token, tail, n)
-                ids = [t for t, p in zip(toks.tolist(), probs.tolist()) if p > floor or floor <= 0.0]
+                toks, probs = draft.draft(
+                    token, tail, n, min_p1=floor, min_cum=floor, return_lists=True, unroll=(floor <= 0.0)
+                )
+                ids = [t for t, p in zip(toks, probs) if p > floor or floor <= 0.0]
                 n = len(ids)
             hidden = body(mx.array([[token] + ids]), cache)
             own = [int(x) for x in mx.argmax(head(hidden), axis=-1)[0].tolist()]
