@@ -917,7 +917,9 @@ class FusedAttention:
 
         B, L, _ = x.shape
         rows = B * L
-        if (B != 1 and L != 1) or rows > STEP_ROWS or cache is None or state is None:
+        if (rows > STEP_ROWS or cache is None or state is None
+                or (B > 1 and L > 1 and (getattr(cache, "right_padding", None) is not None
+                                         or getattr(state, "right_padding", None) is not None))):
             return super().__call__(x, cache, state)
         ix, H, HK, DH, T = self.indexer, self.num_attention_heads, self.num_key_value_heads, self.head_dim, x.dtype
         w0 = (2 * H + 2 * HK) * DH
@@ -952,7 +954,7 @@ class FusedAttention:
         if L == 1:
             queries, keys, values = queries.reshape(B, H, 1, DH), keys.reshape(B, HK, 1, DH), values.reshape(B, HK, 1, DH)
         else:
-            queries, keys, values = (a.reshape(1, L, -1, DH).swapaxes(1, 2) for a in (queries, keys, values))
+            queries, keys, values = (a.reshape(B, L, -1, DH).swapaxes(1, 2) for a in (queries, keys, values))
         keys, values = cache.update_and_fetch(keys, values)
         if skip_ix:
             gvals = None
@@ -1350,10 +1352,10 @@ def fuse_layer(layer) -> bool:
     return done
 
 
-def drafts_ok(lm, cache) -> bool:
-    """Whether a pass over ``cache`` may feed tokens that are taken back after it (the engine's rewind): one row with
-    nothing padded, whose gated delta layers are the kernel's (it records the state after each token), as are the
-    n-gram layer's two tokens and the drafting head's streams."""
+def drafts_ok(lm, cache, max_rows: int = 1) -> bool:
+    """Whether a pass over ``cache`` may feed tokens that are taken back after it (the engine's rewind): up to
+    ``max_rows`` unpadded rows whose gated delta layers are the kernel's (it records the state after each token),
+    as are the n-gram layer's two tokens and the drafting head's streams."""
     from .fuse import USE_GDN_KERNEL
 
     if not USE_GDN_KERNEL:
@@ -1368,7 +1370,7 @@ def drafts_ok(lm, cache) -> bool:
     for c in cache:
         if isinstance(c, ArraysCache):
             if (c.lengths is not None or c.left_padding is not None or len(c.cache) < 2 or c.cache[1] is None
-                    or c.cache[1].dtype != mx.float32 or c.cache[1].shape[0] != 1):
+                    or c.cache[1].dtype != mx.float32 or not (1 <= c.cache[1].shape[0] <= max_rows)):
                 return False
         elif not isinstance(c, BatchKVCache):
             return False
@@ -1418,34 +1420,42 @@ def fuse(model) -> int:
 
 # Single-pass online (argmax, softmax_max_prob) over V logits in native dtype T (replacing astype(f32) + argmax + max + logsumexp).
 _LOGITS_TOP1_PART = """
-    const uint bid = threadgroup_position_in_grid.x, tid = thread_position_in_threadgroup.x;
-    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-    threadgroup float smx[8], ssm[8];
-    threadgroup int sid[8];
-    float my_m = -INFINITY, my_s = 0.0f;
-    int my_i = 2147483647;
-    const int base = int(bid) * CHUNK, end = min(base + CHUNK, V);
-    const int end4 = base + ((end - base) & ~3);
-    for (int i = base + int(tid) * 4; i < end4; i += 1024) {
-        const float4 v4 = load_f4_<T>(logits + i);
-        TOP1_PUSH(v4.x, i + 0); TOP1_PUSH(v4.y, i + 1);
-        TOP1_PUSH(v4.z, i + 2); TOP1_PUSH(v4.w, i + 3);
-    }
-    for (int i = end4 + int(tid); i < end; i += 256) TOP1_PUSH(float(logits[i]), i);
-    TOP1_TG_REDUCE(gm, gi, gs)
-    if (sg == 0 && lane == 0) { b_max[bid] = gm; b_idx[bid] = gi; b_sum[bid] = gs; }
-"""
-
-_LOGITS_TOP1_RED = """
+    const uint bid = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
     const uint tid = thread_position_in_threadgroup.x;
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     threadgroup float smx[8], ssm[8];
     threadgroup int sid[8];
     float my_m = -INFINITY, my_s = 0.0f;
     int my_i = 2147483647;
+    const device T* row_p = logits + size_t(row) * V;
+    const int base = int(bid) * CHUNK, end = min(base + CHUNK, V);
+    const int end4 = base + ((end - base) & ~3);
+    for (int i = base + int(tid) * 4; i < end4; i += 1024) {
+        const float4 v4 = load_f4_<T>(row_p + i);
+        TOP1_PUSH(v4.x, i + 0); TOP1_PUSH(v4.y, i + 1);
+        TOP1_PUSH(v4.z, i + 2); TOP1_PUSH(v4.w, i + 3);
+    }
+    for (int i = end4 + int(tid); i < end; i += 256) TOP1_PUSH(float(row_p[i]), i);
+    TOP1_TG_REDUCE(gm, gi, gs)
+    if (sg == 0 && lane == 0) {
+        const size_t out_i = size_t(row) * NB + bid;
+        b_max[out_i] = gm; b_idx[out_i] = gi; b_sum[out_i] = gs;
+    }
+"""
+
+_LOGITS_TOP1_RED = """
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    threadgroup float smx[8], ssm[8];
+    threadgroup int sid[8];
+    float my_m = -INFINITY, my_s = 0.0f;
+    int my_i = 2147483647;
+    const size_t ro = size_t(row) * NB;
     for (int b = int(tid); b < NB; b += 256) {
-        const float v = b_max[b], s = b_sum[b];
-        const int ix = b_idx[b];
+        const float v = b_max[ro + b], s = b_sum[ro + b];
+        const int ix = b_idx[ro + b];
         if (s <= 0.0f || v == -INFINITY) continue;
         if (v > my_m || (v == my_m && ix < my_i)) {
             my_s = (my_m > -INFINITY ? my_s * metal::precise::exp(my_m - v) : 0.0f) + s;
@@ -1455,15 +1465,16 @@ _LOGITS_TOP1_RED = """
         }
     }
     TOP1_TG_REDUCE(gm, gi, gs)
-    if (sg == 0 && lane == 0) { tok_out[0] = gi; prob_out[0] = gs > 0.0f ? (1.0f / gs) : 0.0f; }
+    if (sg == 0 && lane == 0) { tok_out[row] = gi; prob_out[row] = gs > 0.0f ? (1.0f / gs) : 0.0f; }
 """
 
 
 def logits_top1_prob(logits_2d: mx.array):
-    """Single-pass online (argmax [[tok]], softmax max prob [p]) over ``logits_2d`` (1, V) in native dtype."""
+    """Single-pass online (argmax (M, 1), softmax max prob (M,)) over ``logits_2d`` (M, V) in native dtype."""
     V = logits_2d.shape[-1]
+    M = logits_2d.size // V
     if not mx.metal.is_available() or V < 512:
-        f = logits_2d.astype(mx.float32)
+        f = logits_2d.reshape(M, V).astype(mx.float32)
         tok = mx.argmax(f, axis=-1, keepdims=True).astype(mx.int32)
         p = mx.exp(mx.max(f, axis=-1) - mx.logsumexp(f, axis=-1))
         return tok, p
@@ -1471,13 +1482,13 @@ def logits_top1_prob(logits_2d: mx.array):
     nb = (V + chunk - 1) // chunk
     b_max, b_sum, b_idx = _kernel(
         "logits_top1_part", ["logits"], ["b_max", "b_sum", "b_idx"], _LOGITS_TOP1_PART)(
-        inputs=[logits_2d.reshape(V)],
-        template=[("T", logits_2d.dtype), ("V", V), ("CHUNK", chunk)],
-        grid=(nb * 256, 1, 1), threadgroup=(256, 1, 1),
-        output_shapes=[(nb,), (nb,), (nb,)], output_dtypes=[mx.float32, mx.float32, mx.int32])
+        inputs=[logits_2d.reshape(M, V)],
+        template=[("T", logits_2d.dtype), ("V", V), ("CHUNK", chunk), ("NB", nb)],
+        grid=(nb * 256, M, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(M, nb), (M, nb), (M, nb)], output_dtypes=[mx.float32, mx.float32, mx.int32])
     tok_out, prob_out = _kernel(
         "logits_top1_red", ["b_max", "b_sum", "b_idx"], ["tok_out", "prob_out"], _LOGITS_TOP1_RED)(
         inputs=[b_max, b_sum, b_idx],
-        template=[("NB", nb)], grid=(256, 1, 1), threadgroup=(256, 1, 1),
-        output_shapes=[(1, 1), (1,)], output_dtypes=[mx.int32, mx.float32])
+        template=[("NB", nb)], grid=(256, M, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(M, 1), (M,)], output_dtypes=[mx.int32, mx.float32])
     return tok_out, prob_out

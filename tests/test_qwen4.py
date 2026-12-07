@@ -844,3 +844,50 @@ def test_fused_projections_compact_moe_and_s_minus_1_rewind():
     assert eng._model_drafts(req, bc_chk) is True
 
 
+def test_multirow_multitoken_sparse_attention_and_batch_logits_top1():
+    """FusedAttention handles unpadded/left-padded (B > 1, L > 1, B * L <= 16) multi-row spans past the sparse
+    budget via _SPARSE_PASS1, and logits_top1_prob reduces (M, V) batches in one pass."""
+    import mlx.nn as nn
+    from mlx_lm.models.cache import BatchKVCache
+    from locals import qwen4_fast
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal kernels")
+
+    mx.random.seed(53)
+    args = q.TextArgs(
+        hidden_size=128, num_hidden_layers=1, num_attention_heads=8, num_key_value_heads=2, head_dim=64,
+        indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=128, indexer_budget=32, indexer_compress_ratio=4,
+        layer_types=["full_attention"], ple_layer_ids=[],
+    )
+    ref = q.Attention(args)
+    ref.set_dtype(mx.bfloat16)
+    nn.quantize(ref, group_size=64, bits=8)
+    mx.eval(ref.parameters())
+    import copy
+    fused = copy.deepcopy(ref)
+    assert qwen4_fast.fuse_attention(fused)
+
+    pads = [0, 8, 4]
+    rc, re = BatchKVCache(pads), BatchKVCache(pads)
+    fc, fe = BatchKVCache(pads), BatchKVCache(pads)
+    x_pre = mx.random.normal((3, 60, 128), key=mx.random.key(61)).astype(mx.bfloat16)
+    mx.eval(ref(x_pre, rc, re), fused(x_pre, fc, fe))
+
+    x_step = mx.random.normal((3, 3, 128), key=mx.random.key(62)).astype(mx.bfloat16)
+    y_ref = ref(x_step, rc, re)
+    y_fus = fused(x_step, fc, fe)
+    mx.eval(y_ref, y_fus)
+    assert _near(y_fus, y_ref, 2e-2)
+
+    logits = mx.random.normal((4, 1536), key=mx.random.key(63)).astype(mx.bfloat16)
+    tok_got, p_got = qwen4_fast.logits_top1_prob(logits)
+    f = logits.astype(mx.float32)
+    tok_want = mx.argmax(f, axis=-1, keepdims=True).astype(mx.int32)
+    p_want = mx.exp(mx.max(f, axis=-1) - mx.logsumexp(f, axis=-1))
+    mx.eval(tok_got, p_got, tok_want, p_want)
+    assert tok_got.tolist() == tok_want.tolist()
+    assert mx.allclose(p_got, p_want, atol=1e-4)
+
+
+
