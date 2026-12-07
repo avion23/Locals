@@ -652,7 +652,7 @@ class PLE(nn.Module):
             state[1] = last_mx
             state._host_last = (last_mx, last)
             if getattr(state, "want_states", False) and L > 1:
-                state.token_states = mx.array(np.stack([self._last(before, toks[:, : i + 1]) for i in range(L)]).astype(np.float32))
+                state.token_states = mx.array(np.stack([self._last(before, toks[:, : i + 1]) for i in range(L - 1)]).astype(np.float32))
         return emb, ends
 
     def _project_kv(self, emb: mx.array):
@@ -868,7 +868,7 @@ class Draft(nn.Module):
             last = mx.where((ends > 0)[:, None], last, mx.zeros_like(last) if before is None else before)
         state[0], state[1] = mx.zeros((B, 1, 1), dtype=mx.float32), last
         if getattr(state, "want_states", False) and L > 1:
-            state.token_states = mx.swapaxes(streams, 0, 1).astype(mx.float32)
+            state.token_states = mx.swapaxes(streams[:, :-1], 0, 1)
             state.token_conv = (state[0], mx.zeros((B, L, 1), dtype=mx.float32))
         state.advance(L)
         # Opt-in O(log T) multipole compaction for tight-memory / ultra-long runs (default 0 keeps the 2k sparse indexer).
@@ -935,12 +935,13 @@ class Draft(nn.Module):
         embed = body.embed_tokens(tok)
         h = pending[:, None].astype(embed.dtype)
         own_phys = int(own._idx) if hasattr(own, "_idx") else int(own.offset)
+        budget = self.layers[0].self_attn.budget
         extra._scratch = True
         try:
-            if (unroll or (thr0 <= 0.0 and thr_cum <= 0.0)) and count == 2 and own_phys <= 2048:
+            if (unroll or (thr0 <= 0.0 and thr_cum <= 0.0)) and count == 2 and own_phys + 2 <= budget:
                 h0 = self(h, embed, [own, extra])
                 tok0, p0 = logits_top1_prob(target.lm_head(self.mixed(h0)[:, -1:])[:, -1])
-                mx.async_eval(*[a for a in (tok0, p0, extra.keys, extra.values) if a is not None])
+                mx.async_eval(tok0, p0)
                 emb1 = body.embed_tokens(tok0)
                 h1 = self(h0, emb1, [own, extra])
                 tok1, p1 = logits_top1_prob(target.lm_head(self.mixed(h1)[:, -1:])[:, -1])
@@ -957,10 +958,12 @@ class Draft(nn.Module):
                     tok, p = logits_top1_prob(raw_logits)
                     has_more = step_i + 1 < count
                     next_embed = body.embed_tokens(tok) if has_more else None
+                    ev = [tok, p]
                     if next_embed is not None:
-                        mx.eval(tok, p, next_embed)
-                    else:
-                        mx.eval(tok, p)
+                        ev.append(next_embed)
+                    if extra.keys is not None:
+                        ev.extend((extra.keys, extra.values))
+                    mx.eval(*ev)
                     sure *= p.item()
                     toks.append(tok[0, 0].item())
                     probs.append(sure)
@@ -1060,8 +1063,9 @@ class TextModel(nn.Module):
             if states is None:
                 raise RuntimeError("a layer kept no state per token: the pass was not one to take back")
             old, new = c.token_conv
-            keep = states.shape[0] - drop
-            c[1] = states[keep - 1]
+            keep = new.shape[1] - drop
+            s_keep = states[keep - 1]
+            c[1] = s_keep.astype(mx.float32) if s_keep.dtype != mx.float32 else s_keep
             c[0] = mx.contiguous(mx.concatenate([old, new[:, :keep]], axis=1)[:, -old.shape[1]:])
 
     def make_cache(self) -> List[Any]:

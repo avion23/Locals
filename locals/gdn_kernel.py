@@ -140,7 +140,7 @@ _SOURCE = r"""
                 } else {
                     *((device float4*)(state_out + (base + dv) * Dk) + lane) = sr;
                 }
-                //STATES// *((device float4*)(states_out + ((size_t)t * B * Hv * Dv + base + dv) * Dk) + lane) = sr;
+                //STATES// if (t + 1 < S) *((device float4*)(states_out + ((size_t)t * B * Hv * Dv + base + dv) * Dk) + lane) = sr;
                 const float o = simd_sum(dot(sr, q4));
                 if (lane == 0) {
                     o_s[dv] = float(static_cast<T>(o));
@@ -215,7 +215,7 @@ def gdn_decode(proj, conv_state, conv_w, A_log, dt_bias, state, norm_w, Hk, Hv, 
     shapes = [(B, S, Hv * Dv), (B, KC - 1, C), state.shape]
     dtypes = [proj.dtype, conv_state.dtype, state.dtype]
     if states:
-        shapes.append((S,) + tuple(state.shape))
+        shapes.append((max(1, S - 1),) + tuple(state.shape))
         dtypes.append(state.dtype)
     assert held is None or (S == 1 and not states)
     has_ba = ba is not None

@@ -617,10 +617,11 @@ def rewind(cache, drop: int) -> None:
             ts = getattr(c, "token_states", None)
             if ts is None:
                 raise RuntimeError("recurrent layer has no per-token states to rewind to")
-            keep = ts.shape[0] - drop
             old, qkv = c.token_conv
+            keep = qkv.shape[1] - drop
             n_keep = old.shape[1]
-            c.cache[1] = ts[keep - 1]
+            s_keep = ts[keep - 1]
+            c.cache[1] = s_keep.astype(mx.float32) if s_keep.dtype != mx.float32 else s_keep
             c.cache[0] = mx.contiguous(mx.concatenate([old, qkv[:, :keep]], axis=1)[:, -n_keep:])
 
 

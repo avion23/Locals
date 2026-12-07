@@ -753,3 +753,94 @@ def test_fused_qwen4_solo_mtp_unroll_zero_cow_and_walk_controller(monkeypatch):
     out_solo, ctrs = run_free(True)
     assert out_solo == out_plain and ctrs.get("solo_steps", 0) > 0
 
+
+def test_fused_projections_compact_moe_and_s_minus_1_rewind():
+    """Single-matmul GDN in_proj_all + Attention qkv_ik, bit-exact 4-bit compact unique-expert MoE, S-1 bf16 rewind
+    slices, and independent lookup vs MTP backoff timers."""
+    import mlx.nn as nn
+    from locals import moe, qwen4_fast
+    from locals.engine import Controller
+    from locals.hybrid_batch import HybridBatchEngine
+    from locals.packed import Request
+
+    mx.random.seed(29)
+    targs = q.TextArgs(**{**ARGS, **BUILD, "hidden_size": 64, "head_dim": 64})
+    m = q.TextModel(targs)
+    for layer in m.model.layers:
+        if "ple" in layer:
+            layer.ple.table, layer.ple.consts = Table(), CONSTS
+    d = q.Draft(targs).bind(m)
+    m.set_dtype(mx.bfloat16)
+    d.set_dtype(mx.bfloat16)
+    pred = lambda p, mod: (
+        False if (not hasattr(mod, "to_quantized") or p.endswith(".mlp.gate"))
+        else (
+            {"group_size": 64, "bits": 4, "mode": "affine"}
+            if "switch_mlp" in p
+            else {"group_size": 64, "bits": 8, "mode": "affine"}
+        )
+    )
+    nn.quantize(m, class_predicate=pred)
+    nn.quantize(d, class_predicate=pred)
+    mx.eval(m.parameters(), d.parameters())
+    qwen4_fast.fuse(m)
+
+    gdn = m.model.layers[0].linear_attn
+    attn = m.model.layers[3].self_attn
+    assert getattr(gdn, "_in_proj_all", None) is not None and getattr(attn, "_qkv_ik", None) is not None
+
+    # Bit-exact 4-bit compact unique-expert MoE (R=8) vs slot-major experts_up/down.
+    fmoe = m.model.layers[0].mlp
+    x8 = mx.random.normal((8, 64), key=mx.random.key(17)).astype(mx.bfloat16)
+    r_logits = fmoe.route_proj(x8)
+    inds, weights, order, _ = qwen4_fast.route(r_logits, fmoe.top_k)
+    inds2, _, order2, _, run_p, run_end, n_uniq = qwen4_fast.route(r_logits, fmoe.top_k, want_runs=True)
+    ys_ref = moe.experts_down(
+        moe.experts_up(x8, inds, fmoe.switch_mlp.gate_up_proj, order),
+        inds, weights, fmoe.switch_mlp.down_proj, order=order, raw=True,
+    )
+    ys_cmp = moe.experts_compact_4bit(
+        x8, inds2, order2, run_p, run_end, n_uniq, fmoe.switch_mlp.gate_up_proj, fmoe.switch_mlp.down_proj,
+    )
+    mx.eval(ys_ref, ys_cmp)
+    assert float(mx.max(mx.abs(ys_ref.astype(mx.float32) - ys_cmp.astype(mx.float32)))) == 0.0
+
+    from mlx_lm.models.cache import ArraysCache
+
+    # S-1 token_states rewind parity (drop=1 and drop=2 on a 3-token draft verification pass).
+    prompt = mx.array([[5, 11, 17, 23, 29, 31]], dtype=mx.int32)
+    draft3 = mx.array([[37, 41, 43]], dtype=mx.int32)
+    for drop in (1, 2):
+        keep = 3 - drop
+        c_ref, c_rw = m.make_cache(), m.make_cache()
+        mx.eval(m.model(prompt, c_ref), m.model(prompt, c_rw))
+        mx.eval(m.model(draft3[:, :keep], c_ref))
+        for ci in c_rw:
+            if isinstance(ci, ArraysCache):
+                ci.want_states = True
+        mx.eval(m.model(draft3, c_rw))
+        assert c_rw[-1].token_states.shape[0] == 2 and c_rw[-1].token_states.dtype == mx.bfloat16
+        m.rewind(c_rw, drop)
+        nxt = mx.array([[47]], dtype=mx.int32)
+        y_ref, y_rw = m.model(nxt, c_ref), m.model(nxt, c_rw)
+        mx.eval(y_ref, y_rw)
+        assert _near(y_rw, y_ref, 1e-2)
+
+    # Lookup solo_resume backoff must not lock out neural MTP _model_drafts.
+    class DummyTok:
+        eos_token_ids = [99]
+    class Free(Controller):
+        eos_ids = [99]
+    eng = HybridBatchEngine(m, DummyTok(), n_slots=2, share_prefix=False)
+    req = Request([5, 11, 17], Free(), 16)
+    req.out = [23, 29]
+    req.solo_resume = 10
+    from locals.hybrid_batch import _merge_layerwise
+
+    c_chk = m.make_cache()
+    mx.eval(m.model(mx.array([[5, 11, 17]], dtype=mx.int32), c_chk))
+    bc_chk = _merge_layerwise([c_chk])
+    assert eng._solo_lookup_draft(req, bc_chk) == []
+    assert eng._model_drafts(req, bc_chk) is True
+
+

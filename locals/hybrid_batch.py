@@ -31,6 +31,11 @@ def _merge(caches):
     return [caches[0][i].merge([c[i] for c in caches]) for i in range(len(caches[0]))]
 
 
+def _model_family(lm) -> str:
+    fam = type(getattr(lm, "model", lm)).__module__.rsplit(".", 1)[-1]
+    return "qwen4_moe" if fam == "qwen4_fast" else fam
+
+
 def _prepare_ragged(cache, lens: List[int]) -> None:
     """Rows right-padded to the longest: every layer told each row's own length, as mlx-lm's batch generator does.
     A sliding-window layer (Gemma's) needs the lengths too, or the padding evicts a shorter row's last real
@@ -1146,20 +1151,10 @@ class HybridBatchEngine(BatchEngine):
     # verified in the same pass. Accepted draft tokens are the ones one-token steps would have sampled;
     # rejected ones are rewound. Without a span or a draft, the row goes back to the pipelined steps.
 
-    def _family(self) -> str:
-        lm_fam = type(self.lm).__module__.rsplit(".", 1)[-1]
-        if lm_fam == "qwen4_moe":
-            return "qwen4_moe"
-        fam = type(getattr(self.lm, "model", None)).__module__.rsplit(".", 1)[-1]
-        return "qwen4_moe" if fam == "qwen4_fast" else fam
-
-    def _qwen4(self) -> bool:
-        return self._family() == "qwen4_moe"
-
     def _solo_ok(self, r, cache) -> bool:
         if not _SOLO or cache is None or getattr(r.controller, "parked", False):
             return False
-        family = self._family()
+        family = _model_family(self.lm)
         name = type(r.controller).__name__
         if getattr(self, "_walk", None) is not None or name == "WalkController":
             # (Inkling 2's and Qwen4's grammars are walked, and their forced spans and drafts still go in one pass)
@@ -1193,7 +1188,7 @@ class HybridBatchEngine(BatchEngine):
         return not rings or int(mx.max(mx.concatenate([mx.reshape(p, (-1,)) for p in rings])).item()) <= 0
 
     def _inkling(self) -> bool:
-        return self._family() == "inkling2_loop"
+        return _model_family(self.lm) == "inkling2_loop"
 
     def _solo_drafts_ok(self, cache) -> bool:
         """Drafts need the per-token recurrent states the fused Gated DeltaNet kernel records (to rewind)."""
@@ -1203,7 +1198,7 @@ class HybridBatchEngine(BatchEngine):
             from . import inkling
 
             return inkling.drafts_ok(cache)
-        if self._qwen4():
+        if _model_family(self.lm) == "qwen4_moe":
             # (Qwen4 only: its n-gram layer and its drafting head keep states a pass records per token too)
             from . import qwen4_fast
 
@@ -1262,15 +1257,13 @@ class HybridBatchEngine(BatchEngine):
 
     def _drafts_allowed(self, r, cache):
         """(whether the row may get drafts at all, whether a grammar holds it)"""
-        walked = getattr(self, "_walk", None) is not None and (self._inkling() or self._qwen4())
+        walked = getattr(self, "_walk", None) is not None and _model_family(self.lm) in ("inkling2_loop", "qwen4_moe")
         constrained = isinstance(r.controller, LocalsController) or (walked and type(r.controller).__name__ == "WalkController")
         if walked and not constrained:
             return False, constrained
         if (hasattr(r.controller, "step_config") and not constrained) or not self._solo_drafts_ok(cache):
             return False, constrained
         if not getattr(r.controller, "drafts", True):  # (a controller that takes no drafts: Qwenputer's)
-            return False, constrained
-        if len(r.out) < getattr(r, "solo_resume", 0):  # recent drafts were rejected: plain pipelined steps for a while
             return False, constrained
         return True, constrained
 
@@ -1352,7 +1345,7 @@ class HybridBatchEngine(BatchEngine):
         tool call that writes a file 6 of 7. (On recorded drafts: prose 0.99 of its speed without, code 1.1, a
         file rewritten 1.2, a file written through a tool 1.6.)"""
         per, made = getattr(self.lm, "draft_token_cost", None) or 0.0, getattr(self.lm, "draft_model_cost", None) or 0.0
-        gain = (kept - 0.11 - per * width if width else 0.0) - made
+        gain = (kept - 0.11 - per * width - made) if width else (-0.45 * made)
         r.md_gain = (getattr(r, "md_gain", None) or [])[-7:] + [gain]
         self._draft_gain(r, "model", gain)
         t = getattr(r, "md_tries", None) or (0, 0, 0)  # (tries, those with no token sure enough, pauses)
@@ -1368,6 +1361,8 @@ class HybridBatchEngine(BatchEngine):
         """A prompt-lookup draft for an unconstrained row: what followed the most recent earlier occurrence of its
         last 3 tokens (locals/lookup.py's rule, from an index kept on the request instead of a scan of the whole
         prompt every step); its width follows the recent acceptance."""
+        if len(r.out) < getattr(r, "solo_resume", 0):  # recent lookup drafts were rejected: backoff lookup tries
+            return []
         ok, constrained = self._drafts_allowed(r, cache)
         if not ok:
             return []
@@ -1519,10 +1514,11 @@ class HybridBatchEngine(BatchEngine):
                 ts = getattr(c, "token_states", None)
                 if ts is None:
                     raise RuntimeError("a recurrent layer recorded no per-token states to rewind to")
-                keep = ts.shape[0] - drop
                 old, qkv = c.token_conv
+                keep = qkv.shape[1] - drop
                 n_keep = old.shape[1]
-                c.cache[1] = ts[keep - 1]
+                s_keep = ts[keep - 1]
+                c.cache[1] = s_keep.astype(mx.float32) if s_keep.dtype != mx.float32 else s_keep
                 c.cache[0] = mx.contiguous(mx.concatenate([old, qkv[:, :keep]], axis=1)[:, -n_keep:])
             else:
                 c.trim(drop)
@@ -1531,7 +1527,9 @@ class HybridBatchEngine(BatchEngine):
         """Steps for the only running row while it has a forced span or a draft to feed. Returns (requests that
         arrived meanwhile, the next token to feed, its constraint state); x None: the row is done."""
         t_r = temp if getattr(r, "temp", None) is None else r.temp
-        constrained = isinstance(r.controller, LocalsController) or ((self._inkling() or self._qwen4()) and type(r.controller).__name__ == "WalkController")
+        constrained = isinstance(r.controller, LocalsController) or (
+            _model_family(self.lm) in ("inkling2_loop", "qwen4_moe") and type(r.controller).__name__ == "WalkController"
+        )
         if self.parks:
             for c in cache:
                 if isinstance(c, ArraysCache):
