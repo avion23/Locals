@@ -1211,7 +1211,7 @@ def attend(q, keys, values, bias, sinks, gate, idx: int, counts, scale: float, g
     assert hd % 4 == 0 and heads % kv_heads == 0, (hd, heads, kv_heads)
     T = q.dtype
     eff = S if window_size == 0 else min(S, window_size)
-    nsplit = 1 if eff <= 64 else (8 if M == 2 else 16)
+    nsplit = 1 if eff <= 64 else (32 if (not seq and eff >= 1536) else (8 if (seq and M == 2) else 16))
     s1_shapes = (
         [(M, heads * hd), (1,), (1,), (1,)]
         if nsplit == 1
@@ -1600,7 +1600,7 @@ class FusedText(ink.TextModel):
         if first.left_padding is not None and not getattr(first, "_ink_live", False):
             # a batch's rows are padded on the left while their prompts are read: those passes are the reference's.
             # Padding only shrinks, so this is looked at once a cache
-            if int(mx.max(first.left_padding)) > 0:
+            if max(first.left_padding.tolist()) > 0:
                 return 0
             first._ink_live = True
         return 1 if L == 1 else 2
@@ -1705,7 +1705,8 @@ class FusedText(ink.TextModel):
                        and A.n_heads % A.n_kv_heads == 0 and 1 <= A.n_heads // A.n_kv_heads <= mma_max_g
                        and _mma_layout_ok())
         max_win = window(qo.shape[-1])
-        if max_win >= S or (layer.sliding and A.window <= max_win):
+        full_coalesced = qo.shape[-1] >= 128
+        if (not seq and M >= 2) or max_win >= S or (layer.sliding and A.window <= max_win):
             idx = (kv._idx % S) if isinstance(kv, (RotatingKVCache, BatchRotatingKVCache)) else 0
             counts = mx.minimum(kv.offset, S) if batch else _small(mx.int32, (S,) * (1 if seq else M))
             if use_seq_mma:
@@ -1715,7 +1716,10 @@ class FusedText(ink.TextModel):
         elif use_seq_mma and PAST:
             counts = mx.minimum(kv.offset, S) if batch else _small(mx.int32, (S,))
             a = attend_seq_mma(qo, keys, values, bias, sinks, gate, 0, counts, A.scale, gate_at, 0)
-        else:  # a global layer past the kernel's window: MLX's attention
+        elif seq and PAST and M <= PAST_MAX and full_coalesced:
+            counts = mx.minimum(kv.offset, S) if batch else _small(mx.int32, (S,))
+            a = attend(qo, keys, values, bias, sinks, gate, 0, counts, A.scale, gate_at, 0, True)
+        else:  # a multi-token global pass past the kernel's window: MLX's attention
             g = gate[:, gate_at : gate_at + qo.shape[1] * qo.shape[2]]
             if seq and PAST and M <= PAST_MAX:
                 a = attend_past(qo.transpose(1, 0, 2)[None], keys, values, bias, sinks, A.scale)
@@ -1853,7 +1857,7 @@ def rewind(cache, drop: int) -> None:
             if states is not None:  # (a pass in kernels: the state after each of its tokens)
                 for i, a in enumerate(states):
                     keep = a.shape[0] - drop
-                    c[i] = a[keep - 1 : keep] + 0
+                    c[i] = a[keep - 1 : keep]
             elif windows is not None:
                 for i, w in enumerate(windows):
                     keep = w.shape[1] - 3 - drop  # (tokens of the pass that stay)

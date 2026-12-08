@@ -155,18 +155,31 @@ def multipole_mask(cache, total_len: int, num_q_heads: int, dtype) -> mx.array |
     B, HK, cells = mp.bias.shape
     sink = min(mp.sink, total_len)
     take = min(cells, max(0, total_len - sink))
-    tail_n = max(0, total_len - sink - take)
+    cached = getattr(cache, "_mp_mask_buf", None)
+    if (
+        cached is not None
+        and cached[0] is mp.bias
+        and cached[1] == num_q_heads
+        and cached[2] == dtype
+        and cached[3] == sink
+        and cached[4] == take
+        and total_len <= cached[5].shape[3]
+    ):
+        return cached[5][..., :total_len]
+    tail_cap = max(0, total_len - sink - take) + 256
+    bias_t = mp.bias[:, :, :take].astype(dtype)
+    if num_q_heads != HK:
+        bias_t = mx.repeat(bias_t, num_q_heads // HK, axis=1)
     parts = []
     if sink > 0:
-        parts.append(mx.zeros((B, HK, sink), dtype=mx.float32))
+        parts.append(mx.zeros((B, num_q_heads, 1, sink), dtype=dtype))
     if take > 0:
-        parts.append(mp.bias[:, :, :take])
-    if tail_n > 0:
-        parts.append(mx.zeros((B, HK, tail_n), dtype=mx.float32))
-    pb = mx.concatenate(parts, axis=2)[:, :, None, :]
-    if num_q_heads != HK:
-        pb = mx.repeat(pb, num_q_heads // HK, axis=1)
-    return pb.astype(dtype)
+        parts.append(bias_t[:, :, None, :])
+    if tail_cap > 0:
+        parts.append(mx.zeros((B, num_q_heads, 1, tail_cap), dtype=dtype))
+    buf = mx.concatenate(parts, axis=3)
+    cache._mp_mask_buf = (mp.bias, num_q_heads, dtype, sink, take, buf)
+    return buf[..., :total_len]
 
 
 def _pool_group(
@@ -208,9 +221,6 @@ def compact_multipole_kv(
     mp: MultipoleState | None = getattr(cache, "_mp", None)
     if mp is None or chunk <= 1 or radix <= 1 or cache.keys is None or cache.keys.shape[0] != 1:
         return False
-    pad = getattr(cache, "left_padding", None)
-    if pad is not None and int(pad[0].item()) != 0:
-        return False
     phys = int(cache._idx) if hasattr(cache, "_idx") else int(cache.offset)
     if mp.bias is None:
         pinned = min(max(0, int(getattr(cache, "pinned_prefix", 0))), 512)
@@ -220,6 +230,9 @@ def compact_multipole_kv(
     cells = mp.cells
     uncomp = phys - eff_sink - cells
     if phys <= eff_sink or uncomp < tail + max(eff_chunk * min_batch_chunks, eff_chunk):
+        return False
+    pad = getattr(cache, "left_padding", None)
+    if pad is not None and pad.tolist()[0] != 0:
         return False
     nc = (uncomp - tail) // eff_chunk
     if nc <= 0:

@@ -1184,8 +1184,14 @@ class HybridBatchEngine(BatchEngine):
         padding from the GPU (one read for every layer), so it is asked only where a span is about to go in one pass,
         never after every token (_solo_ok is: there it took 5.3 ms a token of Flint's on an M5 Pro, 35 reads that
         waited for the step in flight, 138 tokens/s down to 89)."""
-        rings = [c.left_padding for c in cache if type(c) is BatchRotatingKVCache and c.left_padding is not None]
-        return not rings or int(mx.max(mx.concatenate([mx.reshape(p, (-1,)) for p in rings])).item()) <= 0
+        rings = [c for c in cache if type(c) is BatchRotatingKVCache and c.left_padding is not None and not getattr(c, "_solo_live", False)]
+        if not rings:
+            return True
+        if int(mx.max(mx.concatenate([mx.reshape(c.left_padding, (-1,)) for c in rings])).item()) <= 0:
+            for c in rings:
+                c._solo_live = True
+            return True
+        return False
 
     def _inkling(self) -> bool:
         return _model_family(self.lm) == "inkling2_loop"

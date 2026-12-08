@@ -319,6 +319,58 @@ _MARKOV_REDUCE_GRU_SRC = _markov_reduce_head(True) + """
     }
 """
 
+_DFLARE_MIX_NORM_SRC = """
+    constexpr int NS = TG / 32;
+    constexpr int D4 = D / 4;
+    constexpr int P4 = (D4 + TG - 1) / TG;
+    const uint t = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint tok_idx = threadgroup_position_in_grid.y;
+    const uint z = threadgroup_position_in_grid.z;
+    const uint row = uint(R_OFF) + z;
+    float a[NTAPS];
+    UNROLL for (int k = 0; k < NTAPS; k++) a[k] = alpha[row * uint(NTAPS) + uint(k)];
+    const device T* fbase = feats + size_t(tok_idx) * size_t(NTAPS * D);
+    const device WT* nw = norm_w + size_t(W_ROW ? row : 0u) * size_t(D);
+    float4 vals[P4];
+    float sq = 0.0f;
+    UNROLL for (int c = 0; c < P4; c++) {
+        const int i4 = int(t) + c * TG;
+        if (i4 < D4) {
+            const int d = i4 * 4;
+            float4 m = load_f4_<T>(fbase + d) * a[0];
+            UNROLL for (int k = 1; k < NTAPS; k++) m = fma(load_f4_<T>(fbase + size_t(k) * size_t(D) + d), a[k], m);
+            vals[c] = m;
+            sq += dot(m, m);
+        } else {
+            vals[c] = float4(0.0f);
+        }
+    }
+    threadgroup float buf[NS];
+    const float ssum = simd_sum(sq);
+    if (lane == 0) buf[sg] = ssum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float tot = simd_sum((t < uint(NS)) ? buf[t] : 0.0f);
+    if (t == 0) buf[0] = metal::rsqrt(tot / float(D) + prm[0]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float scale = buf[0];
+    const size_t ntok = size_t(feats_shape[0]) * size_t(feats_shape[1]);
+    device T* obase = out + (size_t(z) * ntok + size_t(tok_idx)) * size_t(D);
+    UNROLL for (int c = 0; c < P4; c++) {
+        const int i4 = int(t) + c * TG;
+        if (i4 < D4) {
+            const int d = i4 * 4;
+            const float4 r = vals[c] * (scale * load_f4_<WT>(nw + d));
+            obase[d + 0] = T(r.x);
+            obase[d + 1] = T(r.y);
+            obase[d + 2] = T(r.z);
+            obase[d + 3] = T(r.w);
+        }
+    }
+"""
+
+_INK_FEATS_TAIL = 32
 _MARKOV_KERNELS: dict = {}
 _PRM_CACHE: dict = {}
 _ONE_F32 = None
@@ -494,7 +546,8 @@ class DraftAttention(nn.Module):
         else:
             k_raw, v_raw = self.k_proj_ctx(context), self.v_proj_ctx(context)
         k = self.k_norm_ctx(self._split(k_raw, self.kv_heads))
-        true_off = cache.offset + multipole_delta(cache)
+        delta = multipole_delta(cache)
+        true_off = cache.offset + delta if delta else cache.offset
         cache.update_and_fetch(self.rope(k, true_off), self._split(v_raw, self.kv_heads))
         self._maybe_multipole_compact(cache)
 
@@ -593,9 +646,11 @@ class DraftLayer(nn.Module):
             sa = self.self_attn
             q, k_new, v_new, residual = self._pre_fn(x, residual)
             k_old, v_old = _stored(cache)
-            off = cache.offset
+            delta = multipole_delta(cache)
+            off = cache.offset + delta if delta else cache.offset
             k = mx.concatenate([k_old, sa.rope(k_new, off)], axis=2)
             v = mx.concatenate([v_old, v_new], axis=2)
+            # RoPE-rotated multipole centroids remain unweighted (mask=None) so +ln(N) does not drown out [MASK] block queries.
             aout = mx.fast.scaled_dot_product_attention(sa.rope(q, off), k, v, scale=sa.head_dim**-0.5, mask=None)
             if mlp_slice is not None:
                 return self._post_fn(aout, residual, mlp_slice.start, mlp_slice.stop)
@@ -710,8 +765,12 @@ class Drafter(nn.Module):
         mx.eval(*(a for a in fold if a is not None))
         object.__setattr__(self, "_fold", fold)
         alpha = mx.softmax(self.fuse_weight.astype(mx.float32), axis=-1).astype(dtype).astype(mx.float32)
-        mx.eval(alpha)
+        dflare_w = mx.stack([l.dflare_norm.weight for l in self.layers] + [self.markov_head.dflare_norm.weight], axis=0)
+        dflare_eps = mx.array([self.cfg["rms_norm_eps"]], dtype=mx.float32)
+        mx.eval(alpha, dflare_w, dflare_eps)
         object.__setattr__(self, "_alpha", alpha)
+        object.__setattr__(self, "_dflare_w", dflare_w)
+        object.__setattr__(self, "_dflare_eps", dflare_eps)
         self.markov_head.pack()
         h, m = self.cfg["hidden_size"], self.cfg["intermediate_size"]
         layer_bits = 8 if (h >= _LAYER_QUANT_MIN_H and h % 64 == 0 and m % 64 == 0) else 0
@@ -731,15 +790,50 @@ class Drafter(nn.Module):
         alpha = self._alpha
         if alpha is None:
             alpha = mx.softmax(self.fuse_weight.astype(mx.float32), axis=-1).astype(feats.dtype).astype(mx.float32)
+        B, L, ntaps, D = feats.shape
+        if mx.metal.is_available() and D % 4 == 0 and feats.dtype in (mx.bfloat16, mx.float16, mx.float32):
+            tg = 256 if D >= 1024 else 32
+            eps_arr = getattr(self, "_dflare_eps", None)
+            if eps_arr is None or float(norm.eps) != float(self.cfg["rms_norm_eps"]):
+                eps_arr = _markov_prm(float(norm.eps), 0.0, 0.0)
+            r_idx = row % alpha.shape[0]
+            kern = _markov_kernel("dflare_mix_norm", ["feats", "alpha", "norm_w", "prm"], ["out"], _DFLARE_MIX_NORM_SRC)
+            return kern(
+                inputs=[feats, alpha, norm.weight, eps_arr],
+                template=[("T", feats.dtype), ("WT", norm.weight.dtype), ("D", D), ("NTAPS", ntaps),
+                          ("TG", tg), ("R_OFF", r_idx), ("W_ROW", False)],
+                grid=(tg, B * L, 1),
+                threadgroup=(tg, 1, 1),
+                output_shapes=[(B, L, D)],
+                output_dtypes=[feats.dtype],
+            )[0]
         mixed = mx.sum(feats.astype(mx.float32) * alpha[row][None, None, :, None], axis=2)
         return norm(mixed).astype(feats.dtype)
 
     def absorb(self, feats: mx.array, cache: list) -> None:
         """What the target's pass left for its tokens, (rows, tokens, taps, hidden), into the draft caches: after
         every pass of the target, a prompt's chunk or a step, so the caches hold what the target's do."""
-        for i, (layer, entry) in enumerate(zip(self.layers, cache)):
-            layer.self_attn.absorb(self.mix(feats, i, layer.dflare_norm), entry)
-        cache[0].ink_feats = feats  # (the last token's, for the recurrent head: locals.inkling.rewind cuts it too)
+        B, L, ntaps, D = feats.shape
+        alpha, dw = self._alpha, getattr(self, "_dflare_w", None)
+        nl = len(self.layers)
+        if alpha is not None and dw is not None and mx.metal.is_available() and D % 4 == 0 and feats.dtype in (mx.bfloat16, mx.float16, mx.float32):
+            tg = 256 if D >= 1024 else 32
+            kern = _markov_kernel("dflare_mix_norm", ["feats", "alpha", "norm_w", "prm"], ["out"], _DFLARE_MIX_NORM_SRC)
+            mixed = kern(
+                inputs=[feats, alpha, dw, self._dflare_eps],
+                template=[("T", feats.dtype), ("WT", dw.dtype), ("D", D), ("NTAPS", ntaps),
+                          ("TG", tg), ("R_OFF", 0), ("W_ROW", True)],
+                grid=(tg, B * L, nl),
+                threadgroup=(tg, 1, 1),
+                output_shapes=[(nl, B, L, D)],
+                output_dtypes=[feats.dtype],
+            )[0]
+            for i, (layer, entry) in enumerate(zip(self.layers, cache)):
+                layer.self_attn.absorb(mixed[i], entry)
+        else:
+            for i, (layer, entry) in enumerate(zip(self.layers, cache)):
+                layer.self_attn.absorb(self.mix(feats, i, layer.dflare_norm), entry)
+        cache[0].ink_feats = feats[:, -_INK_FEATS_TAIL:] if L > _INK_FEATS_TAIL else feats
 
     def draft(self, anchor: int, cache: list, count: Optional[int] = None,
               min_p1: float = 0.0, min_cum: float = 0.0, per_step_min_p: float = 0.0):

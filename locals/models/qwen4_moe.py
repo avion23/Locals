@@ -946,11 +946,11 @@ class Draft(nn.Module):
                 h1 = self(h0, emb1, [own, extra])
                 tok1, p1 = logits_top1_prob(target.lm_head(self.mixed(h1)[:, -1:])[:, -1])
                 mx.eval(tok0, p0, tok1, p1)
-                t0v, p0v = tok0[0, 0].item(), p0.item()
+                t0v, p0v = tok0.item(), p0.item()
                 if thr0 > 0.0 and p0v <= thr0:
                     toks, probs = [t0v], [p0v]
                 else:
-                    toks, probs = [t0v, tok1[0, 0].item()], [p0v, p0v * p1.item()]
+                    toks, probs = [t0v, tok1.item()], [p0v, p0v * p1.item()]
             else:
                 for step_i in range(count):
                     h = self(h, embed, [own, extra])
@@ -965,7 +965,7 @@ class Draft(nn.Module):
                         ev.extend((extra.keys, extra.values))
                     mx.eval(*ev)
                     sure *= p.item()
-                    toks.append(tok[0, 0].item())
+                    toks.append(tok.item())
                     probs.append(sure)
                     if sure <= (thr0 if step_i == 0 else thr_cum):
                         break

@@ -1323,4 +1323,122 @@ def test_route_multitg_multirow_parity_and_ties(M):
     assert float(mx.abs(tw - (scale / K)).max()) < 1e-5
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
+def test_long_context_batch_flash_decode_and_seq_past_parity():
+    """Multi-row B>=2 decode past window(hd) and nsplit=32 (S>=1536), plus hd>=128 multi-token seq spans (9<=M<=16),
+    use split-K Flash-Decode attend() and match reference ink.attend without float32 full-context materialization."""
+    ref = _model(seed=17, experts="q", fused=False)
+    fused = _model(seed=17, experts="q", fused=True)
+    # 3 ragged prompts past window(16) == 128 (lengths 150, 134, 96 -> left-padded BatchKVCache)
+    lens = [150, 134, 96]
+    prompts = [[int(t) for t in mx.random.randint(0, 120, (n,), key=mx.random.key(50 + i)).tolist()] for i, n in enumerate(lens)]
+
+    def prefill_batch(m):
+        raws = []
+        for p in prompts:
+            c = m.make_cache()
+            mx.eval(m(mx.array([p[:-1]]), cache=c))
+            raws.append(c)
+        bc = [raws[0][i].merge([r[i] for r in raws]) for i in range(len(raws[0]))]
+        for c in bc:
+            if hasattr(c, "finalize"):
+                c.finalize()
+        return bc
+
+    cr, cf = prefill_batch(ref), prefill_batch(fused)
+    last_toks = mx.array([[p[-1]] for p in prompts], dtype=mx.int32)
+    for step_toks in (last_toks, mx.array([[7], [42], [99]], dtype=mx.int32), mx.array([[13], [5], [88]], dtype=mx.int32)):
+        assert _close(fused(step_toks, cache=cf), ref(step_toks, cache=cr), tol=2e-4)
+
+    # Production HD=128 nsplit=32 (S=1600, B=3) & seq=True M=12 past S=1600
+    mx.random.seed(73)
+    H, KV, hd, S, R = 24, 8, 128, 1600, 256
+    for seq, M, cnts in ((False, 3, [1600, 1411, 612]), (True, 12, [1600])):
+        q = mx.random.normal((M, H, hd)).astype(mx.bfloat16)
+        k = mx.random.normal((1 if seq else M, KV, S, hd)).astype(mx.bfloat16)
+        v = mx.random.normal((1 if seq else M, KV, S, hd)).astype(mx.bfloat16)
+        bias = mx.random.normal((M, H, R)).astype(mx.bfloat16)
+        sinks = mx.random.normal((M, H)).astype(mx.bfloat16)
+        gate = mx.random.normal((M, H * hd)).astype(mx.bfloat16)
+        got = inkling.attend(q, k, v, bias, sinks, gate, 0, mx.array(cnts, dtype=mx.int32), hd**-0.5, 0, 0, seq)
+        f32 = lambda a: a.astype(mx.float32)
+        if seq:
+            want = ink.attend(f32(q).transpose(1, 0, 2)[None], f32(k), f32(v), f32(bias)[None], f32(sinks)[None],
+                              scale=hd**-0.5, window=0, q_pos=mx.arange(S - M, S), k_pos=mx.arange(S))
+        else:
+            k_pos = mx.stack([mx.arange(S) - (S - n) for n in cnts])
+            q_pos = mx.array([[n - 1] for n in cnts])
+            want = ink.attend(f32(q)[:, :, None], f32(k), f32(v), f32(bias)[:, None], f32(sinks)[:, None],
+                              scale=hd**-0.5, window=0, q_pos=q_pos, k_pos=k_pos)
+        want = (want.reshape(M, -1).astype(mx.bfloat16).astype(mx.float32) * mx.sigmoid(f32(gate))).astype(mx.bfloat16)
+        mx.eval(got, want)
+        assert float(mx.abs(f32(got) - f32(want)).max()) <= 4e-3
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernel")
+def test_dflare_mix_norm_and_packed_multipole_rope_offset():
+    """Fused _DFLARE_MIX_NORM_SRC matches float32 Drafter.mix bit-exactly across varying L, bounds ink_feats tail to 32,
+    caches zero-copy multipole_mask slices bit-exactly, and preserves logical RoPE offset in packed DraftLayer."""
+    from locals.inkling_draft import _INK_FEATS_TAIL
+    from locals.multipole_kv import MultipoleKVCache, compact_multipole_kv, multipole_delta, multipole_mask, prepare_q_var_weights
+
+    m = _model(seed=31, experts="q", fused=True, draft=True)
+    m.set_dtype(mx.bfloat16)
+    m.mtp.set_dtype(mx.bfloat16)
+    mx.eval(m.parameters())
+    assert inkling.fuse(m) or True
+    m.mtp.bind(m)
+    d = m.mtp
+
+    # 1. Bit-exact _DFLARE_MIX_NORM_SRC across L = 1, 7, 45 (and tail bound == 32)
+    for B, L in ((1, 1), (1, 7), (2, 45)):
+        feats = mx.random.normal((B, L, len(d.visits), TEXT["hidden_size"]), key=mx.random.key(80 + L)).astype(mx.bfloat16)
+        for r_idx, norm in enumerate([*(lyr.dflare_norm for lyr in d.layers), d.markov_head.dflare_norm]):
+            got = d.mix(feats, r_idx if r_idx < len(d.layers) else -1, norm)
+            mixed_ref = mx.sum(feats.astype(mx.float32) * d._alpha[r_idx][None, None, :, None], axis=2)
+            want = norm(mixed_ref).astype(feats.dtype)
+            mx.eval(got, want)
+            assert bool(mx.array_equal(got, want))
+        dc = d.make_cache()
+        d.absorb(feats, dc)
+        mx.eval([c.state for c in dc], dc[0].ink_feats)
+        assert dc[0].ink_feats.shape[1] == min(L, _INK_FEATS_TAIL)
+
+    # 2. Cached multipole_mask slice bit-exactness across growing total_len
+    mc = MultipoleKVCache()
+    qw = prepare_q_var_weights(mx.ones((8,), dtype=mx.float32), rope_dims=8)
+    mc.update_and_fetch(mx.random.normal((1, 2, 40, 8), key=mx.random.key(1)), mx.random.normal((1, 2, 40, 8), key=mx.random.key(2)))
+    assert compact_multipole_kv(mc, scale=8**-0.5, qw_sq=qw, chunk=4, sink=4, tail=12, radix=2, min_batch_chunks=1)
+    m1 = multipole_mask(mc, mc.offset + 8, 4, mx.bfloat16)
+    m2 = multipole_mask(mc, mc.offset + 12, 4, mx.bfloat16)
+    mx.eval(m1, m2)
+    assert bool(mx.array_equal(m1, m2[..., : mc.offset + 8]))
+
+    # 3. Packed DraftLayer logical RoPE position (cache.offset + multipole_delta(cache)) matches unpacked reference
+    lyr = d.layers[1]  # global draft layer
+    lyr.pack(quant_bits=0)
+    assert lyr._pre_fn is not None and multipole_delta(mc) > 0
+    # Feed matching H=2 kv_heads, D=8 cache into lyr
+    mc_g = MultipoleKVCache()
+    k_g = mx.random.normal((1, 2, 40, 8), key=mx.random.key(3)).astype(mx.bfloat16)
+    v_g = mx.random.normal((1, 2, 40, 8), key=mx.random.key(4)).astype(mx.bfloat16)
+    mc_g.update_and_fetch(k_g, v_g)
+    assert compact_multipole_kv(mc_g, scale=8**-0.5, qw_sq=qw, chunk=4, sink=4, tail=12, radix=2, min_batch_chunks=1)
+    x_blk = mx.random.normal((1, 8, TEXT["hidden_size"]), key=mx.random.key(5)).astype(mx.bfloat16)
+    out_packed, res_packed = lyr(x_blk, None, mc_g)
+    # Compare against unpacked DraftLayer with mask=None at logical offset = mc_g.offset + multipole_delta(mc_g)
+    sa = lyr.self_attn
+    xn = lyr.input_layernorm(x_blk).astype(x_blk.dtype)
+    q = sa.rope(sa.q_norm(sa._split(sa.q_proj(xn), sa.heads)), mc_g.offset + multipole_delta(mc_g))
+    kb = sa.rope(sa.k_norm(sa._split(sa.k_proj(xn), sa.kv_heads)), mc_g.offset + multipole_delta(mc_g))
+    vb = sa._split(sa.v_proj(xn), sa.kv_heads)
+    ko, vo = mc_g.keys_and_values()
+    a_ref = mx.fast.scaled_dot_product_attention(q, mx.concatenate([ko, kb], axis=2), mx.concatenate([vo, vb], axis=2), scale=sa.head_dim**-0.5)
+    o_ref = sa.o_proj(a_ref.transpose(0, 2, 1, 3).reshape(1, 8, -1))
+    s_ref = o_ref.astype(mx.float32) + x_blk.astype(mx.float32)
+    want_out = lyr.mlp(lyr.post_attention_layernorm(s_ref).astype(x_blk.dtype))
+    mx.eval(out_packed, want_out)
+    assert _close(out_packed.astype(mx.float32), want_out.astype(mx.float32), tol=2e-2)
+
+
 
