@@ -926,7 +926,24 @@ class Draft(nn.Module):
         body, count = target.model, self.depth if count is None else count
         if count <= 0:
             return ([], []) if return_lists else (mx.zeros((0,), dtype=mx.int32), mx.zeros((0,), dtype=mx.float32))
-        from ..qwen4_fast import logits_top1_prob
+        from ..qwen4_fast import DRAFT_VOCAB_HISTORY, logits_top1_prob, logits_top1_prob_subset
+
+        sub = getattr(self, "_sub_heads", None)
+        outside = getattr(state, "_outside_left", 0)
+        if sub is not None:
+            _, _, v_lead, v_trail = sub
+            if v_lead <= anchor < v_trail:
+                outside = DRAFT_VOCAB_HISTORY
+            elif outside > 0:
+                outside -= 1
+            state._outside_left = outside
+        use_sub = sub is not None and outside == 0
+
+        def head_top1(mixed_last: mx.array):
+            if use_sub:
+                h_lo, h_hi, _, h_trail = sub
+                return logits_top1_prob_subset(h_lo(mixed_last)[:, -1], h_hi(mixed_last)[:, -1], h_trail)
+            return logits_top1_prob(target.lm_head(mixed_last)[:, -1])
 
         thr0 = self.min_p if min_p1 is None else min_p1
         thr_cum = thr0 if min_cum is None else min_cum
@@ -940,11 +957,11 @@ class Draft(nn.Module):
         try:
             if (unroll or (thr0 <= 0.0 and thr_cum <= 0.0)) and count == 2 and own_phys + 2 <= budget:
                 h0 = self(h, embed, [own, extra])
-                tok0, p0 = logits_top1_prob(target.lm_head(self.mixed(h0)[:, -1:])[:, -1])
+                tok0, p0 = head_top1(self.mixed(h0)[:, -1:])
                 mx.async_eval(tok0, p0)
                 emb1 = body.embed_tokens(tok0)
                 h1 = self(h0, emb1, [own, extra])
-                tok1, p1 = logits_top1_prob(target.lm_head(self.mixed(h1)[:, -1:])[:, -1])
+                tok1, p1 = head_top1(self.mixed(h1)[:, -1:])
                 mx.eval(tok0, p0, tok1, p1)
                 t0v, p0v = tok0.item(), p0.item()
                 if thr0 > 0.0 and p0v <= thr0:
@@ -954,8 +971,7 @@ class Draft(nn.Module):
             else:
                 for step_i in range(count):
                     h = self(h, embed, [own, extra])
-                    raw_logits = target.lm_head(self.mixed(h)[:, -1:])[:, -1]
-                    tok, p = logits_top1_prob(raw_logits)
+                    tok, p = head_top1(self.mixed(h)[:, -1:])
                     has_more = step_i + 1 < count
                     next_embed = body.embed_tokens(tok) if has_more else None
                     ev = [tok, p]

@@ -113,7 +113,9 @@ def _weights_fingerprint(model_id: str) -> str:
 
     import mlx_lm
 
-    parts = [getattr(mlx_lm, "__version__", "")]
+    from . import state_codec
+
+    parts = [getattr(mlx_lm, "__version__", ""), "state_codec:int8_g32_v1" if state_codec.enabled() else "state_codec:raw"]
     path = Path(model_id).expanduser()
     if not path.exists():
         try:
@@ -313,6 +315,7 @@ class BatchService:
 
     def close(self) -> None:
         self._closed = True
+        _SERVICES.discard(self)
         self._thread.join(timeout=30)
 
     def context_fit(self) -> Optional[int]:

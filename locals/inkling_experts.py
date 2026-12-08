@@ -17,6 +17,7 @@ _HEADER = """
 using namespace metal;
 #define UNROLL _Pragma("clang loop unroll(full)")
 
+#pragma clang fp reassociate(off)
 inline float e4m3_(uint8_t b) {  // the scale of 16 weights (MLX's fp8_e4m3; scales are positive)
     const ushort v = min(ushort(b & 127), ushort(126));
     return float(as_type<half>(ushort(v << 7))) * 256.0f;

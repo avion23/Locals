@@ -900,3 +900,71 @@ def test_logits_top1_prob_odd_vocab_bf16_2byte_alignment():
     mx.eval(tok, p, want_tok, want_p)
     assert tok.tolist() == want_tok.tolist()
     assert float(mx.max(mx.abs(p - want_p)).item()) < 1e-4
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
+def test_radix_select_topk_matches_reference_chronological_ties_and_ragged():
+    from locals import qwen4_fast
+
+    # Row 0: normal 2,600 groups; Row 1: >2,048 identical tied scores (CANDS fallback); Row 2: ragged fin=12 < TAKE=32
+    G, TAKE = 2600, 32
+    r0 = mx.abs(mx.random.normal((G,), key=mx.random.key(401))).astype(mx.float32)
+    r1 = mx.ones((G,), dtype=mx.float32) * 0.75
+    r2 = mx.concatenate([mx.arange(12, dtype=mx.float32) * 0.1, mx.full((G - 12,), -float("inf"), dtype=mx.float32)])
+    scores = mx.stack([r0, r1, r2], axis=0)
+    meta = mx.array([[G, 0, G * 4 - 1, 0], [G, 0, G * 4 - 1, 0], [12, 0, 47, 0]], dtype=mx.int32)
+    sizes = mx.array([G * 4, G * 4, G], dtype=mx.int32)
+    k_sel = qwen4_fast._kernel("select_topk", ["scores", "meta", "sizes"], ["gid"], qwen4_fast._SELECT_TOPK)
+    gid = k_sel(inputs=[scores, meta, sizes], template=[("TAKE", TAKE)], grid=(256, 3, 1), threadgroup=(256, 1, 1),
+                output_shapes=[(3, TAKE)], output_dtypes=[mx.uint32])[0]
+    ref0 = mx.argpartition(-r0, kth=TAKE - 1)[:TAKE]
+    mx.eval(gid, ref0)
+    g0, g1, g2 = gid[0].tolist(), gid[1].tolist(), gid[2].tolist()
+    assert g0 == sorted(g0) and set(g0) == set(ref0.tolist())
+    assert g1 == list(range(TAKE))
+    assert g2 == list(range(TAKE)) and all(float(r2[i].item()) == -float("inf") for i in g2[12:])
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
+def test_draft_vocab_subset_top1_and_64_token_script_fallback():
+    from locals import qwen4_fast
+
+    # 1) logits_top1_prob_subset across leading winner, trailing remapped winner, and odd tail width
+    lo = mx.random.normal((2, 2112), key=mx.random.key(501)).astype(mx.bfloat16)
+    hi = mx.random.normal((2, 323), key=mx.random.key(502)).astype(mx.bfloat16)
+    lo[0, 177] = mx.array(12.0, dtype=mx.bfloat16)
+    hi[1, 319] = mx.array(14.0, dtype=mx.bfloat16)
+    hi_base = 9000
+    tok, prob = qwen4_fast.logits_top1_prob_subset(lo, hi, hi_base)
+    cat = mx.concatenate([lo, hi], axis=-1).astype(mx.float32)
+    want_p = mx.exp(mx.max(cat, axis=-1) - mx.logsumexp(cat, axis=-1))
+    mx.eval(tok, prob, want_p)
+    assert tok.reshape(-1).tolist() == [177, hi_base + 319]
+    assert mx.allclose(prob, want_p, atol=1e-4)
+
+    # 2) Draft._sub_heads 64-token _outside_left fallback and recovery
+    import mlx.nn as nn
+    m = _built(fused=True)
+    head = _head(m)
+    m.model.embed_tokens = nn.Embedding(192, m.args.hidden_size)
+    lm_q = nn.QuantizedLinear.from_linear(nn.Linear(m.args.hidden_size, 192, bias=False), group_size=64, bits=4)
+    m.lm_head = lm_q
+    mx.eval(m.model.embed_tokens.parameters(), m.lm_head.parameters())
+    object.__setattr__(head, "_sub_heads", (
+        qwen4_fast._slice_quantized(lm_q, 0, 64),
+        qwen4_fast._slice_quantized(lm_q, 128, 192),
+        64,
+        128,
+    ))
+    c = m.make_cache()
+    m(mx.array([[1, 2, 3, 4]], dtype=mx.int32), c)
+    tail = c[-head.cache_entries:]
+    # Anchor inside [64, 128) triggers 64-step fallback to full lm_head
+    toks, _ = head.draft(70, tail, 1, min_p1=0.0, min_cum=0.0, return_lists=True)
+    assert tail[-1]._outside_left == 64 and len(toks) == 1
+    for expected in range(63, -1, -1):
+        head.draft(5, tail, 1, min_p1=0.0, min_cum=0.0, return_lists=True)
+        assert tail[-1]._outside_left == expected
+    # Once _outside_left == 0, subset drafting produces token IDs exclusively in [0, 64) U [128, 192)
+    toks_sub, _ = head.draft(5, tail, 2, min_p1=0.0, min_cum=0.0, return_lists=True, unroll=True)
+    assert all(t < 64 or t >= 128 for t in toks_sub)

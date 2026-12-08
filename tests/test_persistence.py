@@ -25,7 +25,7 @@ def test_a_failed_snapshot_save_leaves_nothing_behind(tmp_path, monkeypatch):
 
     d = DiskPromptCache(tmp_path / "m", 1.0)
 
-    def half(path, cache):
+    def half(path, cache, metadata=None):
         open(path, "wb").write(b"x" * 1000)
         raise OSError(28, "No space left on device")
 

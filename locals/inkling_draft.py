@@ -776,6 +776,9 @@ class Drafter(nn.Module):
         layer_bits = 8 if (h >= _LAYER_QUANT_MIN_H and h % 64 == 0 and m % 64 == 0) else 0
         for layer in self.layers:
             layer.pack(quant_bits=layer_bits)
+        object.__setattr__(self, "_masks", mx.broadcast_to(
+            self.mask_embed.astype(dtype), (1, self.block - 1, self.cfg["hidden_size"])))
+        mx.eval(self._masks)
         return self
 
     def make_cache(self) -> list:
@@ -847,12 +850,17 @@ class Drafter(nn.Module):
             return None
         target = self._target
         embed = target.model.language_model.embed(mx.array([[anchor]], dtype=mx.int32))
-        masks = mx.broadcast_to(self.mask_embed.astype(embed.dtype), (1, self.block - 1, embed.shape[-1]))
+        masks = getattr(self, "_masks", None)
+        if masks is None or masks.dtype != embed.dtype:
+            masks = mx.broadcast_to(self.mask_embed.astype(embed.dtype), (1, self.block - 1, embed.shape[-1]))
         x, residual = mx.concatenate([embed, masks], axis=1), None  # (the whole trained block, whatever the count)
         last = len(self.layers) - 1
         for i, (layer, entry) in enumerate(zip(self.layers, cache)):
             x, residual = layer(x, residual, entry, slice(1, count + 1) if i == last else None)
-        x = self.norm(x.astype(mx.float32) + residual.astype(mx.float32)).astype(embed.dtype)
+        if x.dtype == self.norm.weight.dtype:
+            x = mx.fast.rms_norm(x + residual, self.norm.weight, self.norm.eps)
+        else:
+            x = self.norm(x.astype(mx.float32) + residual.astype(mx.float32)).astype(embed.dtype)
         mx.async_eval(x)
         ctx = self.markov_head.context(x, self.mix(feats[:, -1:], -1, self.markov_head.dflare_norm))
         state = mx.zeros((1, self.cfg["markov_rank"]), x.dtype)

@@ -402,8 +402,10 @@ class DiskPromptCache:
             return
         tmps = []
         try:
-            size = sum(a.nbytes for c in cache for a in (c.state if isinstance(c.state, (list, tuple)) else [c.state])
-                       if isinstance(a, mx.array))
+            from . import state_codec
+
+            packed_cache, codec_spec = state_codec.encode_prompt_cache(cache)
+            size = sum(c.nbytes for c in packed_cache)
             if size > self.max_bytes:  # (it would push out every snapshot, itself too: LOCALS_DISK_CACHE_GB=0 did)
                 return
             self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -412,7 +414,10 @@ class DiskPromptCache:
             tmps = [self.dir / f".{name}.{os.getpid()}.tmp.safetensors", self.dir / f".{name}.{os.getpid()}.tmp.json"]
             # written under temporary names, flushed to the disk and renamed: a crash or a power cut leaves no half
             # file under the real name, and a second server sharing the folder none either
-            save_prompt_cache(str(tmps[0]), cache)
+            if codec_spec:
+                save_prompt_cache(str(tmps[0]), packed_cache, metadata={state_codec.META_KEY: codec_spec})
+            else:
+                save_prompt_cache(str(tmps[0]), packed_cache)
             _fsync(tmps[0])
             os.chmod(tmps[0], 0o600)
             os.replace(tmps[0], self.dir / f"{name}.safetensors")
@@ -474,8 +479,10 @@ class DiskPromptCache:
             pass
         try:
             from mlx_lm.models.cache import load_prompt_cache
+            from . import state_codec
 
-            cache = load_prompt_cache(str(self.dir / f"{best}.safetensors"))
+            cache, meta = load_prompt_cache(str(self.dir / f"{best}.safetensors"), return_metadata=True)
+            state_codec.tag_loaded_prompt_cache(cache, meta)
             lru.insert_cache(key, list(prompt[:n]), cache, cache_type=kind.read_text() if kind.exists() else "system")
             (self.dir / f"{best}.safetensors").touch()
             return n
@@ -498,8 +505,10 @@ class DiskPromptCache:
             return None
         try:
             from mlx_lm.models.cache import load_prompt_cache
+            from . import state_codec
 
-            cache = load_prompt_cache(str(self.dir / f"{best}.safetensors"))
+            cache, meta = load_prompt_cache(str(self.dir / f"{best}.safetensors"), return_metadata=True)
+            state_codec.decode_prompt_cache(cache, meta)
             (self.dir / f"{best}.safetensors").touch()
             return cache, n
         except Exception:  # noqa: BLE001
@@ -554,8 +563,17 @@ def chain_cache(max_size: int, max_bytes: int):
     * never a system-prompt entry: every new session starts from it."""
     from mlx_lm.models.cache import LRUPromptCache, can_trim_prompt_cache
 
+    from . import state_codec
+
     class ChainCache(LRUPromptCache):
+        def fetch_nearest_cache(self, model, tokens):
+            cache, rest = super().fetch_nearest_cache(model, tokens)
+            if cache is not None:
+                state_codec.decode_prompt_cache(cache)
+            return cache, rest
+
         def insert_cache(self, model, tokens, prompt_cache, *, cache_type="assistant"):
+            prompt_cache, _ = state_codec.encode_prompt_cache(prompt_cache)
             super().insert_cache(model, tokens, prompt_cache, cache_type=cache_type)
             if cache_type == "system" or can_trim_prompt_cache(prompt_cache):
                 return
@@ -1291,9 +1309,28 @@ class HybridBatchEngine(BatchEngine):
         mtp = self.lm.mtp
         least = getattr(self.lm, "draft_min_p", 0.7)
         min_cum = getattr(self.lm, "draft_min_cum", None)
+        verify_p0 = getattr(self.lm, "draft_verify_p0", None)
+        p0_floor = least if verify_p0 is None else min(least, verify_p0)
         # (``cache_entries``: Qwen4's head only, which keeps three entries for its one layer)
         tail = cache[len(cache) - getattr(mtp, "cache_entries", len(mtp.layers)):]
         is_markov = hasattr(mtp, "markov_head")
+        if not is_markov:
+            sub = getattr(mtp, "_sub_heads", None)
+            if sub is not None:
+                _, _, v_lead, v_trail = sub
+                st = tail[-1]
+                seen = getattr(r, "_sub_seen", None)
+                if seen is None:
+                    outside = 0
+                    for t_id in (r.prompt[-64:] + r.out[:-1])[-64:]:
+                        outside = 64 if (v_lead <= t_id < v_trail) else max(0, outside - 1)
+                    st._outside_left = outside
+                elif len(r.out) - 1 > seen:
+                    outside = getattr(st, "_outside_left", 0)
+                    for t_id in r.out[seen:-1]:
+                        outside = 64 if (v_lead <= t_id < v_trail) else max(0, outside - 1)
+                    st._outside_left = outside
+                r._sub_seen = len(r.out)
         if is_markov:
             if min_cum is not None:
                 got = mtp.draft(r.out[-1], tail, min_p1=least, min_cum=min_cum)
@@ -1317,12 +1354,13 @@ class HybridBatchEngine(BatchEngine):
             if not (p > 0.0) or tok in eos:
                 break
             if min_cum is not None:
-                if i == 0 and not (p > least):
-                    break
                 cum = (cum * p) if is_markov else p
-                if not (cum > min_cum):
+                if i == 0:
+                    if not (p > p0_floor) or (verify_p0 is None and not (cum > min_cum)):
+                        break
+                elif not (cum > min_cum):
                     break
-            elif not (p > least):
+            elif not (p > (p0_floor if i == 0 else least)):
                 break
             draft.append(tok)
         constrained = self._drafts_allowed(r, cache)[1]

@@ -48,6 +48,13 @@ def write(text_model, draft, prompt: Sequence[int], max_tokens: int = 256, draft
     if len(prompt) > chunk:
         mx.clear_cache()
     token = int(mx.argmax(head(hidden), axis=-1).item())
+    sub = getattr(draft, "_sub_heads", None)
+    if sub is not None and prompt:
+        _, _, v_lead, v_trail = sub
+        outside = 0
+        for t_id in prompt[-64:]:
+            outside = 64 if (v_lead <= t_id < v_trail) else max(0, outside - 1)
+        tail[-1]._outside_left = outside
     out = Written([token], prompt_s=time.perf_counter() - t0)
     stop = set(stop)
     text_model.want_states(cache, True)
@@ -70,6 +77,12 @@ def write(text_model, draft, prompt: Sequence[int], max_tokens: int = 256, draft
                 a += 1
             text_model.rewind(cache, n - a)
             after = (ids[:a] + [own[a]])[: max_tokens - len(out.tokens)]
+            if sub is not None and len(after) > 1:
+                _, _, v_lead, v_trail = sub
+                outside = getattr(tail[-1], "_outside_left", 0)
+                for t_id in after[:-1]:
+                    outside = 64 if (v_lead <= t_id < v_trail) else max(0, outside - 1)
+                tail[-1]._outside_left = outside
             token = after[-1]
             out.tokens += after
             out.rounds, out.drafted, out.kept = out.rounds + 1, out.drafted + n, out.kept + a

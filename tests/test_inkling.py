@@ -1442,3 +1442,29 @@ def test_dflare_mix_norm_and_packed_multipole_rope_offset():
 
 
 
+
+
+def test_drafter_cached_masks_fast_norm_and_step_costs_verify_p0():
+    import mlx.nn as nn
+    from locals import inkling_draft
+
+    m = _model(seed=77, experts="q", fused=True, draft=True)
+    assert getattr(m, "draft_verify_p0", None) == 0.22
+    m.set_dtype(mx.bfloat16)
+    mx.eval(m.parameters())
+    cfg = dict(DRAFT, hidden_size=TEXT["hidden_size"], target_layer_ids=[0, 1, 2, 3, 4], markov_rank=64)
+    d = inkling_draft.Drafter(cfg, vocab=TEXT["vocab_size"], unpadded=TEXT["vocab_size"])
+    d.set_dtype(mx.bfloat16)
+    d.bind(m)
+    assert getattr(d, "_masks", None) is not None and d._masks.shape == (1, d.block - 1, TEXT["hidden_size"])
+    c1 = d.make_cache()
+    feats = mx.random.normal((1, 6, 5, TEXT["hidden_size"]), key=mx.random.key(88)).astype(mx.bfloat16)
+    d.absorb(feats, c1)
+    t1, p1 = d.draft(3, c1, count=4)
+    object.__setattr__(d, "_masks", None)
+    c2 = d.make_cache()
+    d.absorb(feats, c2)
+    t2, p2 = d.draft(3, c2, count=4)
+    mx.eval(t1, p1, t2, p2)
+    assert t1.tolist() == t2.tolist()
+    assert mx.allclose(p1, p2, atol=1e-5)

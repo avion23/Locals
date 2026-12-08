@@ -36,6 +36,7 @@ from .fuse import FusedGatedDeltaNet, _concat_quantized, _fusable
 from .multipole_kv import has_multipole_bias
 
 _HEADER = """
+#pragma clang fp reassociate(off)
 #define REDUCE2(n, vals, tots) \\
     threadgroup_barrier(mem_flags::mem_threadgroup); \\
     for (int i_ = 0; i_ < (n); i_++) { const float s_ = simd_sum((vals)[i_]); if (lane == 0) buf[i_][sg] = s_; } \\
@@ -411,27 +412,172 @@ _HEADS = """
 # the indexer's state keeps it (the group's last column); -inf for a group not finished before the query.
 _SCORE = """
     const uint lane = thread_index_in_simdgroup;
-    const uint j = thread_position_in_grid.x / 32, row = thread_position_in_grid.y;
-    if (j >= uint(sizes[2])) return;
+    const uint sg_global = thread_position_in_grid.x / 32, row = thread_position_in_grid.y;
+    const uint G = uint(sizes[2]);
+    const uint j0 = sg_global * uint(BG);
+    if (j0 >= G) return;
     const int fin = meta[row * 4], pad = meta[row * 4 + 1], text = meta[row * 4 + 3];
-    float total = -INFINITY;
-    if (int(j) < fin) {
-        const device T* key = gvals + (size_t(text) * sizes[1] + pad + j * R + (R - 1)) * IK;
-        total = 0.0f;
-        if constexpr (IK == 128) {
-            const float4 k4 = load_f4_<T>(key + lane * 4);
-            for (int h = 0; h < IH; h++)
-                total += max(simd_sum(dot(load_f4_<T>(iq + (size_t(row) * IH + h) * 128 + lane * 4), k4)), 0.0f);
+    const float inv_sqrt = metal::rsqrt(float(IK));
+    if constexpr (IK == 128) {
+        float4 qreg[IH];
+        for (int h = 0; h < IH; h++)
+            qreg[h] = load_f4_<T>(iq + (size_t(row) * IH + h) * 128 + lane * 4);
+        auto gbase = gvals + (size_t(text) * sizes[1] + pad + (R - 1)) * 128;
+        for (uint u = 0; u < uint(BG); ++u) {
+            const uint j = j0 + u;
+            if (j >= G) break;
+            float total = -INFINITY;
+            if (int(j) < fin) {
+                const float4 k4 = load_f4_<T>(gbase + size_t(j * uint(R)) * 128 + lane * 4);
+                total = 0.0f;
+                for (int h = 0; h < IH; h++) total += max(simd_sum(dot(qreg[h], k4)), 0.0f);
+                total *= inv_sqrt;
+            }
+            if (lane == 0) scores[size_t(row) * G + j] = total;
+        }
+    } else {
+        for (uint u = 0; u < uint(BG); ++u) {
+            const uint j = j0 + u;
+            if (j >= G) break;
+            float total = -INFINITY;
+            if (int(j) < fin) {
+                auto key = gvals + (size_t(text) * sizes[1] + pad + j * uint(R) + (R - 1)) * IK;
+                total = 0.0f;
+                for (int h = 0; h < IH; h++) {
+                    float acc = 0.0f;
+                    for (int d = int(lane); d < IK; d += 32) acc += float(iq[(size_t(row) * IH + h) * IK + d]) * float(key[d]);
+                    total += max(simd_sum(acc), 0.0f);
+                }
+                total *= inv_sqrt;
+            }
+            if (lane == 0) scores[size_t(row) * G + j] = total;
+        }
+    }
+"""
+
+# O(G) IEEE-754 11-bit MSD radix top-TAKE selector (ported from Splash block_indexer.metal). Non-negative float32
+# scores map monotonically under as_type<uint>(x + 0.0f); emits selected group indices in strictly increasing
+# chronological order so _SPARSE_PASS1 sweeps KV memory sequentially.
+_SELECT_TOPK = """
+    constexpr uint BITS = 11;
+    constexpr uint BINS = 1u << BITS;
+    constexpr uint TG = 256;
+    constexpr uint NSG = TG / 32;
+    constexpr uint KRUN = BINS / TG;
+    constexpr uint CANDS = 2048;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint G = uint(sizes[2]);
+    const uint fin = uint(max(meta[row * 4], 0));
+    const uint complete = min(fin, G);
+    device uint* out = gid + size_t(row) * uint(TAKE);
+    if (complete <= uint(TAKE)) {
+        // Preserve unique indices 0..TAKE-1 so indices >= complete carry scores == -INFINITY and are masked out.
+        for (uint i = tid; i < uint(TAKE); i += TG) out[i] = i;
+        return;
+    }
+    auto s = scores + size_t(row) * G;
+    threadgroup atomic_uint hist[BINS];
+    threadgroup uint cands[CANDS];
+    threadgroup atomic_uint cand_n;
+    threadgroup uint sg_cnt[NSG];
+    threadgroup uint thr[3];
+    uint prefix = 0u, pmask = 0u, wanted = uint(TAKE);
+    bool gathered = false, all = false;
+    for (int high = 30; high >= 0 && !all; high -= int(BITS)) {
+        const uint width = min(BITS, uint(high) + 1u);
+        const uint shift = uint(high) + 1u - width;
+        const uint bins = 1u << width;
+        for (uint i = tid; i < BINS; i += TG) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (gathered) {
+            const uint cn = atomic_load_explicit(&cand_n, memory_order_relaxed);
+            for (uint i = tid; i < cn; i += TG) {
+                const uint v = cands[i];
+                if ((v & pmask) == prefix)
+                    atomic_fetch_add_explicit(&hist[(v >> shift) & (bins - 1u)], 1u, memory_order_relaxed);
+            }
         } else {
-            for (int h = 0; h < IH; h++) {
-                float acc = 0.0f;
-                for (int d = int(lane); d < IK; d += 32) acc += float(iq[(size_t(row) * IH + h) * IK + d]) * float(key[d]);
-                total += max(simd_sum(acc), 0.0f);
+            for (uint b = tid; b < complete; b += TG) {
+                const uint v = (as_type<uint>(max(s[b], 0.0f) + 0.0f) & 0x7fffffffu);
+                if ((v & pmask) == prefix)
+                    atomic_fetch_add_explicit(&hist[(v >> shift) & (bins - 1u)], 1u, memory_order_relaxed);
             }
         }
-        total *= metal::rsqrt(float(IK));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint run[KRUN];
+        uint loc = 0u;
+        for (uint j = 0; j < KRUN; ++j) {
+            const uint below = tid * KRUN + j;
+            run[j] = below < bins ? atomic_load_explicit(&hist[bins - 1u - below], memory_order_relaxed) : 0u;
+            loc += run[j];
+        }
+        const uint inc = simd_prefix_inclusive_sum(loc);
+        if (lane == 31) sg_cnt[sg] = inc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint above = inc - loc;
+        for (uint g = 0; g < sg; ++g) above += sg_cnt[g];
+        if (above < wanted && above + loc >= wanted) {
+            for (uint j = 0; j < KRUN; ++j) {
+                if (above + run[j] >= wanted) {
+                    thr[0] = bins - 1u - (tid * KRUN + j);
+                    thr[1] = wanted - above;
+                    thr[2] = (run[j] == wanted - above) ? 1u : 0u;
+                    break;
+                }
+                above += run[j];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix |= thr[0] << shift;
+        pmask |= (bins - 1u) << shift;
+        wanted = thr[1];
+        all = thr[2] != 0u;
+        if (high == 30 && !all && atomic_load_explicit(&hist[thr[0]], memory_order_relaxed) <= CANDS) {
+            if (tid == 0) atomic_store_explicit(&cand_n, 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint b = tid; b < complete; b += TG) {
+                const uint v = (as_type<uint>(max(s[b], 0.0f) + 0.0f) & 0x7fffffffu);
+                if ((v & pmask) == prefix) {
+                    const uint idx = atomic_fetch_add_explicit(&cand_n, 1u, memory_order_relaxed);
+                    if (idx < CANDS) cands[idx] = v;
+                }
+            }
+            gathered = true;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (lane == 0) scores[size_t(row) * sizes[2] + j] = total;
+    threadgroup uint base_out;
+    if (tid == 0) base_out = 0u;
+    uint eq_seen = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint b0 = 0; b0 < complete; b0 += TG) {
+        const uint b = b0 + tid;
+        const uint v = b < complete ? ((as_type<uint>(max(s[b], 0.0f) + 0.0f) & 0x7fffffffu) & pmask) : 0u;
+        const bool gt = (b < complete) && (v > prefix);
+        const bool eq = (b < complete) && (v == prefix);
+        const uint eq_inc = simd_prefix_inclusive_sum(eq ? 1u : 0u);
+        if (lane == 31) sg_cnt[sg] = eq_inc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint eq_rank = eq_seen + (eq_inc - (eq ? 1u : 0u));
+        for (uint g = 0; g < sg; ++g) eq_rank += sg_cnt[g];
+        const uint chunk_eq = eq_seen + sg_cnt[0] + sg_cnt[1] + sg_cnt[2] + sg_cnt[3] + sg_cnt[4] + sg_cnt[5] + sg_cnt[6] + sg_cnt[7];
+        const bool take_it = gt || (eq && (all || eq_rank < wanted));
+        const uint t_inc = simd_prefix_inclusive_sum(take_it ? 1u : 0u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 31) sg_cnt[sg] = t_inc;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint pos = base_out + (t_inc - (take_it ? 1u : 0u));
+        for (uint g = 0; g < sg; ++g) pos += sg_cnt[g];
+        if (take_it && pos < uint(TAKE)) out[pos] = b;
+        const uint chunk_taken = sg_cnt[0] + sg_cnt[1] + sg_cnt[2] + sg_cnt[3] + sg_cnt[4] + sg_cnt[5] + sg_cnt[6] + sg_cnt[7];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) base_out += chunk_taken;
+        eq_seen = chunk_eq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 """
 
 # Zero-copy indirect sparse GQA Flash-Decode + fused output gate over the TAKE chosen groups and unfinished tail.
@@ -983,10 +1129,20 @@ class FusedAttention:
         G, N = max(max(m[0] for m in meta), take), take * r + r
         meta_a = mx.array(meta, dtype=mx.int32)
         sizes = mx.array([cache.keys.shape[2], state.values.shape[2], G], dtype=mx.int32)
+        bg = 16 if (ix.dims == 128 and R <= 2 and G >= 512) else (8 if ix.dims == 128 else 1)
+        nsg_score = (G + bg - 1) // bg
         scores = _kernel("score", ["iq", "gvals", "meta", "sizes"], ["scores"], _SCORE)(
-            inputs=[iq, state.values, meta_a, sizes], template=[("T", T), ("IH", ix.heads), ("IK", ix.dims), ("R", r)],
-            grid=(((G + 3) // 4) * 128, R, 1), threadgroup=(128, 1, 1), output_shapes=[(R, G)], output_dtypes=[mx.float32])[0]
-        gid = mx.argpartition(-scores, kth=take - 1, axis=-1)[:, :take]
+            inputs=[iq, state.values, meta_a, sizes],
+            template=[("T", T), ("IH", ix.heads), ("IK", ix.dims), ("R", r), ("BG", bg)],
+            grid=(((nsg_score + 3) // 4) * 128, R, 1), threadgroup=(128, 1, 1),
+            output_shapes=[(R, G)], output_dtypes=[mx.float32])[0]
+        if os.environ.get("LOCALS_QWEN4_RADIX_SELECT", "1") != "0":
+            gid = _kernel("select_topk", ["scores", "meta", "sizes"], ["gid"], _SELECT_TOPK)(
+                inputs=[scores, meta_a, sizes], template=[("TAKE", take)],
+                grid=(256, R, 1), threadgroup=(256, 1, 1),
+                output_shapes=[(R, take)], output_dtypes=[mx.uint32])[0]
+        else:
+            gid = mx.argpartition(-scores, kth=take - 1, axis=-1)[:, :take]
         g_all = H // HK
         gh = 4 if g_all >= 4 and g_all % 4 == 0 else (2 if g_all >= 2 and g_all % 2 == 0 else 1)
         g_sub = g_all // gh
@@ -1377,9 +1533,15 @@ def drafts_ok(lm, cache, max_rows: int = 1) -> bool:
     return True
 
 
-# What the engine weighs a draft by, in steps of one token (M4 Max roofline: +1.48 ms marginal verify row vs 10.3 ms
-# M=1 step = 0.144..0.18, ~3.2 ms MTP round = 0.31..0.35; step-0 min_p=0.60 and cumulative 2-step min_cum=0.36).
-DRAFT_TOKEN_COST, DRAFT_MODEL_COST, DRAFT_MIN_P, DRAFT_MIN_CUM = 0.18, 0.35, 0.6, 0.36
+# Splash kQwenDraftVocabulary: [0, 148288) covers ASCII/code/European/Chinese and [248000, V) covers chat/tool/think
+# tokens (59.8% of 248,320 rows, saving 40.2% of lm_head DRAM reads per draft step while all 64 recent tokens lie inside).
+DRAFT_VOCAB_LEAD, DRAFT_VOCAB_TRAIL, DRAFT_VOCAB_HISTORY = 148288, 248000, 64
+
+# Splash StepCosts sunk-cost calibration on M4 Max: step-0 draft compute (~1.05 ms with subset head) is already sunk
+# once tok_0 is produced, so verifying tok_0 (+1.48 ms marginal row vs ~11.3 ms saved step) breaks even at p_0 > 0.13
+# (draft_verify_p0 = 0.20), while launching step 1 requires p_0 > 0.48 (draft_min_p) and verifying tok_1 requires
+# p_0 * p_1 > 0.24 (draft_min_cum).
+DRAFT_TOKEN_COST, DRAFT_MODEL_COST, DRAFT_MIN_P, DRAFT_MIN_CUM, DRAFT_VERIFY_P0 = 0.18, 0.24, 0.48, 0.24, 0.20
 
 
 def bind_draft(model, folder=None, head=None) -> bool:
@@ -1397,7 +1559,19 @@ def bind_draft(model, folder=None, head=None) -> bool:
     fuse_layer(head.layers[0]), fuse_hyper(head.hyper_connection_mixer)
     mx.eval(head.parameters())
     head.bind(model)
-    for name, default in (("draft_model_cost", DRAFT_MODEL_COST), ("draft_min_p", DRAFT_MIN_P), ("draft_min_cum", DRAFT_MIN_CUM)):
+    lm_head = getattr(head._target, "lm_head", None)
+    if (os.environ.get("LOCALS_QWEN4_DRAFT_SUBSET", "1") != "0"
+            and isinstance(lm_head, nn.QuantizedLinear) and "bias" not in lm_head):
+        v_size = lm_head["weight"].shape[0]
+        if v_size >= DRAFT_VOCAB_TRAIL + 8 and DRAFT_VOCAB_LEAD % 64 == 0 and DRAFT_VOCAB_TRAIL % 64 == 0:
+            object.__setattr__(head, "_sub_heads", (
+                _slice_quantized(lm_head, 0, DRAFT_VOCAB_LEAD),
+                _slice_quantized(lm_head, DRAFT_VOCAB_TRAIL, v_size),
+                DRAFT_VOCAB_LEAD,
+                DRAFT_VOCAB_TRAIL,
+            ))
+    for name, default in (("draft_model_cost", DRAFT_MODEL_COST), ("draft_min_p", DRAFT_MIN_P),
+                          ("draft_min_cum", DRAFT_MIN_CUM), ("draft_verify_p0", DRAFT_VERIFY_P0)):
         object.__setattr__(model, name, float(os.environ.get("LOCALS_QWEN4_" + name.upper(), default)))
     head.min_p = model.draft_min_p
     head.depth = int(os.environ.get("LOCALS_QWEN4_DRAFT_DEPTH", head.depth))
@@ -1484,6 +1658,74 @@ def logits_top1_prob(logits_2d: mx.array):
         "logits_top1_part", ["logits"], ["b_max", "b_sum", "b_idx"], _LOGITS_TOP1_PART)(
         inputs=[logits_2d.reshape(M, V)],
         template=[("T", logits_2d.dtype), ("V", V), ("CHUNK", chunk), ("NB", nb)],
+        grid=(nb * 256, M, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(M, nb), (M, nb), (M, nb)], output_dtypes=[mx.float32, mx.float32, mx.int32])
+    tok_out, prob_out = _kernel(
+        "logits_top1_red", ["b_max", "b_sum", "b_idx"], ["tok_out", "prob_out"], _LOGITS_TOP1_RED)(
+        inputs=[b_max, b_sum, b_idx],
+        template=[("NB", nb)], grid=(256, M, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(M, 1), (M,)], output_dtypes=[mx.int32, mx.float32])
+    return tok_out, prob_out
+
+
+_LOGITS_TOP1_SUB_PART = """
+    const uint bid = threadgroup_position_in_grid.x;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    threadgroup float smx[8], ssm[8];
+    threadgroup int sid[8];
+    float my_m = -INFINITY, my_s = 0.0f;
+    int my_i = 2147483647;
+    if (int(bid) < NB0) {
+        auto row_p = lo + size_t(row) * V0;
+        const int base = int(bid) * CHUNK, end = min(base + CHUNK, V0);
+        const int end4 = base + ((end - base) & ~3);
+        for (int i = base + int(tid) * 4; i < end4; i += 1024) {
+            const float4 v4 = load_f4_<T>(row_p + i);
+            TOP1_PUSH(v4.x, i + 0); TOP1_PUSH(v4.y, i + 1);
+            TOP1_PUSH(v4.z, i + 2); TOP1_PUSH(v4.w, i + 3);
+        }
+        for (int i = end4 + int(tid); i < end; i += 256) TOP1_PUSH(float(row_p[i]), i);
+    } else {
+        auto row_p = hi + size_t(row) * V1;
+        const int base = int(bid - uint(NB0)) * CHUNK, end = min(base + CHUNK, V1);
+        const int end4 = base + ((end - base) & ~3);
+        for (int i = base + int(tid) * 4; i < end4; i += 1024) {
+            const float4 v4 = load_f4_<T>(row_p + i);
+            TOP1_PUSH(v4.x, HI_BASE + i + 0); TOP1_PUSH(v4.y, HI_BASE + i + 1);
+            TOP1_PUSH(v4.z, HI_BASE + i + 2); TOP1_PUSH(v4.w, HI_BASE + i + 3);
+        }
+        for (int i = end4 + int(tid); i < end; i += 256) TOP1_PUSH(float(row_p[i]), HI_BASE + i);
+    }
+    TOP1_TG_REDUCE(gm, gi, gs)
+    if (sg == 0 && lane == 0) {
+        const size_t out_i = size_t(row) * NB + bid;
+        b_max[out_i] = gm; b_idx[out_i] = gi; b_sum[out_i] = gs;
+    }
+"""
+
+
+def logits_top1_prob_subset(lo_2d: mx.array, hi_2d: mx.array, hi_base: int):
+    """Zero-concat multi-core online (argmax (M, 1), softmax max prob (M,)) over leading ``lo_2d`` (M, V0) and
+    trailing ``hi_2d`` (M, V1) draft-vocabulary slices, remapping trailing winners to ``hi_base + idx``."""
+    V0, V1 = lo_2d.shape[-1], hi_2d.shape[-1]
+    M = lo_2d.size // V0
+    if not mx.metal.is_available() or V0 + V1 < 512:
+        cat = mx.concatenate([lo_2d.reshape(M, V0), hi_2d.reshape(M, V1)], axis=-1).astype(mx.float32)
+        raw_i = mx.argmax(cat, axis=-1, keepdims=True).astype(mx.int32)
+        tok = mx.where(raw_i < V0, raw_i, raw_i + (hi_base - V0))
+        p = mx.exp(mx.max(cat, axis=-1) - mx.logsumexp(cat, axis=-1))
+        return tok, p
+    chunk = 2048
+    nb0 = (V0 + chunk - 1) // chunk
+    nb1 = (V1 + chunk - 1) // chunk
+    nb = nb0 + nb1
+    b_max, b_sum, b_idx = _kernel(
+        "logits_top1_sub_part", ["lo", "hi"], ["b_max", "b_sum", "b_idx"], _LOGITS_TOP1_SUB_PART)(
+        inputs=[lo_2d.reshape(M, V0), hi_2d.reshape(M, V1)],
+        template=[("T", lo_2d.dtype), ("V0", V0), ("V1", V1), ("HI_BASE", hi_base),
+                  ("CHUNK", chunk), ("NB0", nb0), ("NB", nb)],
         grid=(nb * 256, M, 1), threadgroup=(256, 1, 1),
         output_shapes=[(M, nb), (M, nb), (M, nb)], output_dtypes=[mx.float32, mx.float32, mx.int32])
     tok_out, prob_out = _kernel(

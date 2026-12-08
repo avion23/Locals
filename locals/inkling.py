@@ -40,6 +40,7 @@ SEQ_MAX = 32  # tokens of one text a pass takes in kernels (a forced span, a dra
 
 # Sums over a threadgroup: each lane's value summed over its simdgroup, the simdgroups' sums added by every thread.
 _HEADER = """
+#pragma clang fp reassociate(off)
 #define UNROLL _Pragma("clang loop unroll(full)")
 #define REDUCE(n, vals, tots) \\
     threadgroup_barrier(mem_flags::mem_threadgroup); \\
@@ -1828,9 +1829,10 @@ def fuse(model) -> int:
             object.__setattr__(model, "draft_off", True)
         else:
             model.mtp.bind(model)
-            object.__setattr__(model, "draft_model_cost", float(os.environ.get("LOCALS_INKLING_DRAFT_COST", "0.35")))
-            object.__setattr__(model, "draft_min_p", float(os.environ.get("LOCALS_INKLING_DRAFT_P", "0.60")))
-            object.__setattr__(model, "draft_min_cum", float(os.environ.get("LOCALS_INKLING_DRAFT_CUM", "0.38")))
+            object.__setattr__(model, "draft_model_cost", float(os.environ.get("LOCALS_INKLING_DRAFT_COST", "0.30")))
+            object.__setattr__(model, "draft_min_p", float(os.environ.get("LOCALS_INKLING_DRAFT_P", "0.58")))
+            object.__setattr__(model, "draft_min_cum", float(os.environ.get("LOCALS_INKLING_DRAFT_CUM", "0.36")))
+            object.__setattr__(model, "draft_verify_p0", float(os.environ.get("LOCALS_INKLING_DRAFT_VERIFY_P0", "0.22")))
     return len(text.layers)
 
 
