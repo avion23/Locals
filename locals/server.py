@@ -336,8 +336,26 @@ class Server:
 
         mem = {"gpu_active_mb": mx.get_active_memory() / 1e6, "gpu_peak_mb": peak_memory() / 1e6,
                "gpu_cache_mb": mx.get_cache_memory() / 1e6, "rss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6}
-        out = {"model": self.model_id, "uptime_s": time.time() - self.t_start, "requests": self.requests, "errors": self.errors,
-               "active": list(self._active.values()), "memory": mem, "engines": {}}
+        style = efforts = tool_fmt = None
+        for e, svc in self._svc.items():
+            from . import formats
+
+            tok = getattr(svc, "tokenizer", None)
+            if e in self._fmt:
+                fmt, style = self._fmt[e]
+                tool_fmt = fmt.name
+            elif tok is not None:
+                style = formats.thinking_style(tok)
+                tool_fmt = formats.detect(tok).name
+            if tok is not None:
+                efforts = formats.reasoning_efforts(formats.chat_template(tok))
+                if efforts == [] and style == "effort":
+                    efforts = ["none", "low", "medium", "high"]
+            break
+        out = {"model": self.model_id, "short": self.short, "uptime_s": time.time() - self.t_start,
+               "requests": self.requests, "errors": self.errors,
+               "thinking_default": self.thinking, "thinking_style": style, "reasoning_efforts": efforts,
+               "tool_call_format": tool_fmt, "active": list(self._active.values()), "memory": mem, "engines": {}}
         for e in self.engines:
             d = dict(self.per_engine[e])
             svc = self._svc.get(e)
@@ -1640,8 +1658,10 @@ def make_handler(server: Server, ollama_root: bool = False):
                                    "version": __version__, "build": BUILD_ID})
             if path in ("/stats", "/v1/stats"):
                 return self._json(server.stats())
-            if path == "/":
-                body = STATUS_HTML.encode()
+            if path in ("/", "/ui", "/chat", "/status"):
+                from .web_ui import WEB_UI_HTML
+
+                body = (STATUS_HTML if path == "/status" else WEB_UI_HTML).encode()
                 self.send_response(200)
                 self._cors()
                 self.send_header("Content-Type", "text/html; charset=utf-8")
