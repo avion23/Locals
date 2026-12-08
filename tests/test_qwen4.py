@@ -889,5 +889,14 @@ def test_multirow_multitoken_sparse_attention_and_batch_logits_top1():
     assert tok_got.tolist() == tok_want.tolist()
     assert mx.allclose(p_got, p_want, atol=1e-4)
 
-
-
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
+def test_logits_top1_prob_odd_vocab_bf16_2byte_alignment():
+    from locals import qwen4_fast
+    logits = mx.random.normal((4, 4103), key=mx.random.key(344)).astype(mx.bfloat16)
+    tok, p = qwen4_fast.logits_top1_prob(logits)
+    f = logits.astype(mx.float32)
+    want_tok = mx.argmax(f, axis=-1, keepdims=True).astype(mx.int32)
+    want_p = mx.exp(mx.max(f, axis=-1) - mx.logsumexp(f, axis=-1))
+    mx.eval(tok, p, want_tok, want_p)
+    assert tok.tolist() == want_tok.tolist()
+    assert float(mx.max(mx.abs(p - want_p)).item()) < 1e-4

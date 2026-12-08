@@ -63,13 +63,9 @@ template <typename T> inline half4 load_h4(const device T* p);
 template <> inline half4 load_h4<float>(const device float* p) { return half4(*((const device packed_float4*)p)); }
 template <> inline half4 load_h4<half>(const device half* p) { return *((const device packed_half4*)p); }
 template <> inline half4 load_h4<bfloat16_t>(const device bfloat16_t* p) {
-    const uint2 u = *((const device packed_uint2*)p);
-    return half4(
-        half(as_type<float>(u.x << 16)),
-        half(as_type<float>(u.x & 0xffff0000u)),
-        half(as_type<float>(u.y << 16)),
-        half(as_type<float>(u.y & 0xffff0000u))
-    );
+    const ushort4 u = ushort4(*((const device packed_ushort4*)p));
+    return half4(half(as_type<float>(uint(u.x) << 16)), half(as_type<float>(uint(u.y) << 16)),
+                 half(as_type<float>(uint(u.z) << 16)), half(as_type<float>(uint(u.w) << 16)));
 }
 inline float sigmoid_(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
 template <typename T> inline T swiglu_(float gt, float up, float c0, float c1) {

@@ -49,9 +49,9 @@ template <typename T> inline float4 load_f4_(const device T* p);
 template <> inline float4 load_f4_<float>(const device float* p) { return *((const device packed_float4*)p); }
 template <> inline float4 load_f4_<half>(const device half* p) { return float4(*((const device packed_half4*)p)); }
 template <> inline float4 load_f4_<bfloat16_t>(const device bfloat16_t* p) {
-    const uint2 u = *((const device packed_uint2*)p);
-    return float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xffff0000u),
-                  as_type<float>(u.y << 16), as_type<float>(u.y & 0xffff0000u));
+    const ushort4 u = ushort4(*((const device packed_ushort4*)p));
+    return float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
+                  as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16));
 }
 
 struct Top1 { float z; float m; float s; int v; };
