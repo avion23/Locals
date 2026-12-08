@@ -417,9 +417,26 @@ class Runtime:
         cc = compile_constraint(regex, self.vocab, self.trie)
         return Compiled(cc, ForcedPlanner(self.tokenizer._tokenizer, self.vocab, cc))
 
-    def compile_walk(self, schema: Optional[Union[dict, str]] = None, regex: Optional[str] = None, whitespace: str = ""):
+    def walk_ready(self, schema: Optional[Union[dict, str]] = None, regex: Optional[str] = None, whitespace: str = ""):
+        """Return cached ``(WalkConstraint, ForcedPlanner)`` without compiling, ``Refused`` on invalid schema, or ``None``."""
+        try:
+            if regex is None:
+                from .grammar import json_safe_schema, schema_regex
+
+                s = json_safe_schema(schema if isinstance(schema, str) else json.dumps(schema))
+                regex = schema_regex(s, whitespace)
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as e:
+            return Refused(str(e) or type(e).__name__)
+        return self._compiled.get(("walk", regex))
+
+    def compile_walk(self, schema: Optional[Union[dict, str]] = None, regex: Optional[str] = None, whitespace: str = "",
+                     ready=None):
         """A constraint for the walk kernel (no token table): the automaton and
         a planner, cached by regex. Regular constraints only."""
+        if isinstance(ready, Refused):
+            ready.raise_()
+        if ready is not None:
+            return ready
         if regex is None:
             from .grammar import json_safe_schema, schema_regex
 

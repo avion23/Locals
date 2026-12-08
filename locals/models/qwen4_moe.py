@@ -911,13 +911,11 @@ class Draft(nn.Module):
         min_cum: Optional[float] = None,
         return_lists: bool = False,
         unroll: bool = False,
+        use_subset: Optional[bool] = None,
     ):
         """Up to ``count`` tokens after ``anchor`` (the token the model reads next), greedy, and the head's
-        probability of each; None where the caches hold no pass to draft from. One text. A draft further ahead is
-        the head's layer again on its own streams and the token it just drafted; the keys those steps write are
-        left behind the caches' ends, where the model's next pass writes its own (``absorb``). A probability is that
-        of the drafts so far together (the model keeps a draft only with those before it); the draft that takes it
-        to ``min_p`` or less ends the round (it is returned: the caller sees why)."""
+        probability of each; None where the caches hold no pass to draft from. Pure & idempotent: never mutates
+        script-guard counters on ``cache`` (callers pass ``use_subset`` from ``SpecFsm``)."""
         own, extra, state = cache
         pending = state[1]
         if pending is None or pending.shape[0] != 1:
@@ -926,18 +924,15 @@ class Draft(nn.Module):
         body, count = target.model, self.depth if count is None else count
         if count <= 0:
             return ([], []) if return_lists else (mx.zeros((0,), dtype=mx.int32), mx.zeros((0,), dtype=mx.float32))
-        from ..qwen4_fast import DRAFT_VOCAB_HISTORY, logits_top1_prob, logits_top1_prob_subset
+        from ..qwen4_fast import logits_top1_prob, logits_top1_prob_subset
 
         sub = getattr(self, "_sub_heads", None)
-        outside = getattr(state, "_outside_left", 0)
         if sub is not None:
             _, _, v_lead, v_trail = sub
-            if v_lead <= anchor < v_trail:
-                outside = DRAFT_VOCAB_HISTORY
-            elif outside > 0:
-                outside -= 1
-            state._outside_left = outside
-        use_sub = sub is not None and outside == 0
+            anchor_ok = not (v_lead <= anchor < v_trail)
+            use_sub = anchor_ok and (True if use_subset is None else bool(use_subset))
+        else:
+            use_sub = False
 
         def head_top1(mixed_last: mx.array):
             if use_sub:
@@ -952,17 +947,40 @@ class Draft(nn.Module):
         embed = body.embed_tokens(tok)
         h = pending[:, None].astype(embed.dtype)
         own_phys = int(own._idx) if hasattr(own, "_idx") else int(own.offset)
-        budget = self.layers[0].self_attn.budget
+        extra_phys = (int(extra._idx) if hasattr(extra, "_idx") else int(extra.offset)) if extra.keys is not None else 0
+        attn0 = self.layers[0].self_attn
+        budget = attn0.budget
+        fused_readonly_ok = (
+            type(attn0).__name__ == "FusedQwen4Attention"
+            and not has_multipole_bias(own)
+            and own.keys is not None
+            and own_phys + 1 <= own.keys.shape[2]
+            and (extra.keys is None or extra_phys + 1 <= extra.keys.shape[2])
+        )
+        unconditional_two = thr0 <= 0.0 and thr_cum <= 0.0
+        can_unroll = (
+            count == 2
+            and (
+                (unconditional_two and (fused_readonly_ok or own_phys + 2 <= budget))
+                or (unroll and own_phys + 2 <= budget)
+            )
+        )
         extra._scratch = True
         try:
-            if (unroll or (thr0 <= 0.0 and thr_cum <= 0.0)) and count == 2 and own_phys + 2 <= budget:
+            if can_unroll:
                 h0 = self(h, embed, [own, extra])
                 tok0, p0 = head_top1(self.mixed(h0)[:, -1:])
-                mx.async_eval(tok0, p0)
                 emb1 = body.embed_tokens(tok0)
+                if fused_readonly_ok:
+                    own._readonly_step = True
                 h1 = self(h0, emb1, [own, extra])
                 tok1, p1 = head_top1(self.mixed(h1)[:, -1:])
-                mx.eval(tok0, p0, tok1, p1)
+                ev = [tok0, p0, tok1, p1]
+                if own.keys is not None:
+                    ev.extend((own.keys, own.values))
+                if extra.keys is not None:
+                    ev.extend((extra.keys, extra.values))
+                mx.eval(*ev)
                 t0v, p0v = tok0.item(), p0.item()
                 if thr0 > 0.0 and p0v <= thr0:
                     toks, probs = [t0v], [p0v]
@@ -977,6 +995,8 @@ class Draft(nn.Module):
                     ev = [tok, p]
                     if next_embed is not None:
                         ev.append(next_embed)
+                    if own.keys is not None:
+                        ev.extend((own.keys, own.values))
                     if extra.keys is not None:
                         ev.extend((extra.keys, extra.values))
                     mx.eval(*ev)
@@ -987,6 +1007,7 @@ class Draft(nn.Module):
                         break
                     embed = next_embed
         finally:
+            own._readonly_step = False
             extra._scratch = False
             for c, (offset, idx) in zip((own, extra), marks):
                 c.offset = offset

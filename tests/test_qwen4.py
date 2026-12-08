@@ -942,14 +942,18 @@ def test_draft_vocab_subset_top1_and_64_token_script_fallback():
     assert tok.reshape(-1).tolist() == [177, hi_base + 319]
     assert mx.allclose(prob, want_p, atol=1e-4)
 
-    # 2) Draft._sub_heads 64-token _outside_left fallback and recovery
+    # 2) Stateless idempotent Draft.draft + SpecFsm 64-token script-guard fallback and recovery
     import mlx.nn as nn
+    from locals.spec.policy import RoundRequested, SpecFsm, StepCosts, VocabSubsetSpec
+
     m = _built(fused=True)
     head = _head(m)
     m.model.embed_tokens = nn.Embedding(192, m.args.hidden_size)
     lm_q = nn.QuantizedLinear.from_linear(nn.Linear(m.args.hidden_size, 192, bias=False), group_size=64, bits=4)
     m.lm_head = lm_q
     mx.eval(m.model.embed_tokens.parameters(), m.lm_head.parameters())
+    sub_spec = VocabSubsetSpec(64, 128, 192, history_window=64)
+    object.__setattr__(head, "_subset_spec", sub_spec)
     object.__setattr__(head, "_sub_heads", (
         qwen4_fast._slice_quantized(lm_q, 0, 64),
         qwen4_fast._slice_quantized(lm_q, 128, 192),
@@ -959,12 +963,18 @@ def test_draft_vocab_subset_top1_and_64_token_script_fallback():
     c = m.make_cache()
     m(mx.array([[1, 2, 3, 4]], dtype=mx.int32), c)
     tail = c[-head.cache_entries:]
-    # Anchor inside [64, 128) triggers 64-step fallback to full lm_head
-    toks, _ = head.draft(70, tail, 1, min_p1=0.0, min_cum=0.0, return_lists=True)
-    assert tail[-1]._outside_left == 64 and len(toks) == 1
+    # Calling head.draft twice on the same anchor is bit-exact and mutates zero cache attributes
+    a_toks, a_probs = head.draft(5, tail, 2, min_p1=0.0, min_cum=0.0, return_lists=True, unroll=True)
+    b_toks, b_probs = head.draft(5, tail, 2, min_p1=0.0, min_cum=0.0, return_lists=True, unroll=True)
+    assert a_toks == b_toks and a_probs == b_probs and not hasattr(tail[-1], "_outside_left")
+    assert all(t < 64 or t >= 128 for t in a_toks)
+    # SpecFsm enforces exact 64-token cooldown after an outside token (70 in [64, 128))
+    fsm = SpecFsm(StepCosts(0.10, 0.10, 0.131, 0.069, 0.48, 0.24), sub_spec)
+    out = [70]
+    p0 = fsm.dispatch(RoundRequested(tuple(out), 70, 100, True)).plan
+    assert not p0.use_subset and fsm.state.outside_cooldown == 64
     for expected in range(63, -1, -1):
-        head.draft(5, tail, 1, min_p1=0.0, min_cum=0.0, return_lists=True)
-        assert tail[-1]._outside_left == expected
-    # Once _outside_left == 0, subset drafting produces token IDs exclusively in [0, 64) U [128, 192)
-    toks_sub, _ = head.draft(5, tail, 2, min_p1=0.0, min_cum=0.0, return_lists=True, unroll=True)
-    assert all(t < 64 or t >= 128 for t in toks_sub)
+        out.append(5)
+        pl = fsm.dispatch(RoundRequested(tuple(out), 5, 100, True)).plan
+        assert fsm.state.outside_cooldown == expected
+        assert pl.use_subset == (expected == 0)

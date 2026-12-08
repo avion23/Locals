@@ -857,10 +857,11 @@ class Drafter(nn.Module):
         last = len(self.layers) - 1
         for i, (layer, entry) in enumerate(zip(self.layers, cache)):
             x, residual = layer(x, residual, entry, slice(1, count + 1) if i == last else None)
+        summed = x.astype(mx.float32) + residual.astype(mx.float32)
         if x.dtype == self.norm.weight.dtype:
-            x = mx.fast.rms_norm(x + residual, self.norm.weight, self.norm.eps)
+            x = mx.fast.rms_norm(summed.astype(embed.dtype), self.norm.weight, self.norm.eps)
         else:
-            x = self.norm(x.astype(mx.float32) + residual.astype(mx.float32)).astype(embed.dtype)
+            x = self.norm(summed).astype(embed.dtype)
         mx.async_eval(x)
         ctx = self.markov_head.context(x, self.mix(feats[:, -1:], -1, self.markov_head.dflare_norm))
         state = mx.zeros((1, self.cfg["markov_rank"]), x.dtype)

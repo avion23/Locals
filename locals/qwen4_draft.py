@@ -47,14 +47,13 @@ def write(text_model, draft, prompt: Sequence[int], max_tokens: int = 256, draft
             mx.clear_cache()  # prefill chunks allocate unique T-sized buffers MLX's pool never reuses
     if len(prompt) > chunk:
         mx.clear_cache()
+    from .spec.policy import ModelRecord, PromptSeeded, RoundRequested, SpecFsm, StepCosts
+
     token = int(mx.argmax(head(hidden), axis=-1).item())
-    sub = getattr(draft, "_sub_heads", None)
-    if sub is not None and prompt:
-        _, _, v_lead, v_trail = sub
-        outside = 0
-        for t_id in prompt[-64:]:
-            outside = 64 if (v_lead <= t_id < v_trail) else max(0, outside - 1)
-        tail[-1]._outside_left = outside
+    base_costs = getattr(text_model, "_step_costs", None) or StepCosts(0.10, 0.10, 0.131, 0.069, 0.48, 0.24)
+    fsm = SpecFsm(base_costs, getattr(draft, "_subset_spec", None))
+    if prompt:
+        fsm.dispatch(PromptSeeded(tuple(prompt[-64:])))
     out = Written([token], prompt_s=time.perf_counter() - t0)
     stop = set(stop)
     text_model.want_states(cache, True)
@@ -63,11 +62,19 @@ def write(text_model, draft, prompt: Sequence[int], max_tokens: int = 256, draft
     try:
         while len(out.tokens) < max_tokens and token not in stop:
             n = max(0, min(drafts, max_tokens - len(out.tokens) - 1, 15))
+            plan = fsm.dispatch(
+                RoundRequested(tuple(out.tokens), token, max_tokens - len(out.tokens), True)
+            ).plan
             ids = []
+            steps_run, p0 = 0, 0.0
             if n:
+                use_sub = True if plan is None else plan.use_subset
+                unr = (floor <= 0.0) or (plan is not None and plan.unroll)
                 toks, probs = draft.draft(
-                    token, tail, n, min_p1=floor, min_cum=floor, return_lists=True, unroll=(floor <= 0.0)
+                    token, tail, n, min_p1=floor, min_cum=floor, return_lists=True, unroll=unr, use_subset=use_sub
                 )
+                steps_run = len(toks)
+                p0 = probs[0] if probs else 0.0
                 ids = [t for t, p in zip(toks, probs) if p > floor or floor <= 0.0]
                 n = len(ids)
             hidden = body(mx.array([[token] + ids]), cache)
@@ -77,14 +84,10 @@ def write(text_model, draft, prompt: Sequence[int], max_tokens: int = 256, draft
                 a += 1
             text_model.rewind(cache, n - a)
             after = (ids[:a] + [own[a]])[: max_tokens - len(out.tokens)]
-            if sub is not None and len(after) > 1:
-                _, _, v_lead, v_trail = sub
-                outside = getattr(tail[-1], "_outside_left", 0)
-                for t_id in after[:-1]:
-                    outside = 64 if (v_lead <= t_id < v_trail) else max(0, outside - 1)
-                tail[-1]._outside_left = outside
             token = after[-1]
             out.tokens += after
+            if steps_run:
+                fsm.dispatch(ModelRecord(len(out.tokens), steps_run, n, a, p0))
             out.rounds, out.drafted, out.kept = out.rounds + 1, out.drafted + n, out.kept + a
             out.kept_by_round.append(a)
     finally:

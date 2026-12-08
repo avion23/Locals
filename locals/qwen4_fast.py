@@ -428,7 +428,10 @@ _SCORE = """
             if (j >= G) break;
             float total = -INFINITY;
             if (int(j) < fin) {
-                const float4 k4 = load_f4_<T>(gbase + size_t(j * uint(R)) * 128 + lane * 4);
+                const bool use_lg = HAS_LAST_G && (int(j) == fin - 1);
+                const float4 k4 = use_lg
+                    ? load_f4_<T>(last_g + size_t(row) * 128 + lane * 4)
+                    : load_f4_<T>(gbase + size_t(j * uint(R)) * 128 + lane * 4);
                 total = 0.0f;
                 for (int h = 0; h < IH; h++) total += max(simd_sum(dot(qreg[h], k4)), 0.0f);
                 total *= inv_sqrt;
@@ -441,7 +444,10 @@ _SCORE = """
             if (j >= G) break;
             float total = -INFINITY;
             if (int(j) < fin) {
-                auto key = gvals + (size_t(text) * sizes[1] + pad + j * uint(R) + (R - 1)) * IK;
+                const bool use_lg = HAS_LAST_G && (int(j) == fin - 1);
+                auto key = use_lg
+                    ? (last_g + size_t(row) * IK)
+                    : (gvals + (size_t(text) * sizes[1] + pad + j * uint(R) + (R - 1)) * IK);
                 total = 0.0f;
                 for (int h = 0; h < IH; h++) {
                     float acc = 0.0f;
@@ -479,10 +485,16 @@ _SELECT_TOPK = """
         return;
     }
     auto s = scores + size_t(row) * G;
+    // Strict order-preserving bijection on {-inf, NaN} U [0, +inf]: maps -inf and NaN strictly to 0u,
+    // while mapping 0.0f -> 1u and all finite/positive-inf scores monotonically into [1u, 0x7fffffffu].
+    auto key_of = [](float x) -> uint {
+        return (x >= 0.0f) ? min((as_type<uint>(x + 0.0f) & 0x7fffffffu) + 1u, 0x7fffffffu) : 0u;
+    };
     threadgroup atomic_uint hist[BINS];
     threadgroup uint cands[CANDS];
     threadgroup atomic_uint cand_n;
     threadgroup uint sg_cnt[NSG];
+    threadgroup uint sg_tk[NSG];
     threadgroup uint thr[3];
     uint prefix = 0u, pmask = 0u, wanted = uint(TAKE);
     bool gathered = false, all = false;
@@ -501,7 +513,7 @@ _SELECT_TOPK = """
             }
         } else {
             for (uint b = tid; b < complete; b += TG) {
-                const uint v = (as_type<uint>(max(s[b], 0.0f) + 0.0f) & 0x7fffffffu);
+                const uint v = key_of(s[b]);
                 if ((v & pmask) == prefix)
                     atomic_fetch_add_explicit(&hist[(v >> shift) & (bins - 1u)], 1u, memory_order_relaxed);
             }
@@ -539,7 +551,7 @@ _SELECT_TOPK = """
             if (tid == 0) atomic_store_explicit(&cand_n, 0u, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint b = tid; b < complete; b += TG) {
-                const uint v = (as_type<uint>(max(s[b], 0.0f) + 0.0f) & 0x7fffffffu);
+                const uint v = key_of(s[b]);
                 if ((v & pmask) == prefix) {
                     const uint idx = atomic_fetch_add_explicit(&cand_n, 1u, memory_order_relaxed);
                     if (idx < CANDS) cands[idx] = v;
@@ -549,13 +561,10 @@ _SELECT_TOPK = """
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup uint base_out;
-    if (tid == 0) base_out = 0u;
-    uint eq_seen = 0u;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint base_out = 0u, eq_seen = 0u;
     for (uint b0 = 0; b0 < complete; b0 += TG) {
         const uint b = b0 + tid;
-        const uint v = b < complete ? ((as_type<uint>(max(s[b], 0.0f) + 0.0f) & 0x7fffffffu) & pmask) : 0u;
+        const uint v = b < complete ? (key_of(s[b]) & pmask) : 0u;
         const bool gt = (b < complete) && (v > prefix);
         const bool eq = (b < complete) && (v == prefix);
         const uint eq_inc = simd_prefix_inclusive_sum(eq ? 1u : 0u);
@@ -566,17 +575,14 @@ _SELECT_TOPK = """
         const uint chunk_eq = eq_seen + sg_cnt[0] + sg_cnt[1] + sg_cnt[2] + sg_cnt[3] + sg_cnt[4] + sg_cnt[5] + sg_cnt[6] + sg_cnt[7];
         const bool take_it = gt || (eq && (all || eq_rank < wanted));
         const uint t_inc = simd_prefix_inclusive_sum(take_it ? 1u : 0u);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 31) sg_cnt[sg] = t_inc;
+        if (lane == 31) sg_tk[sg] = t_inc;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint pos = base_out + (t_inc - (take_it ? 1u : 0u));
-        for (uint g = 0; g < sg; ++g) pos += sg_cnt[g];
+        for (uint g = 0; g < sg; ++g) pos += sg_tk[g];
         if (take_it && pos < uint(TAKE)) out[pos] = b;
-        const uint chunk_taken = sg_cnt[0] + sg_cnt[1] + sg_cnt[2] + sg_cnt[3] + sg_cnt[4] + sg_cnt[5] + sg_cnt[6] + sg_cnt[7];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) base_out += chunk_taken;
+        const uint chunk_taken = sg_tk[0] + sg_tk[1] + sg_tk[2] + sg_tk[3] + sg_tk[4] + sg_tk[5] + sg_tk[6] + sg_tk[7];
+        base_out += chunk_taken;
         eq_seen = chunk_eq;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 """
 
@@ -619,17 +625,23 @@ _SPARSE_PASS1 = """
             ok = col <= own;
         }
         if (!ok) continue;
-        const size_t kv_off = ((size_t(text) * HK + kvh) * sizes[0] + col) * DH + lane * DPT;
+        const bool use_self = SELF_KV && (col == own);
+        auto k_ptr = use_self
+            ? (self_k + (size_t(row) * HK + kvh) * DH + lane * DPT)
+            : (keys + ((size_t(text) * HK + kvh) * sizes[0] + col) * DH + lane * DPT);
+        auto v_ptr = use_self
+            ? (self_v + (size_t(row) * HK + kvh) * DH + lane * DPT)
+            : (values + ((size_t(text) * HK + kvh) * sizes[0] + col) * DH + lane * DPT);
         float kk[DPT], vv[DPT];
         if constexpr (DPT % 4 == 0) {
             for (int c = 0; c < DPT; c += 4) {
-                const float4 k4 = load_f4_<T>(keys + kv_off + c);
-                const float4 v4 = load_f4_<T>(values + kv_off + c);
+                const float4 k4 = load_f4_<T>(k_ptr + c);
+                const float4 v4 = load_f4_<T>(v_ptr + c);
                 kk[c] = k4.x; kk[c + 1] = k4.y; kk[c + 2] = k4.z; kk[c + 3] = k4.w;
                 vv[c] = v4.x; vv[c + 1] = v4.y; vv[c + 2] = v4.z; vv[c + 3] = v4.w;
             }
         } else {
-            for (int i = 0; i < DPT; i++) { kk[i] = float(keys[kv_off + i]); vv[i] = float(values[kv_off + i]); }
+            for (int i = 0; i < DPT; i++) { kk[i] = float(k_ptr[i]); vv[i] = float(v_ptr[i]); }
         }
         for (int g = 0; g < GH; g++) {
             float dotp = 0.0f;
@@ -1097,17 +1109,45 @@ class FusedAttention:
             output_dtypes=[T, T, T, T])
         values = p[:, (2 * H + HK) * DH : w0]
         q_flat = queries
-        if L == 1:
-            queries, keys, values = queries.reshape(B, H, 1, DH), keys.reshape(B, HK, 1, DH), values.reshape(B, HK, 1, DH)
-        else:
-            queries, keys, values = (a.reshape(B, L, -1, DH).swapaxes(1, 2) for a in (queries, keys, values))
-        keys, values = cache.update_and_fetch(keys, values)
-        if skip_ix:
+        readonly = getattr(cache, "_readonly_step", False) and B == 1 and L == 1
+        if readonly:
+            self_k, self_v = keys.reshape(1, HK, DH), values.reshape(1, HK, DH)
+            queries = queries.reshape(1, H, 1, DH)
+            if picked:
+                at = first[0]
+                has_lg = ((at + 1) % r == 0) and not skip_ix
+                if has_lg:
+                    idx = int(state._idx) if getattr(state, "_idx", None) is not None else int(state.offset)
+                    has_hist = state.keys is not None and idx > 0
+                    hist = state.keys if has_hist else self._eps
+                    cap = state.keys.shape[2] if has_hist else 1
+                    last_g = _kernel("gvals", ["raw", "hist", "ikw", "inv", "prm", "first_a", "meta"], ["out"], _GVALS)(
+                        inputs=[raw.reshape(1, 1, -1), hist, self._ikw, self._inv, self._ik_eps,
+                                mx.array(first, dtype=mx.int32), mx.array([idx, cap], dtype=mx.int32)],
+                        template=[("T", T), ("IK", ix.dims), ("ROT", self.rope_dims), ("R", r), ("L", 1), ("HAS_HIST", has_hist)],
+                        grid=(32, 1, 1), threadgroup=(32, 1, 1),
+                        output_shapes=[(1, 1, 1, ix.dims)], output_dtypes=[T])[0].reshape(1, ix.dims)
+                else:
+                    last_g = None
+                meta = [[(at + 1) // r, pads[0], pads[0] + at, 0]]
+                out = self._picked(q_flat, p, cache, state, iq, meta, self_kv=(self_k, self_v), last_g=last_g)
+                return product(self.o_proj, out.reshape(1, 1, -1))
+            k_prev, v_prev = cache.keys_and_values()
+            keys = mx.concatenate([k_prev, keys.reshape(1, HK, 1, DH)], axis=2)
+            values = mx.concatenate([v_prev, values.reshape(1, HK, 1, DH)], axis=2)
             gvals = None
         else:
-            gvals = self._fast_store(raw.reshape(B, L, -1), state, first)
-            if not scratch:
-                mx.async_eval(state.keys, state.values)  # (the indexer's keys: part of what the step computes, not a graph kept)
+            if L == 1:
+                queries, keys, values = queries.reshape(B, H, 1, DH), keys.reshape(B, HK, 1, DH), values.reshape(B, HK, 1, DH)
+            else:
+                queries, keys, values = (a.reshape(B, L, -1, DH).swapaxes(1, 2) for a in (queries, keys, values))
+            keys, values = cache.update_and_fetch(keys, values)
+            if skip_ix:
+                gvals = None
+            else:
+                gvals = self._fast_store(raw.reshape(B, L, -1), state, first)
+                if not scratch:
+                    mx.async_eval(state.keys, state.values)  # (the indexer's keys: part of what the step computes, not a graph kept)
         if picked:
             meta = [[(f + i + 1) // r, pd, pd + f + i, b] for b, (f, pd) in enumerate(zip(first, pads)) for i in range(L)]
             out = self._picked(q_flat, p, cache, state, iq, meta)
@@ -1119,7 +1159,7 @@ class FusedAttention:
             output_shapes=[(rows, H * DH)], output_dtypes=[T])[0]
         return product(self.o_proj, out.reshape(B, L, -1))
 
-    def _picked(self, queries, qkv, cache, state, iq, meta) -> mx.array:
+    def _picked(self, queries, qkv, cache, state, iq, meta, *, self_kv=None, last_g=None) -> mx.array:
         """Zero-copy indirect sparse GQA Flash-Decode + fused sigmoid gate for ``R`` query rows (1 <= R <= 16) past
         the budget: scores groups in ``_SCORE``, partitions top ``take`` group IDs, and reads ``cache.keys``/``values``
         in-place across split-K threadgroups without materializing gathered KV copies."""
@@ -1131,9 +1171,11 @@ class FusedAttention:
         sizes = mx.array([cache.keys.shape[2], state.values.shape[2], G], dtype=mx.int32)
         bg = 16 if (ix.dims == 128 and R <= 2 and G >= 512) else (8 if ix.dims == 128 else 1)
         nsg_score = (G + bg - 1) // bg
-        scores = _kernel("score", ["iq", "gvals", "meta", "sizes"], ["scores"], _SCORE)(
-            inputs=[iq, state.values, meta_a, sizes],
-            template=[("T", T), ("IH", ix.heads), ("IK", ix.dims), ("R", r), ("BG", bg)],
+        has_lg = last_g is not None
+        lg_in = last_g if has_lg else queries
+        scores = _kernel("score", ["iq", "gvals", "last_g", "meta", "sizes"], ["scores"], _SCORE)(
+            inputs=[iq, state.values, lg_in, meta_a, sizes],
+            template=[("T", T), ("IH", ix.heads), ("IK", ix.dims), ("R", r), ("BG", bg), ("HAS_LAST_G", has_lg)],
             grid=(((nsg_score + 3) // 4) * 128, R, 1), threadgroup=(128, 1, 1),
             output_shapes=[(R, G)], output_dtypes=[mx.float32])[0]
         if os.environ.get("LOCALS_QWEN4_RADIX_SELECT", "1") != "0":
@@ -1151,12 +1193,14 @@ class FusedAttention:
         scale_a = getattr(self, "_scale_f32", None)
         if scale_a is None:
             scale_a = self._scale_f32 = mx.array([self.scale], dtype=mx.float32)
+        has_self = self_kv is not None
+        sk, sv = self_kv if has_self else (queries, queries)
         p1_shapes = [(1,), (1,), (1,), (R, H * DH)] if split == 1 else [(R * H * split,), (R * H * split,), (R * H * split * DH,), (1,)]
         pm, pl, po, out = _kernel("sparse_p1",
-                                  ["queries", "keys", "values", "gid", "scores", "meta", "sizes", "prm", "qkv"],
+                                  ["queries", "keys", "values", "self_k", "self_v", "gid", "scores", "meta", "sizes", "prm", "qkv"],
                                   ["pm", "pl", "po", "out"], _SPARSE_PASS1)(
-            inputs=[queries, cache.keys, cache.values, gid, scores, meta_a, sizes, scale_a, qkv],
-            template=[("T", T), ("H", H), ("HK", HK), ("DH", DH), ("QKVW", qkvw), ("R", r), ("TAKE", take), ("GH", gh), ("SPLIT", split), ("NSG", nsg)],
+            inputs=[queries, cache.keys, cache.values, sk, sv, gid, scores, meta_a, sizes, scale_a, qkv],
+            template=[("T", T), ("H", H), ("HK", HK), ("DH", DH), ("QKVW", qkvw), ("R", r), ("TAKE", take), ("GH", gh), ("SPLIT", split), ("NSG", nsg), ("SELF_KV", has_self)],
             grid=(split * nsg * 32, HK * g_sub, R), threadgroup=(nsg * 32, 1, 1),
             output_shapes=p1_shapes, output_dtypes=[mx.float32, mx.float32, mx.float32, T])
         if split == 1:
@@ -1172,12 +1216,19 @@ class FusedAttention:
     def _fast_store(self, raw: mx.array, state, first) -> mx.array:
         B, seq_len, D = raw.shape
         r = self.ratio
-        if seq_len < r and all((f + i + 1) % r for f in first for i in range(seq_len)):
-            vals = mx.zeros((B, 1, seq_len, D), dtype=raw.dtype)
-            return state.update_and_fetch(raw[:, None], vals)[1]
         has_buf = state.keys is not None
         idx = (int(state.offset) if getattr(state, "_idx", None) is None else int(state._idx)) if has_buf else 0
         in_place = has_buf and idx + seq_len <= state.keys.shape[2] and getattr(state, "right_padding", None) is None
+        if seq_len < r and all((f + i + 1) % r for f in first for i in range(seq_len)):
+            vals = mx.zeros((B, 1, seq_len, D), dtype=raw.dtype)
+            if in_place:
+                state.keys[..., idx : idx + seq_len, :] = raw[:, None]
+                state.values[..., idx : idx + seq_len, :] = vals
+                state.offset = state.offset + seq_len
+                if getattr(state, "_idx", None) is not None:
+                    state._idx = idx + seq_len
+                return state.keys_and_values()[1]
+            return state.update_and_fetch(raw[:, None], vals)[1]
         if in_place:
             # Mutate state.keys before _GVALS binds hist so use_count stays 1 (zero Copy-on-Write every 4th token).
             state.keys[..., idx : idx + seq_len, :] = raw[:, None]
@@ -1537,17 +1588,22 @@ def drafts_ok(lm, cache, max_rows: int = 1) -> bool:
 # tokens (59.8% of 248,320 rows, saving 40.2% of lm_head DRAM reads per draft step while all 64 recent tokens lie inside).
 DRAFT_VOCAB_LEAD, DRAFT_VOCAB_TRAIL, DRAFT_VOCAB_HISTORY = 148288, 248000, 64
 
-# Splash StepCosts sunk-cost calibration on M4 Max: step-0 draft compute (~1.05 ms with subset head) is already sunk
-# once tok_0 is produced, so verifying tok_0 (+1.48 ms marginal row vs ~11.3 ms saved step) breaks even at p_0 > 0.13
-# (draft_verify_p0 = 0.20), while launching step 1 requires p_0 > 0.48 (draft_min_p) and verifying tok_1 requires
-# p_0 * p_1 > 0.24 (draft_min_cum).
-DRAFT_TOKEN_COST, DRAFT_MODEL_COST, DRAFT_MIN_P, DRAFT_MIN_CUM, DRAFT_VERIFY_P0 = 0.18, 0.24, 0.48, 0.24, 0.20
+# Single-source-of-truth dimensionless StepCosts on M4 Max (1 target step = 11.3 ms):
+#   verify_row = 1.48 / 11.3 = 0.131, verify_overhead = 0.069 -> closed-form verify_p0 = 0.200
+#   draft_step_0 = 0.10 (with 59.8% subset head) or 0.14 (full head).
+DRAFT_VERIFY_ROW = 0.131
+DRAFT_VERIFY_OVERHEAD = 0.069
+DRAFT_TOKEN_COST = DRAFT_VERIFY_ROW
+DRAFT_STEP0_SUBSET, DRAFT_STEP0_FULL = 0.10, 0.14
+DRAFT_MODEL_COST = 0.20
+DRAFT_MIN_P, DRAFT_MIN_CUM, DRAFT_VERIFY_P0 = 0.48, 0.24, DRAFT_VERIFY_ROW + DRAFT_VERIFY_OVERHEAD
 
 
 def bind_draft(model, folder=None, head=None) -> bool:
     """The build's drafting head as ``model``'s draft model (``model.mtp``), its layer fused as the model's are;
     False where the build has none, or with LOCALS_QWEN4_DRAFT=0 (the model then loads and runs as without one)."""
     from .models.qwen4_moe import load_draft
+    from .spec.policy import StepCosts, VocabSubsetSpec
 
     if head is None:
         folder = folder or getattr(model, "_folder", None)
@@ -1560,20 +1616,49 @@ def bind_draft(model, folder=None, head=None) -> bool:
     mx.eval(head.parameters())
     head.bind(model)
     lm_head = getattr(head._target, "lm_head", None)
+    subset_spec = None
     if (os.environ.get("LOCALS_QWEN4_DRAFT_SUBSET", "1") != "0"
             and isinstance(lm_head, nn.QuantizedLinear) and "bias" not in lm_head):
         v_size = lm_head["weight"].shape[0]
-        if v_size >= DRAFT_VOCAB_TRAIL + 8 and DRAFT_VOCAB_LEAD % 64 == 0 and DRAFT_VOCAB_TRAIL % 64 == 0:
+        gs = int(getattr(lm_head, "group_size", 64))
+        if v_size >= DRAFT_VOCAB_TRAIL + 8 and DRAFT_VOCAB_LEAD % gs == 0 and DRAFT_VOCAB_TRAIL % gs == 0:
+            subset_spec = VocabSubsetSpec(
+                lead_end=DRAFT_VOCAB_LEAD,
+                trail_start=DRAFT_VOCAB_TRAIL,
+                vocab_size=v_size,
+                history_window=DRAFT_VOCAB_HISTORY,
+            )
             object.__setattr__(head, "_sub_heads", (
                 _slice_quantized(lm_head, 0, DRAFT_VOCAB_LEAD),
                 _slice_quantized(lm_head, DRAFT_VOCAB_TRAIL, v_size),
                 DRAFT_VOCAB_LEAD,
                 DRAFT_VOCAB_TRAIL,
             ))
-    for name, default in (("draft_model_cost", DRAFT_MODEL_COST), ("draft_min_p", DRAFT_MIN_P),
-                          ("draft_min_cum", DRAFT_MIN_CUM), ("draft_verify_p0", DRAFT_VERIFY_P0)):
-        object.__setattr__(model, name, float(os.environ.get("LOCALS_QWEN4_" + name.upper(), default)))
-    head.min_p = model.draft_min_p
+    object.__setattr__(head, "_subset_spec", subset_spec)
+    step0_default = DRAFT_STEP0_SUBSET if subset_spec is not None else DRAFT_STEP0_FULL
+    v_row = float(os.environ.get("LOCALS_QWEN4_DRAFT_TOKEN_COST", DRAFT_VERIFY_ROW))
+    v_ovh = DRAFT_VERIFY_OVERHEAD
+    min_p = float(os.environ.get("LOCALS_QWEN4_DRAFT_MIN_P", DRAFT_MIN_P))
+    min_cum = float(os.environ.get("LOCALS_QWEN4_DRAFT_MIN_CUM", DRAFT_MIN_CUM))
+    p0_env = os.environ.get("LOCALS_QWEN4_DRAFT_VERIFY_P0")
+    mc_env = os.environ.get("LOCALS_QWEN4_DRAFT_MODEL_COST")
+    step0 = float(mc_env) * 0.5 if mc_env is not None else step0_default
+    costs = StepCosts(
+        draft_step_0=step0,
+        draft_step_more=step0,
+        verify_row=v_row,
+        verify_overhead=v_ovh,
+        min_p_more=min_p,
+        min_cum=min_cum,
+        verify_p0_floor=float(p0_env) if p0_env is not None else 0.0,
+    )
+    object.__setattr__(model, "_step_costs", costs)
+    object.__setattr__(model, "draft_token_cost", costs.verify_row)
+    object.__setattr__(model, "draft_model_cost", costs.draft_step_0 + costs.draft_step_more)
+    object.__setattr__(model, "draft_min_p", costs.min_p_more)
+    object.__setattr__(model, "draft_min_cum", costs.min_cum)
+    object.__setattr__(model, "draft_verify_p0", costs.verify_p0)
+    head.min_p = costs.min_p_more
     head.depth = int(os.environ.get("LOCALS_QWEN4_DRAFT_DEPTH", head.depth))
     return True
 

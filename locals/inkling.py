@@ -1828,11 +1828,29 @@ def fuse(model) -> int:
             text.taps = None
             object.__setattr__(model, "draft_off", True)
         else:
+            from .spec.policy import StepCosts
+
             model.mtp.bind(model)
-            object.__setattr__(model, "draft_model_cost", float(os.environ.get("LOCALS_INKLING_DRAFT_COST", "0.30")))
-            object.__setattr__(model, "draft_min_p", float(os.environ.get("LOCALS_INKLING_DRAFT_P", "0.58")))
-            object.__setattr__(model, "draft_min_cum", float(os.environ.get("LOCALS_INKLING_DRAFT_CUM", "0.36")))
-            object.__setattr__(model, "draft_verify_p0", float(os.environ.get("LOCALS_INKLING_DRAFT_VERIFY_P0", "0.22")))
+            v_row = float(os.environ.get("LOCALS_INKLING_DRAFT_TOKEN_COST", "0.18"))
+            d_cost = float(os.environ.get("LOCALS_INKLING_DRAFT_COST", "0.30"))
+            min_p = float(os.environ.get("LOCALS_INKLING_DRAFT_P", "0.58"))
+            min_cum = float(os.environ.get("LOCALS_INKLING_DRAFT_CUM", "0.36"))
+            p0_env = os.environ.get("LOCALS_INKLING_DRAFT_VERIFY_P0")
+            v_ovh = 0.04
+            costs = StepCosts(
+                draft_step_0=min(d_cost, 0.18),
+                draft_step_more=max(0.0, (d_cost - min(d_cost, 0.18)) / 4.0),
+                verify_row=v_row,
+                verify_overhead=v_ovh,
+                min_p_more=min_p,
+                min_cum=min_cum,
+                verify_p0_floor=float(p0_env) if p0_env is not None else 0.0,
+            )
+            object.__setattr__(model, "_step_costs", costs)
+            object.__setattr__(model, "draft_model_cost", d_cost)
+            object.__setattr__(model, "draft_min_p", costs.min_p_more)
+            object.__setattr__(model, "draft_min_cum", costs.min_cum)
+            object.__setattr__(model, "draft_verify_p0", costs.verify_p0)
     return len(text.layers)
 
 

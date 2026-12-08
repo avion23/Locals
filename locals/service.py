@@ -113,9 +113,7 @@ def _weights_fingerprint(model_id: str) -> str:
 
     import mlx_lm
 
-    from . import state_codec
-
-    parts = [getattr(mlx_lm, "__version__", ""), "state_codec:int8_g32_v1" if state_codec.enabled() else "state_codec:raw"]
+    parts = [getattr(mlx_lm, "__version__", "")]
     path = Path(model_id).expanduser()
     if not path.exists():
         try:
@@ -208,16 +206,23 @@ def _reason(e: BaseException) -> str:
 class BatchService:
     def __init__(self, engine: str, model: str, slots: int = 16, temp: float = 0.0, seed: int = 0, cache_gb: Optional[float] = None,
                  walk: bool = False, top_p: float = 0.0, top_k: int = 0):
+        from .spec.barrier import FullPolicy, SnapshotCell, SpscRing
+
         if engine not in ENGINES:
             raise ValueError(f"engine must be one of {ENGINES}")
         self.engine, self.model_id, self.slots, self.temp, self.seed = engine, model, slots, temp, seed
         self.top_p, self.top_k = top_p, top_k  # sampling filters at temp > 0, the same rule on both engines
         self.walk = walk  # locals engine: constraints by the walk kernel (no token tables)
-        # None: our engine sizes its prompt cache from the free GPU memory after loading
-        # (the stock engine keeps 1.5 GB)
         self.cache_bytes = int(cache_gb * (1 << 30)) if cache_gb else None
         self._q: "queue.Queue[Job]" = queue.Queue()
         self._compile_lock = threading.Lock()
+        self._compile_ring: "SpscRing" = SpscRing(capacity=3, policy=FullPolicy.BACKPRESSURE)
+        self._compile_submit_lock = threading.Lock()  # serializes multi-client producers entering the SPSC compile ring
+        self._compile_wake = threading.Event()
+        self._compile_thread: Optional[threading.Thread] = None
+        self._compile_inline_hits = 0
+        self._compile_backpressured = 0
+        self._snapshot = SnapshotCell((0, 0, 0, 0))
         self._inflight = {}  # id(job) -> job, taken by the worker and not yet finished
         self._closed = False
         self._ready = threading.Event()
@@ -233,7 +238,48 @@ class BatchService:
         self._thread.start()
         self._ready.wait()
         if self._error is not None:
+            _SERVICES.discard(self)
             raise self._error
+
+    def _ensure_compile_worker(self) -> None:
+        if self._compile_thread is not None:
+            return
+        t = threading.Thread(target=self._compile_loop, name="locals-compile", daemon=True)
+        self._compile_thread = t
+        t.start()
+
+    def _compile_loop(self) -> None:
+        while not self._closed:
+            item = self._compile_ring.try_dequeue()
+            if item is None:
+                self._compile_wake.wait(timeout=0.1)
+                self._compile_wake.clear()
+                continue
+            rt, job, is_walk = item
+            if is_walk:
+                self._walk_then_queue(rt, job)
+            else:
+                self._compile_then_queue(rt, job)
+        while True:
+            item = self._compile_ring.try_dequeue()
+            if item is None:
+                break
+            _, job, _ = item
+            self._finish(job, [], "error: the server is shutting down")
+
+    def _dispatch_compile(self, rt, job: "Job", *, is_walk: bool) -> None:
+        with self._compile_submit_lock:
+            self._ensure_compile_worker()
+            queued = self._compile_ring.try_enqueue((rt, job, is_walk))
+        if queued:
+            self._compile_wake.set()
+            return
+        # Ring saturated (3 pending uncached compiles): apply natural caller backpressure without spawning threads.
+        self._compile_backpressured += 1
+        if is_walk:
+            self._walk_then_queue(rt, job)
+        else:
+            self._compile_then_queue(rt, job)
 
     # -- client API -----------------------------------------------------------------
     def submit(self, prompt: List[int], schema: Optional[dict] = None, max_tokens: int = 512, regex: Optional[str] = None,
@@ -241,33 +287,34 @@ class BatchService:
                temp: Optional[float] = None, ignore_eos: bool = False, top_p: Optional[float] = None,
                top_k: Optional[int] = None, seed: Optional[int] = None, internal: Optional[Tuple[str, ...]] = None,
                computer: Optional[dict] = None) -> Job:
-        """Queue a generation; the output matches ``schema`` (JSON Schema) or ``regex`` if given.
-        ``on_token`` streams committed tokens (called from the worker thread). For
-        each ``(n, kind)`` in ``checkpoints`` the cache of ``prompt[:n]`` is also kept
-        in the prompt cache (our engine) as an entry of type ``kind`` ("system"
-        entries are evicted last, then "user", then finished replies), for a next
-        request that shares only that much. ``temp``: this request's sampling
-        temperature (0: greedy), else the service's; ``top_p``, ``top_k`` likewise; ``seed``: its draws come
-        from that seed (our engine: the same reply for the same request alone). ``ignore_eos``: generate ``max_tokens``
-        tokens whatever the model ends with (benchmarks' fixed output lengths, as vLLM's option). ``internal``
-        (Qwenputer): the tools its computer runs for this request (default: calc); ``computer``: the server's other
-        work for it (checks of the client's calls, the conversation's notes, copy checks: CalcController)."""
+        """Queue a generation; cached grammars enqueue inline with zero thread spawns and zero locks."""
         if not prompt:
             raise ValueError("empty prompt")
         job = Job(list(prompt), schema, max_tokens, regex, t_submit=time.perf_counter(), on_token=on_token,
                   checkpoints=list(checkpoints or []), temp=temp, ignore_eos=ignore_eos, top_p=top_p, top_k=top_k,
                   seed=seed, internal=tuple(internal) if internal is not None else ("calc",), computer=computer)
         rt = getattr(self, "_rt", None)
-        if (rt is not None and self.walk and getattr(rt.model, "walk_constraints", False)
-                and (schema is not None or regex is not None)):
-            # (Inkling 2's automaton too: 1.3 s for a set of tools, with every running reply stopped; other models'
-            # walked grammars are made in the batch loop, as before)
-            threading.Thread(target=self._walk_then_queue, args=(rt, job), name="locals-compile", daemon=True).start()
-        elif rt is not None and not self.walk and (schema is not None or regex is not None):
-            # its grammar is made in a thread of its own, and the job queued once it is: made in the batch loop, a
-            # JSON schema with maxItems 50 (1302 states) stopped every running reply for 8 s (31 s on a 16 GB Mac
-            # next to the model)
-            threading.Thread(target=self._compile_then_queue, args=(rt, job), name="locals-compile", daemon=True).start()
+        if rt is not None and (schema is not None or regex is not None):
+            if self.walk:
+                ready = rt.walk_ready(schema, regex)
+                if ready is not None:
+                    job._walk_ready = ready
+                    self._compile_inline_hits += 1
+                    self._q.put(job)
+                elif getattr(rt.model, "walk_constraints", False):
+                    self._dispatch_compile(rt, job, is_walk=True)
+                else:
+                    self._q.put(job)
+            elif not self.walk:
+                ready = rt.ready(schema, regex, recursive_ok=False)
+                if ready is not None:
+                    job._ready = ready
+                    self._compile_inline_hits += 1
+                    self._q.put(job)
+                else:
+                    self._dispatch_compile(rt, job, is_walk=False)
+            else:
+                self._q.put(job)
         else:
             self._q.put(job)
         return job
@@ -275,9 +322,12 @@ class BatchService:
     def _walk_then_queue(self, rt, job: "Job") -> None:
         """The job's automaton made (the runtime keeps it by its regex: the batch loop finds it), then the job queued."""
         try:
-            with self._compile_lock:
-                if not job.cancelled:
-                    rt.compile_walk(job.schema) if job.regex is None else rt.compile_walk(regex=job.regex)
+            ready = rt.walk_ready(job.schema, job.regex)
+            if ready is None and not job.cancelled:
+                with self._compile_lock:
+                    if not job.cancelled:
+                        ready = rt.compile_walk(job.schema) if job.regex is None else rt.compile_walk(regex=job.regex)
+            job._walk_ready = ready
         except Exception:  # noqa: BLE001  # (the batch loop makes it again: this request's error)
             pass
         finally:
@@ -315,8 +365,13 @@ class BatchService:
 
     def close(self) -> None:
         self._closed = True
-        _SERVICES.discard(self)
-        self._thread.join(timeout=30)
+        self._compile_wake.set()
+        try:
+            self._thread.join(timeout=30)
+            if self._compile_thread is not None:
+                self._compile_thread.join(timeout=5)
+        finally:
+            _SERVICES.discard(self)
 
     def context_fit(self) -> Optional[int]:
         """Prompt + reply tokens one request can have on this Mac (our engine): the KV cache that fits under
@@ -846,7 +901,7 @@ class BatchService:
                 # leave this one waiting forever.
                 try:
                     if getattr(job, "prime", False):
-                        if lru.fetch_nearest_cache("locals", job.prompt)[1]:
+                        if not lru._trie.search("locals", job.prompt).exact:
                             c, rest = eng._prefill_start(job.prompt, [])
                             eng._run(c, list(rest))
                             mx.eval([x.state for x in c])
@@ -860,7 +915,10 @@ class BatchService:
                         if self.walk:
                             from .walk import WalkController
 
-                            wc, planner = rt.compile_walk(job.schema) if job.regex is None else rt.compile_walk(regex=job.regex)
+                            wready = getattr(job, "_walk_ready", None)
+                            job._walk_ready = None
+                            wc, planner = (rt.compile_walk(job.schema, ready=wready) if job.regex is None
+                                           else rt.compile_walk(regex=job.regex, ready=wready))
                             ctl = WalkController(wc, planner, True, True)
                         else:
                             c = rt.compile(job.schema, regex=job.regex, ready=getattr(job, "_ready", None), recursive_ok=False)
@@ -926,9 +984,11 @@ class BatchService:
 
         orig_launch = eng._launch
 
-        def launch(*a, **k):  # expose live counters to clients (every step, mixed passes too)
-            self.active = eng.active if hasattr(eng, "active") else 0
-            self.tokens_out = getattr(eng, "tokens_out", 0)
+        def launch(*a, **k):  # publish immutable wait-free counter snapshot on change
+            act = eng.active if hasattr(eng, "active") else 0
+            tout = getattr(eng, "tokens_out", 0)
+            self.active, self.tokens_out = act, tout
+            self._snapshot.publish((act, tout, self._compile_inline_hits, self._compile_backpressured))
             return orig_launch(*a, **k)
 
         eng._launch = launch

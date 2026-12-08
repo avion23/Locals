@@ -241,9 +241,17 @@ def _replies(r) -> int:
 
 def _keep_reply_state(r, n: int, cache) -> None:
     """At a "reply" checkpoint (``n``: where the reply starts as the next request renders the
-    conversation): keep a copy of the cache layers that cannot be cut back to a prefix (recurrent
-    state, a few MB per layer); _reply_entry adds the KV prefix of the finished row to them."""
-    r.reply_state = (n, [copy.deepcopy(c) if not isinstance(c, (KVCache, BatchKVCache)) else None for c in cache])
+    conversation): keep a compressed copy of the cache layers that cannot be cut back to a prefix
+    (recurrent state, compressed 3.76x via state_codec); _reply_entry adds the KV prefix to them."""
+    from . import state_codec
+
+    kept = [copy.deepcopy(c) if not isinstance(c, (KVCache, BatchKVCache)) else None for c in cache]
+    rec_idx = [i for i, c in enumerate(kept) if c is not None]
+    if rec_idx:
+        packed, _ = state_codec.encode_prompt_cache([kept[i] for i in rec_idx])
+        for i, p in zip(rec_idx, packed):
+            kept[i] = p
+    r.reply_state = (n, kept)
 
 
 def _reply_entry(r, row):
@@ -482,7 +490,10 @@ class DiskPromptCache:
             from . import state_codec
 
             cache, meta = load_prompt_cache(str(self.dir / f"{best}.safetensors"), return_metadata=True)
-            state_codec.tag_loaded_prompt_cache(cache, meta)
+            if type(lru).__name__ == "ChainCache":
+                state_codec.tag_loaded_prompt_cache(cache, meta)
+            else:
+                state_codec.decode_prompt_cache(cache, meta, sync=True)
             lru.insert_cache(key, list(prompt[:n]), cache, cache_type=kind.read_text() if kind.exists() else "system")
             (self.dir / f"{best}.safetensors").touch()
             return n
@@ -1241,19 +1252,70 @@ class HybridBatchEngine(BatchEngine):
         return all(len(c.cache) >= 2 and c.cache[1] is not None and c.cache[1].dtype == mx.float32 and c.left_padding is None
                    and c.lengths is None for c in rec)
 
+    def _ensure_spec_fsm(self, r):
+        """Return ``r``'s single-owner ``SpecFsm``, seeding it once from ``r.prompt`` and syncing to live ``StepCosts``."""
+        from .spec.policy import PromptSeeded, SpecFsm, StepCosts, VocabSubsetSpec
+
+        mtp = getattr(self.lm, "mtp", None)
+        costs = getattr(self.lm, "_step_costs", None)
+        least = float(getattr(self.lm, "draft_min_p", 0.7))
+        min_cum_attr = getattr(self.lm, "draft_min_cum", None)
+        min_cum = least if min_cum_attr is None else float(min_cum_attr)
+        v_row = float(getattr(self.lm, "draft_token_cost", None) or 0.0)
+        made = float(getattr(self.lm, "draft_model_cost", None) or 0.0)
+        vp0 = getattr(self.lm, "draft_verify_p0", None)
+        if (
+            costs is None
+            or costs.min_p_more != least
+            or costs.min_cum != min_cum
+            or costs.verify_row != v_row
+            or (vp0 is not None and abs(costs.verify_p0 - float(vp0)) > 1e-6)
+        ):
+            ovh = max(0.0, (float(vp0) - v_row)) if vp0 is not None else 0.07
+            costs = StepCosts(
+                draft_step_0=made * 0.5,
+                draft_step_more=made * 0.5,
+                verify_row=v_row,
+                verify_overhead=ovh,
+                min_p_more=least,
+                min_cum=min_cum,
+                verify_p0_floor=float(vp0) if vp0 is not None else 0.0,
+            )
+        subset = getattr(mtp, "_subset_spec", None) if mtp is not None else None
+        if subset is None and mtp is not None and getattr(mtp, "_sub_heads", None) is not None:
+            h_lo, h_hi, v_lead, v_trail = mtp._sub_heads
+            subset = VocabSubsetSpec(v_lead, v_trail, v_trail + h_hi["weight"].shape[0], 64)
+        fsm = getattr(r, "_spec_fsm", None)
+        if fsm is None or fsm.costs != costs or fsm.subset != subset:
+            fsm = SpecFsm(costs, subset)
+            win = subset.history_window if subset is not None else 64
+            if r.prompt:
+                fsm.dispatch(PromptSeeded(tuple(r.prompt[-win:])))
+            r._spec_fsm = fsm
+        return fsm
+
     def _solo_draft(self, r, cache) -> List[int]:
-        """The draft to verify in the row's next pass: a prompt-lookup draft (free to make), else the model's own
-        draft model's where it has one (Inkling 2's: locals/inkling_draft.py; Qwen4's: qwen4_moe.Draft)."""
+        """The draft to verify in the row's next pass, governed by ``r``'s deterministic ``SpecFsm``."""
+        from .spec.policy import RoundRequested
+
         r.draft_src = None
-        if not self._model_drafts(r, cache):
+        allowed, _ = self._drafts_allowed(r, cache)
+        if not allowed:
+            return []
+        mtp = getattr(self.lm, "mtp", None)
+        has_mtp = (
+            mtp is not None
+            and not getattr(self.lm, "draft_off", False)
+            and getattr(mtp, "_fold", None) is not None
+        )
+        fsm = self._ensure_spec_fsm(r)
+        plan = fsm.dispatch(
+            RoundRequested(tuple(r.out), r.out[-1] if r.out else 0, r.max_tokens - len(r.out), has_mtp)
+        ).plan
+        if plan is None or not plan.try_model:
             return self._solo_lookup_draft(r, cache)
-        # Both at hand: prefer the source with higher recent step gain (ties to the neural draft head before both
-        # have two tries), probing the other 1 time in 16 when lookup has a match, and falling back to the other
-        # whenever the preferred source yields no draft.
-        r.src_n = getattr(r, "src_n", 0) + 1
-        prefer_model = (self._draft_gain(r, "model") >= self._draft_gain(r, "lookup")) != (r.src_n % 16 == 0)
-        if prefer_model:
-            md = self._solo_model_draft(r, cache)
+        if plan.prefer_model:
+            md = self._solo_model_draft(r, cache, plan)
             if md:
                 r.draft_src = "model"
                 return md
@@ -1261,23 +1323,10 @@ class HybridBatchEngine(BatchEngine):
         lk = self._solo_lookup_draft(r, cache)
         if lk:
             return lk
-        md = self._solo_model_draft(r, cache)
+        md = self._solo_model_draft(r, cache, plan)
         if md:
             r.draft_src = "model"
         return md
-
-    @staticmethod
-    def _draft_gain(r, src: str, add: Optional[float] = None) -> float:
-        """The mean gain in steps of the request's last tries of drafts from ``src`` (1 before it has two: tried
-        first); ``add``: a try's gain."""
-        gains = getattr(r, "src_gain", None)
-        if gains is None:
-            gains = r.src_gain = {}
-        g = gains.setdefault(src, [])
-        if add is not None:
-            g.append(add)
-            del g[:-6]
-        return sum(g) / len(g) if len(g) >= 2 else 1.0
 
     def _drafts_allowed(self, r, cache):
         """(whether the row may get drafts at all, whether a grammar holds it)"""
@@ -1292,75 +1341,66 @@ class HybridBatchEngine(BatchEngine):
         return True, constrained
 
     def _model_drafts(self, r, cache) -> bool:
-        """Whether the row's next step should try the draft model: the model has one, the row may get drafts, and
-        its recent ones paid (``_model_draft_seen``). Costs nothing: the draft itself is made in ``_solo``, once the
-        token it starts from is known."""
+        """Whether ``r``'s FSM currently permits a model draft step."""
         mtp = getattr(self.lm, "mtp", None)
         if mtp is None or getattr(self.lm, "draft_off", False) or getattr(mtp, "_fold", None) is None:
             return False
-        if not r.out or len(r.out) < getattr(r, "md_resume", 0) or r.max_tokens - len(r.out) < 3:
+        if not r.out or r.max_tokens - len(r.out) < 3 or not self._drafts_allowed(r, cache)[0]:
             return False
-        return self._drafts_allowed(r, cache)[0]
+        fsm = self._ensure_spec_fsm(r)
+        st = fsm.state
+        return st.phase.value != "paused" or len(r.out) >= st.pause_until
 
-    def _solo_model_draft(self, r, cache) -> List[int]:
-        """The draft model's tokens after the row's last one, as far as it is sure of them (each token's probability
-        over ``draft_min_p``, or cumulative probability over ``draft_min_cum`` once token 0 clears ``draft_min_p``) and
-        as far as the row's grammar allows them."""
+    def _solo_model_draft(self, r, cache, plan=None) -> List[int]:
+        """Run the neural draft head under ``plan`` (``DraftPlan``) and filter proposals via ``StepCosts``."""
         mtp = self.lm.mtp
-        least = getattr(self.lm, "draft_min_p", 0.7)
+        fsm = self._ensure_spec_fsm(r)
+        costs = fsm.costs
+        least = costs.min_p_more
         min_cum = getattr(self.lm, "draft_min_cum", None)
-        verify_p0 = getattr(self.lm, "draft_verify_p0", None)
-        p0_floor = least if verify_p0 is None else min(least, verify_p0)
-        # (``cache_entries``: Qwen4's head only, which keeps three entries for its one layer)
         tail = cache[len(cache) - getattr(mtp, "cache_entries", len(mtp.layers)):]
         is_markov = hasattr(mtp, "markov_head")
-        if not is_markov:
-            sub = getattr(mtp, "_sub_heads", None)
-            if sub is not None:
-                _, _, v_lead, v_trail = sub
-                st = tail[-1]
-                seen = getattr(r, "_sub_seen", None)
-                if seen is None:
-                    outside = 0
-                    for t_id in (r.prompt[-64:] + r.out[:-1])[-64:]:
-                        outside = 64 if (v_lead <= t_id < v_trail) else max(0, outside - 1)
-                    st._outside_left = outside
-                elif len(r.out) - 1 > seen:
-                    outside = getattr(st, "_outside_left", 0)
-                    for t_id in r.out[seen:-1]:
-                        outside = 64 if (v_lead <= t_id < v_trail) else max(0, outside - 1)
-                    st._outside_left = outside
-                r._sub_seen = len(r.out)
         if is_markov:
             if min_cum is not None:
-                got = mtp.draft(r.out[-1], tail, min_p1=least, min_cum=min_cum)
+                got = mtp.draft(r.out[-1], tail, min_p1=least, min_cum=costs.min_cum)
             else:
                 got = mtp.draft(r.out[-1], tail, per_step_min_p=least)
             if got is None:
                 return []
             mx.eval(*got)
             toks, probs = got[0].tolist(), got[1].tolist()
+            steps_run = sum(1 for p in probs if p > 0.0) or 1
         else:
-            unroll = getattr(r, "_mtp_p0_hits", 0) >= 4
-            got = mtp.draft(r.out[-1], tail, min_p1=least, min_cum=min_cum, return_lists=True, unroll=unroll)
+            use_sub = True if plan is None else plan.use_subset
+            unroll = False if plan is None else plan.unroll
+            got = mtp.draft(
+                r.out[-1],
+                tail,
+                min_p1=least,
+                min_cum=costs.min_cum if min_cum is not None else None,
+                return_lists=True,
+                unroll=unroll,
+                use_subset=use_sub,
+            )
             if got is None:
                 return []
             toks, probs = got
-            r._mtp_p0_hits = (getattr(r, "_mtp_p0_hits", 0) + 1) if (probs and probs[0] > least) else 0
+            steps_run = max(1, len(toks))
+        p0 = float(probs[0]) if probs else 0.0
+        r._last_md_meta = (steps_run, p0)
         eos = set(r.controller.eos_ids) or set(self.tokenizer.eos_token_ids)
-        draft = []
-        cum = 1.0
-        for i, (tok, p) in enumerate(zip(toks, probs)):
-            if not (p > 0.0) or tok in eos:
-                break
-            if min_cum is not None:
-                cum = (cum * p) if is_markov else p
-                if i == 0:
-                    if not (p > p0_floor) or (verify_p0 is None and not (cum > min_cum)):
-                        break
-                elif not (cum > min_cum):
+        if min_cum is not None:
+            filtered = list(costs.filter_proposals(tuple(toks), tuple(probs), probs_are_cumulative=not is_markov))
+        else:
+            p0_gate = min(least, costs.verify_p0)
+            filtered = []
+            for i, (tok, p) in enumerate(zip(toks, probs)):
+                if not (p > (p0_gate if i == 0 else least)):
                     break
-            elif not (p > (p0_floor if i == 0 else least)):
+                filtered.append(tok)
+        draft = []
+        for tok in filtered:
+            if tok in eos:
                 break
             draft.append(tok)
         constrained = self._drafts_allowed(r, cache)[1]
@@ -1382,24 +1422,14 @@ class HybridBatchEngine(BatchEngine):
         return draft
 
     def _model_draft_seen(self, r, width: int, kept: int) -> None:
-        """What a try of the draft model gained, in steps: the tokens kept, less the draft (6.5 ms of a 28 ms step on
-        Inkling 2, measured with every draft refused), less the pass's own cost over a step's (a pass of n tokens is
-        25 + 6 n ms, kept or not). While the last tries lose, the row goes without, for 32
-        tokens and twice as long each time in a row, up to 256: prose keeps a first drafted token half the time, a
-        tool call that writes a file 6 of 7. (On recorded drafts: prose 0.99 of its speed without, code 1.1, a
-        file rewritten 1.2, a file written through a tool 1.6.)"""
-        per, made = getattr(self.lm, "draft_token_cost", None) or 0.0, getattr(self.lm, "draft_model_cost", None) or 0.0
-        gain = (kept - 0.11 - per * width - made) if width else (-0.45 * made)
-        r.md_gain = (getattr(r, "md_gain", None) or [])[-7:] + [gain]
-        self._draft_gain(r, "model", gain)
-        t = getattr(r, "md_tries", None) or (0, 0, 0)  # (tries, those with no token sure enough, pauses)
-        losing = len(r.md_gain) >= 4 and sum(r.md_gain) < 0
-        r.md_tries = (t[0] + 1, t[1] + (not width), t[2] + losing)
-        if losing:
-            pause = getattr(r, "md_pause", 32)
-            r.md_resume, r.md_gain, r.md_pause = len(r.out) + pause, [], min(256, 2 * pause)
-        elif sum(r.md_gain) > 0:
-            r.md_pause = 32
+        """Record a model-draft round outcome into ``r``'s ``SpecFsm`` using sunk-cost ``StepCosts`` accounting."""
+        from .spec.policy import ModelRecord
+
+        fsm = self._ensure_spec_fsm(r)
+        steps_run, p0 = getattr(r, "_last_md_meta", (max(1, width), 0.0))
+        fsm.dispatch(ModelRecord(len(r.out), steps_run, width, kept, p0))
+        intro = fsm.introspect()
+        r.md_tries = (intro.tries, intro.abstained, intro.pauses)
 
     def _solo_lookup_draft(self, r, cache) -> List[int]:
         """A prompt-lookup draft for an unconstrained row: what followed the most recent earlier occurrence of its
@@ -1668,9 +1698,11 @@ class HybridBatchEngine(BatchEngine):
                 if getattr(r, "draft_src", None) == "model":
                     self._model_draft_seen(r, len(draft), kept)
                 else:
+                    from .spec.policy import LookupRecord
+
                     r.solo_acc = (getattr(r, "solo_acc", None) or []) + [kept]
                     r.solo_tried = (getattr(r, "solo_tried", None) or []) + [len(draft)]
-                    self._draft_gain(r, "lookup", kept - 0.11 - (getattr(self.lm, "draft_token_cost", None) or 0.0) * len(draft))
+                    self._ensure_spec_fsm(r).dispatch(LookupRecord(len(draft), kept))
                 if self._inkling():  # (Inkling 2's usage says what its drafts did: locals.drafts)
                     r.drafted = (getattr(r, "drafted", None) or (0, 0, 0))  # (tokens kept, tokens drafted, draft passes)
                     r.drafted = (r.drafted[0] + kept, r.drafted[1] + len(draft), r.drafted[2] + 1)
@@ -2000,9 +2032,14 @@ class HybridBatchEngine(BatchEngine):
             return
         if not self._room_for_copy(lru, len(r.prompt)):
             return
-        lru.insert_cache(lru_key, list(r.prompt[:cp]), copy.deepcopy(c), cache_type=kind)
+        from . import state_codec
+
+        # Encode recurrent states once and share across memory LRU and DiskPromptCache (avoids double encode + 60 MB deepcopy).
+        packed, _ = state_codec.encode_prompt_cache(c)
+        lru_copy = [x if getattr(x, "_int8_g32_slots", None) else copy.deepcopy(x) for x in packed]
+        lru.insert_cache(lru_key, list(r.prompt[:cp]), lru_copy, cache_type=kind)
         if kind == "system" and self.disk is not None:
-            self.disk.save(list(r.prompt[:cp]), c)
+            self.disk.save(list(r.prompt[:cp]), packed)
         if os.environ.get("LOCALS_PREFILL_LOG"):
             print(f"[checkpoint] {kind} at {cp} (mixed; disk {'on' if self.disk is not None else 'off'})", flush=True)
 
