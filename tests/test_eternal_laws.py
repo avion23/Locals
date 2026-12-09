@@ -452,3 +452,117 @@ def test_law_spsc_ring_policies_snapshot_cell_and_zero_thread_submit():
     assert svc._compile_inline_hits == 2
     assert getattr(j1, "_walk_ready", None) == ("wc_cached", "planner_cached")
     assert getattr(j2, "_ready", None) == "table_cached"
+
+
+# ---------------------------------------------------------------------------
+# Law 7: MultipoleKVCache trim, B>=2 extend/merge/filter/extract & RoPE conservation
+# ---------------------------------------------------------------------------
+def test_law_multipole_trim_batch_and_rope_conservation():
+    from mlx_lm.models.cache import trim_prompt_cache
+    from locals import hybrid_batch
+    from locals.models import qwen4_moe
+    from locals.multipole_kv import (
+        MultipoleKVCache,
+        compact_multipole_kv,
+        extract_multipole_row,
+        multipole_deltas,
+    )
+
+    # 7a. Uncompacted vs compacted is_trimmable() and tail-clamped trim()
+    mc_raw = MultipoleKVCache()
+    mc_raw.update_and_fetch(mx.zeros((1, 2, 120, 64), dtype=mx.bfloat16), mx.zeros((1, 2, 120, 64), dtype=mx.bfloat16))
+    assert mc_raw.is_trimmable() is True
+    assert mc_raw.trim(20) == 20 and mc_raw.offset == 100 and mc_raw.logical_offset == 100
+
+    mc_a = qwen4_moe.MultipoleMtpCache()
+    kv_a = (mx.random.normal((1, 2, 2500, 64), key=mx.random.key(301)) * 0.1).astype(mx.bfloat16)
+    mc_a.update_and_fetch(kv_a, kv_a)
+    assert compact_multipole_kv(mc_a, scale=0.125, chunk=16, sink=16, tail=1024, radix=4) is True
+    mx.eval(mc_a.keys, mc_a.values, mc_a._mp.bias)
+    assert mc_a.is_trimmable() is False
+    delta_a = mc_a._mp.delta
+    cells_start = mc_a._mp.sink + mc_a._mp.cells
+    assert delta_a > 0 and mc_a.logical_offset == 2500
+    # Trimming inside the exact tail preserves phys + delta == prev_logical - k
+    prev_logical = mc_a.logical_offset
+    did = mc_a.trim(37)
+    assert did == 37 and mc_a.logical_offset == prev_logical - 37 and mc_a._mp.delta == delta_a
+    # Excess trim clamps at sink + cells, leaving compacted tree intact (and trim_prompt_cache refuses non-trimmable)
+    before_clamp = mc_a.logical_offset
+    clamped = mc_a.trim(999999)
+    assert clamped == before_clamp - delta_a - cells_start
+    assert mc_a.offset == cells_start and mc_a.logical_offset == cells_start + delta_a
+    assert trim_prompt_cache([mc_a], 10) == 0
+
+    # Rebuild full Row A (compacted, logical=2500) + Row B (uncompacted, logical=500)
+    mc_a2 = qwen4_moe.MultipoleMtpCache()
+    mc_a2.update_and_fetch(kv_a, kv_a)
+    assert compact_multipole_kv(mc_a2, scale=0.125, chunk=16, sink=16, tail=1024, radix=4) is True
+    mx.eval(mc_a2.keys, mc_a2.values, mc_a2._mp.bias)
+    phys_a, d_a = mc_a2.offset, mc_a2._mp.delta
+
+    mc_b = qwen4_moe.MultipoleMtpCache()
+    kv_b = (mx.random.normal((1, 2, 500, 64), key=mx.random.key(302)) * 0.1).astype(mx.bfloat16)
+    mc_b.update_and_fetch(kv_b, kv_b)
+    mx.eval(mc_b.keys, mc_b.values)
+
+    # 7b. Direct merge([a, b]) preserves distinct per-row deltas and clears scalar _mp at B=2
+    merged = mc_a2.merge([mc_a2, mc_b])
+    assert merged._mp is None
+    assert multipole_deltas(merged, 2) == [d_a, 0]
+    assert qwen4_moe.rows_at(merged, 2) == [2500, 500]
+
+    # 7c. _wrap_one + _append_rows (extend) + _filter + extract_multipole_row + HybridBatchEngine._place
+    b_a = hybrid_batch._wrap_one(mc_a2)
+    b_b = hybrid_batch._wrap_one(mc_b)
+    hybrid_batch._append_rows([b_a], [b_b])
+    assert b_a._mp is None
+    assert multipole_deltas(b_a, 2) == [d_a, 0]
+    assert qwen4_moe.rows_at(b_a, 2) == [2500, 500]
+
+    ex0 = extract_multipole_row(b_a, 0)
+    ex1 = extract_multipole_row(b_a, 1)
+    assert type(ex0) is qwen4_moe.MultipoleMtpCache
+    assert ex0._mp.delta == d_a and ex0.logical_offset == 2500 and ex0._mp.bias is not None
+    assert mx.allclose(ex0._mp.bias, mc_a2._mp.bias, atol=1e-6)
+    assert ex1.offset == 500 and getattr(getattr(ex1, "_mp", None), "delta", 0) == 0
+
+    # Replace slot 1 with compacted Row A via _place, then verify deltas [d_a, d_a]
+    b_a_copy = hybrid_batch._wrap_one(mc_a2)
+    assert hybrid_batch.HybridBatchEngine._place([b_a], 1, [b_a_copy], 0) is True
+    assert multipole_deltas(b_a, 2) == [d_a, d_a]
+    assert qwen4_moe.rows_at(b_a, 2) == [2500, 2500]
+
+    # _filter back to B=1 restores single-row _mp and logical offset
+    hybrid_batch._filter([b_a], mx.array([0]))
+    assert b_a._mp is not None and b_a._mp.delta == d_a and qwen4_moe.rows_at(b_a, 1) == [2500]
+    assert phys_a + d_a == 2500
+
+
+# ---------------------------------------------------------------------------
+# Law 8: ChainCache(compress_states=False) keeps hot RAM exact fp32
+# ---------------------------------------------------------------------------
+def test_law_chain_cache_fp32_exact_when_uncompressed(tmp_path):
+    from mlx_lm.models.cache import ArraysCache
+
+    gdn = ArraysCache(2)
+    gdn[0] = mx.zeros((1, 3, 64), dtype=mx.bfloat16)
+    gdn[1] = mx.random.normal((1, 4, 64, 64), key=mx.random.key(409)).astype(mx.float32) * 0.5
+    mx.eval(gdn.state)
+
+    lru = chain_cache(max_size=10, max_bytes=1 << 30, compress_states=False)
+    lru.insert_cache("m", [1, 2, 3], [gdn], cache_type="system")
+    assert gdn[1].dtype == mx.float32
+    assert lru.nbytes == gdn[0].nbytes + gdn[1].nbytes  # uncompressed exact RAM entry
+
+    restored, tail = lru.fetch_nearest_cache("m", [1, 2, 3, 4])
+    assert tail == [4] and restored[0][1].dtype == mx.float32
+    assert mx.array_equal(restored[0][1], gdn[1])  # 0-ULP exact!
+
+    # DiskPromptCache still stores compressed on SSD, but restores back to exact float32 when compress_states=False
+    disk = DiskPromptCache(tmp_path / "prompts", 1.0)
+    disk.save([10, 20, 30], [gdn], kind="user")
+    assert disk.restore(lru, "m", [10, 20, 30, 40]) == 3
+    from_disk, _ = lru.fetch_nearest_cache("m", [10, 20, 30, 40])
+    assert from_disk[0][1].dtype == mx.float32
+    assert float(mx.max(mx.abs(from_disk[0][1] - gdn[1])).item()) < 0.02

@@ -25,6 +25,7 @@ from .multipole_kv import (
     MultipoleKVCache,
     compact_multipole_kv,
     multipole_delta,
+    multipole_deltas,
     multipole_mask,
     prepare_q_var_weights,
 )
@@ -546,8 +547,12 @@ class DraftAttention(nn.Module):
         else:
             k_raw, v_raw = self.k_proj_ctx(context), self.v_proj_ctx(context)
         k = self.k_norm_ctx(self._split(k_raw, self.kv_heads))
-        delta = multipole_delta(cache)
-        true_off = cache.offset + delta if delta else cache.offset
+        if isinstance(cache.offset, mx.array) and cache.offset.shape[0] > 1:
+            ds = multipole_deltas(cache, int(cache.offset.shape[0]))
+            true_off = cache.offset + mx.array(ds, dtype=cache.offset.dtype) if any(ds) else cache.offset
+        else:
+            delta = multipole_delta(cache)
+            true_off = cache.offset + delta if delta else cache.offset
         cache.update_and_fetch(self.rope(k, true_off), self._split(v_raw, self.kv_heads))
         self._maybe_multipole_compact(cache)
 

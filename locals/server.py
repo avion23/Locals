@@ -947,13 +947,19 @@ class Server:
         d["completion_tokens"] += out_tokens
         d["forced_tokens"] += getattr(r, "forced", 0) or 0
         d["passes"] += getattr(r, "passes", 0) or 0
-        d["decode_s"] += max(0.0, job.t_done - job.t_submit)
+        wall_dt = max(1e-9, job.t_done - job.t_submit)
+        t_first = getattr(job, "t_first", 0.0) or 0.0
+        has_ttft = t_first > 0.0 and t_first >= job.t_submit
+        ttft = (t_first - job.t_submit) if has_ttft else 0.0
+        dec_dt = max(1e-9, job.t_done - t_first) if (has_ttft and out_tokens > 1) else wall_dt
+        dec_tps = ((out_tokens - 1) / dec_dt) if (has_ttft and out_tokens > 1) else (out_tokens / wall_dt)
+        d["decode_s"] += dec_dt
         d["tool_calls"] += calls
-        dt = max(1e-9, job.t_done - job.t_submit)
         usage = {"prompt_tokens": len(p["prompt"]), "completion_tokens": out_tokens, "total_tokens": len(p["prompt"]) + out_tokens,
                  "prompt_tokens_details": {"cached_tokens": job.cached},
                  "locals": {"engine": p["engine"], "forced_tokens": getattr(r, "forced", 0) or 0, "passes": getattr(r, "passes", 0) or 0,
-                           "constrained": p["regex"] is not None or p["schema"] is not None, "wall_s": time.perf_counter() - t0}}
+                           "constrained": p["regex"] is not None or p["schema"] is not None, "wall_s": time.perf_counter() - t0,
+                           "ttft_s": ttft, "decode_tok_s": dec_tps}}
         drafted = getattr(r, "drafted", None)  # (one request alone: tokens kept of those drafted, and the passes)
         if drafted:
             usage["locals"]["drafts"] = {"kept": drafted[0], "drafted": drafted[1], "passes": drafted[2]}
@@ -963,8 +969,9 @@ class Server:
         tries = getattr(r, "md_tries", None)
         if tries:  # (the draft model asked, the times it was sure of no token, the times it was set aside for a while)
             usage["locals"].setdefault("drafts", {}).setdefault("model", {}).update({"tries": tries[0], "unsure": tries[1], "pauses": tries[2]})
-        self.log(f"[{p['engine']}] prompt {len(p['prompt'])} ({job.cached} cached)  out {out_tokens} tok"
-                 f"{'  forced ' + str(getattr(r, 'forced', 0)) if getattr(r, 'forced', 0) else ''}  {out_tokens / dt:.0f} tok/s"
+        ttft_str = f"  ttft {ttft:.2f}s" if has_ttft else ""
+        self.log(f"[{p['engine']}] prompt {len(p['prompt'])} ({job.cached} cached){ttft_str}  out {out_tokens} tok"
+                 f"{'  forced ' + str(getattr(r, 'forced', 0)) if getattr(r, 'forced', 0) else ''}  {dec_tps:.0f} tok/s"
                  f"  {calls} call(s)  finish={job.finish}" + (f"  stopped={stopped}" if stopped else "")
                  + (f"  drafts {drafted[0]}/{drafted[1]} in {drafted[2]} passes" if drafted else ""))
         return usage

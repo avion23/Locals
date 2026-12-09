@@ -45,6 +45,7 @@ from ..multipole_kv import (
     has_multipole_bias,
     multipole_bias,
     multipole_delta,
+    multipole_deltas,
     multipole_mask,
     prepare_q_var_weights,
 )
@@ -203,11 +204,11 @@ def rows_at(cache, rows: int) -> List[int]:
     of rows (BatchKVCache) has ``_idx`` columns, a row's first ones its padding."""
     if cache is None:
         return [0] * rows
-    delta = multipole_delta(cache)
+    ds = multipole_deltas(cache, rows)
     idx = getattr(cache, "_idx", None)
     if idx is None:
-        return [int(cache.offset) + delta] * rows
-    return [int(idx) - p + delta for p in pads_of(cache, rows)]
+        return [int(cache.offset) + d for d in ds]
+    return [int(idx) - p + d for p, d in zip(pads_of(cache, rows), ds)]
 
 
 class Indexer(nn.Module):

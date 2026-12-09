@@ -40,6 +40,7 @@ class Job:
     finish: str = ""
     cached: int = 0  # prompt tokens served from the prompt cache
     t_submit: float = 0.0
+    t_first: float = 0.0
     t_done: float = 0.0
     on_token: Optional[Callable[[List[int]], None]] = None  # called from the worker with each committed token group
     cancelled: bool = False
@@ -599,7 +600,9 @@ class BatchService:
             own = getattr(eng.lm, "prompt_cache_bytes", None)
             if own and free <= 0:
                 self.cache_bytes = min(self.cache_bytes, int(own))
-        lru = chain_cache(max_size=256, max_bytes=self.cache_bytes)
+        codec_env = os.environ.get("LOCALS_STATE_CODEC_RAM")
+        compress_ram = (codec_env != "0") if codec_env is not None else ((limit - self.weights_bytes) < (12 << 30))
+        lru = chain_cache(max_size=256, max_bytes=self.cache_bytes, compress_states=compress_ram)
         self._lru = lru
         owner = {}
         work = give = None  # Qwenputer: the computer's thread's queue, and what puts work in it
@@ -943,9 +946,11 @@ class BatchService:
                     self._finish(job, [], f"error: {e!r}")
                     continue
                 r = Request(job.prompt, ctl, job.max_tokens)
-                r.on_token = job.on_token
+                cb = job.on_token
                 if calc and hasattr(ctl, "drain"):  # (Qwenputer: the tokens its presenter shows)
-                    def shown(new, ctl=ctl, cb=job.on_token, r=r):
+                    def shown(new, ctl=ctl, cb=cb, r=r, job=job):
+                        if new and not job.t_first:
+                            job.t_first = time.perf_counter()
                         if ctl.held and getattr(r, "reply_state", None) is not None:
                             # the row stops at a calc call: its whole cache is kept for the request that continues
                             # it (retire keeps only the reply-start entry of a row with one); that request keeps it
@@ -954,6 +959,14 @@ class BatchService:
                             ctl.drain(cb)
 
                     r.on_token = shown
+                else:
+                    def on_tok(new, cb=cb, job=job):
+                        if new and not job.t_first:
+                            job.t_first = time.perf_counter()
+                        if cb is not None:
+                            cb(new)
+
+                    r.on_token = on_tok
                 r.checkpoints = job.checkpoints
                 r.temp, r.top_p, r.top_k, r.seed = job.temp, job.top_p, job.top_k, job.seed
                 job._req = r  # before reading job.cancelled: a cancel in between sets r.cancel itself
@@ -1111,6 +1124,8 @@ class BatchService:
                 for r in gen.next_generated():
                     job, toks = live[r.uid]
                     if r.finish_reason != "stop":
+                        if not job.t_first:
+                            job.t_first = time.perf_counter()
                         toks.append(r.token)
                         self.tokens_out += 1
                         if job.on_token is not None:

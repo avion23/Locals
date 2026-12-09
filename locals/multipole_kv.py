@@ -69,6 +69,113 @@ def prepare_q_var_weights(q_norm_weight: mx.array, rope_dims: int | None = None)
     return mx.contiguous(w2)
 
 
+def _batch_rows(cache, rows: int | None = None) -> int:
+    if rows is not None:
+        return int(rows)
+    off = getattr(cache, "offset", None)
+    if isinstance(off, mx.array) and off.ndim >= 1:
+        return int(off.shape[0])
+    keys = getattr(cache, "keys", None)
+    if keys is not None and keys.ndim >= 1:
+        return int(keys.shape[0])
+    return 1
+
+
+def multipole_row_states(cache, rows: int | None = None) -> tuple[MultipoleState | None, ...]:
+    b = _batch_rows(cache, rows)
+    row_states = getattr(cache, "_mp_rows", None)
+    if row_states is not None and len(row_states) == b:
+        return row_states
+    mp = getattr(cache, "_mp", None)
+    return (mp,) if b == 1 else (None,) * b
+
+
+def multipole_row_pins(cache, rows: int | None = None) -> tuple[int, ...]:
+    b = _batch_rows(cache, rows)
+    row_pins = getattr(cache, "_mp_pins", None)
+    if row_pins is not None and len(row_pins) == b:
+        return row_pins
+    pp = int(getattr(cache, "pinned_prefix", 0) or 0)
+    return (pp,) if b == 1 else (0,) * b
+
+
+def set_batch_multipole(cache, states, pins=None, cls=None) -> None:
+    states = tuple(states)
+    pins = tuple(int(p) for p in pins) if pins is not None else (0,) * len(states)
+    cache._mp_rows = states
+    cache._mp_pins = pins
+    if cls is not None:
+        cache._mp_cls = cls
+    if len(states) == 1 and states[0] is not None:
+        cache._mp = states[0]
+        cache.pinned_prefix = pins[0]
+    else:
+        cache._mp = None
+        cache.pinned_prefix = 0
+    if hasattr(cache, "_mp_mask_buf"):
+        cache._mp_mask_buf = None
+
+
+def multipole_deltas(cache, rows: int) -> list[int]:
+    return [0 if m is None else m.delta for m in multipole_row_states(cache, rows)]
+
+
+def extract_multipole_row(cache, idx: int):
+    k = cache.extract(idx)
+    states = multipole_row_states(cache)
+    pins = multipole_row_pins(cache)
+    if idx < len(states) and states[idx] is not None:
+        cls = getattr(cache, "_mp_cls", MultipoleKVCache)
+        out = cls(pins[idx])
+        out.keys, out.values, out.offset = k.keys, k.values, k.offset
+        out._mp = states[idx]
+        return out
+    return k
+
+
+def extend_batch_multipole(dst, src_states, src_pins, src_cls, dst_states, dst_pins, dst_cls) -> None:
+    all_states = tuple(dst_states) + tuple(src_states)
+    all_pins = tuple(dst_pins) + tuple(src_pins)
+    cls = dst_cls or src_cls
+    if any(s is not None for s in all_states) or cls is not None:
+        set_batch_multipole(dst, all_states, all_pins, cls)
+
+
+def filter_batch_multipole(cache, indices) -> None:
+    row_states = getattr(cache, "_mp_rows", None)
+    mp = getattr(cache, "_mp", None)
+    if row_states is None and mp is None:
+        return
+    idx_list = indices.tolist() if hasattr(indices, "tolist") else list(indices)
+    states = row_states if row_states is not None else (mp,)
+    row_pins = getattr(cache, "_mp_pins", None)
+    pins = row_pins if row_pins is not None else (int(getattr(cache, "pinned_prefix", 0) or 0),)
+    set_batch_multipole(
+        cache,
+        [states[i] if i < len(states) else None for i in idx_list],
+        [pins[i] if i < len(pins) else 0 for i in idx_list],
+        getattr(cache, "_mp_cls", MultipoleKVCache),
+    )
+
+
+def place_batch_multipole(dst, dst_idx: int, src, src_idx: int) -> None:
+    if (
+        getattr(dst, "_mp_rows", None) is None
+        and getattr(dst, "_mp", None) is None
+        and getattr(src, "_mp_rows", None) is None
+        and getattr(src, "_mp", None) is None
+    ):
+        return
+    d_states = list(multipole_row_states(dst))
+    d_pins = list(multipole_row_pins(dst))
+    s_states = multipole_row_states(src)
+    s_pins = multipole_row_pins(src)
+    d_states[dst_idx] = s_states[src_idx] if src_idx < len(s_states) else None
+    d_pins[dst_idx] = s_pins[src_idx] if src_idx < len(s_pins) else 0
+    cls = getattr(dst, "_mp_cls", None) or getattr(src, "_mp_cls", MultipoleKVCache)
+    set_batch_multipole(dst, d_states, d_pins, cls)
+
+
 class MultipoleKVCache(KVCache):
     """Single-stream KVCache carrying immutable multipole tree state across BatchKVCache merges and disk snapshots."""
 
@@ -76,6 +183,15 @@ class MultipoleKVCache(KVCache):
         super().__init__()
         self._mp = MultipoleState()
         self.pinned_prefix: int = pinned_prefix
+
+    def is_trimmable(self) -> bool:
+        return self._mp.delta == 0
+
+    def trim(self, n: int) -> int:
+        tail = self.offset - (self._mp.sink + self._mp.cells) if self._mp.delta > 0 else self.offset
+        n = max(0, min(int(n), max(0, tail)))
+        self.offset -= n
+        return n
 
     @property
     def logical_offset(self) -> int:
@@ -114,13 +230,12 @@ class MultipoleKVCache(KVCache):
 
     def merge(self, caches):
         b = super().merge(caches)
-        if len(caches) == 1:
-            mp = getattr(caches[0], "_mp", None)
-            if mp is not None:
-                b._mp = mp
-            pp = getattr(caches[0], "pinned_prefix", 0)
-            if pp:
-                b.pinned_prefix = pp
+        set_batch_multipole(
+            b,
+            tuple(getattr(c, "_mp", None) for c in caches),
+            tuple(getattr(c, "pinned_prefix", 0) for c in caches),
+            type(self),
+        )
         return b
 
     def filter(self, batch_indices: mx.array):
@@ -324,4 +439,9 @@ def compact_multipole_kv(
         bias=mx.contiguous(b_all),
         level_counts=tuple(int(a.shape[2]) for a in lvl_k),
     )
+    if hasattr(cache, "_idx"):
+        cache._mp_rows = (cache._mp,)
+        cache._mp_pins = (int(getattr(cache, "pinned_prefix", 0) or 0),)
+    if hasattr(cache, "_mp_mask_buf"):
+        cache._mp_mask_buf = None
     return True

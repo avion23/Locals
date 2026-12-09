@@ -24,6 +24,15 @@ from mlx_lm.models.cache import ArraysCache, BatchKVCache, BatchRotatingKVCache,
 
 from .engine import LocalsController, row_key, sample_each, sample_logits
 from .kernels import head_logits, head_module, packed_rows, text_model
+from .multipole_kv import (
+    extract_multipole_row,
+    extend_batch_multipole,
+    filter_batch_multipole,
+    multipole_row_pins,
+    multipole_row_states,
+    place_batch_multipole,
+    set_batch_multipole,
+)
 from .packed import NEG_INF, BatchEngine, BatchStats, Request, _common
 
 
@@ -205,10 +214,7 @@ def _wrap_one(kv):
         b._idx = kv.offset
     mp = getattr(kv, "_mp", None)
     if mp is not None:
-        b._mp = mp
-        pp = getattr(kv, "pinned_prefix", 0)
-        if pp:
-            b.pinned_prefix = pp
+        set_batch_multipole(b, (mp,), (getattr(kv, "pinned_prefix", 0),), type(kv))
     return b
 
 
@@ -220,7 +226,8 @@ def _only_row(c):
         if mp is not None:
             from .multipole_kv import MultipoleKVCache
 
-            k = MultipoleKVCache(getattr(c, "pinned_prefix", 0))
+            cls = getattr(c, "_mp_cls", MultipoleKVCache)
+            k = cls(getattr(c, "pinned_prefix", 0))
             k._mp = mp
         else:
             k = KVCache()
@@ -239,15 +246,15 @@ def _replies(r) -> int:
     return sum(1 for _, kind in getattr(r, "checkpoints", None) or [] if kind == "reply")
 
 
-def _keep_reply_state(r, n: int, cache) -> None:
+def _keep_reply_state(r, n: int, cache, *, compress: bool = True) -> None:
     """At a "reply" checkpoint (``n``: where the reply starts as the next request renders the
-    conversation): keep a compressed copy of the cache layers that cannot be cut back to a prefix
-    (recurrent state, compressed 3.76x via state_codec); _reply_entry adds the KV prefix to them."""
+    conversation): keep a copy of the cache layers that cannot be cut back to a prefix
+    (recurrent state, optionally compressed 3.76x via state_codec); _reply_entry adds the KV prefix to them."""
     from . import state_codec
 
     kept = [copy.deepcopy(c) if not isinstance(c, (KVCache, BatchKVCache)) else None for c in cache]
     rec_idx = [i for i, c in enumerate(kept) if c is not None]
-    if rec_idx:
+    if rec_idx and compress:
         packed, _ = state_codec.encode_prompt_cache([kept[i] for i in rec_idx])
         for i, p in zip(rec_idx, packed):
             kept[i] = p
@@ -313,6 +320,8 @@ def _filter(cache, idx) -> None:
     for it each time an agent's turn ended)."""
     for c in cache:
         c.filter(idx)
+        if isinstance(c, BatchKVCache):
+            filter_batch_multipole(c, idx)
         _eval_layer(c)
 
 
@@ -320,7 +329,14 @@ def _append_rows(cache, merged) -> None:
     """Append newly prefilled rows to the batch cache, one layer at a time (as _filter), each of ``merged``'s
     layers released once copied."""
     for i, a in enumerate(cache):
-        a.extend(merged[i])
+        m = merged[i]
+        is_kv = isinstance(a, BatchKVCache)
+        if is_kv:
+            dst_st, dst_pn, dst_cl = multipole_row_states(a), multipole_row_pins(a), getattr(a, "_mp_cls", None)
+            src_st, src_pn, src_cl = multipole_row_states(m), multipole_row_pins(m), getattr(m, "_mp_cls", None)
+        a.extend(m)
+        if is_kv:
+            extend_batch_multipole(a, src_st, src_pn, src_cl, dst_st, dst_pn, dst_cl)
         _eval_layer(a)
         merged[i] = None
 
@@ -490,7 +506,7 @@ class DiskPromptCache:
             from . import state_codec
 
             cache, meta = load_prompt_cache(str(self.dir / f"{best}.safetensors"), return_metadata=True)
-            if type(lru).__name__ == "ChainCache":
+            if getattr(lru, "_compress_states", False):
                 state_codec.tag_loaded_prompt_cache(cache, meta)
             else:
                 state_codec.decode_prompt_cache(cache, meta, sync=True)
@@ -559,7 +575,7 @@ def _reads_by_size(engine) -> bool:
     return bool(getattr(getattr(engine, "lm", None), "read_room_by_size", False))
 
 
-def chain_cache(max_size: int, max_bytes: int):
+def chain_cache(max_size: int, max_bytes: int, *, compress_states: bool = True):
     """mlx-lm's LRUPromptCache, without the stale copies of a conversation where the cache cannot be
     cut back (a recurrent state; mlx-lm drops the prefixes a new entry extends only for trimmable
     caches). With Qwen3.5 every agent step left another copy of the agent's whole history (9k
@@ -577,6 +593,10 @@ def chain_cache(max_size: int, max_bytes: int):
     from . import state_codec
 
     class ChainCache(LRUPromptCache):
+        def __init__(self, *, max_size: int, max_bytes: int, compress_states: bool = True):
+            super().__init__(max_size=max_size, max_bytes=max_bytes)
+            self._compress_states = bool(compress_states)
+
         def fetch_nearest_cache(self, model, tokens):
             cache, rest = super().fetch_nearest_cache(model, tokens)
             if cache is not None:
@@ -584,7 +604,8 @@ def chain_cache(max_size: int, max_bytes: int):
             return cache, rest
 
         def insert_cache(self, model, tokens, prompt_cache, *, cache_type="assistant"):
-            prompt_cache, _ = state_codec.encode_prompt_cache(prompt_cache)
+            if self._compress_states:
+                prompt_cache, _ = state_codec.encode_prompt_cache(prompt_cache)
             super().insert_cache(model, tokens, prompt_cache, cache_type=cache_type)
             if cache_type == "system" or can_trim_prompt_cache(prompt_cache):
                 return
@@ -601,7 +622,7 @@ def chain_cache(max_size: int, max_bytes: int):
                 self._n_bytes_by_type[entry.cache_type] -= entry.nbytes
                 self._lru.remove(model, tokens[:n])
 
-    return ChainCache(max_size=max_size, max_bytes=max_bytes)
+    return ChainCache(max_size=max_size, max_bytes=max_bytes, compress_states=compress_states)
 
 
 _SLOT_WAIT = 4  # steps a finished row's slot waits for a request (its client's next one comes about a step later)
@@ -859,7 +880,8 @@ class HybridBatchEngine(BatchEngine):
             self._trim_for(lru, n_rows * positions * self._kv_bytes_per_token())
 
     def _keep_reply(self, r, n: int, cache) -> None:
-        _keep_reply_state(r, n, cache)
+        compress = getattr(getattr(self, "_serve_lru", None), "_compress_states", True)
+        _keep_reply_state(r, n, cache, compress=compress)
         self._reply_bytes = max(self._reply_bytes, sum(c.nbytes for c in r.reply_state[1] if c is not None))
 
     def _room_for_copy(self, lru, positions: int) -> bool:
@@ -953,7 +975,8 @@ class HybridBatchEngine(BatchEngine):
             sub = self._prefill_batch([prompts[i] for i in busy], others, chunk, starts=[(caches[i], rests[i]) for i in busy], stop=stop)
             if sub is None:
                 return None
-            done_rows = {i: [c.extract(j) for c in sub] for j, i in enumerate(busy)}
+            done_rows = {i: [extract_multipole_row(c, j) if isinstance(c, BatchKVCache) else c.extract(j) for c in sub]
+                         for j, i in enumerate(busy)}
             del sub
             cache = _merge_layerwise([done_rows.get(i, caches[i]) for i in range(len(caches))])
             if given is not None:
@@ -1703,7 +1726,7 @@ class HybridBatchEngine(BatchEngine):
                     r.solo_acc = (getattr(r, "solo_acc", None) or []) + [kept]
                     r.solo_tried = (getattr(r, "solo_tried", None) or []) + [len(draft)]
                     self._ensure_spec_fsm(r).dispatch(LookupRecord(len(draft), kept))
-                if self._inkling():  # (Inkling 2's usage says what its drafts did: locals.drafts)
+                if self._inkling() or _model_family(self.lm) == "qwen4_moe":  # (draft stats: locals.drafts)
                     r.drafted = (getattr(r, "drafted", None) or (0, 0, 0))  # (tokens kept, tokens drafted, draft passes)
                     r.drafted = (r.drafted[0] + kept, r.drafted[1] + len(draft), r.drafted[2] + 1)
                     if getattr(r, "draft_src", None) == "model":  # (of those, the draft model's)
@@ -1877,6 +1900,7 @@ class HybridBatchEngine(BatchEngine):
                 one = mx.arange(c.left_padding.shape[0]) == i
                 c.left_padding = mx.where(one, e - n, c.left_padding).astype(c.left_padding.dtype)
                 c.offset = mx.where(one, n, c.offset).astype(c.offset.dtype)
+                place_batch_multipole(c, i, m, j)
             else:
                 for k, a in enumerate(m.cache):
                     if a is not None:
@@ -2232,7 +2256,7 @@ class HybridBatchEngine(BatchEngine):
                     longest = max(len(q.prompt) + len(q.out) for q in rows)
                     kv = self._kv_bytes_per_token()
                     self._trim_for(lru, (len(r.prompt) + len(r.out)) * kv + len(rows) * longest * kv // self._kv_layers + (512 << 20))
-                    row = [c.extract(i) for c in cache]
+                    row = [extract_multipole_row(c, i) if isinstance(c, BatchKVCache) else c.extract(i) for c in cache]
                 for c in row:  # own copies: a row view would pin the whole batch buffer
                     if isinstance(c, ArraysCache):
                         c.cache = [None if a is None else a + 0 for a in c.cache]

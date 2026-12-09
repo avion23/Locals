@@ -1707,7 +1707,7 @@ class FusedText(ink.TextModel):
                        and _mma_layout_ok())
         max_win = window(qo.shape[-1])
         full_coalesced = qo.shape[-1] >= 128
-        if (not seq and M >= 2) or max_win >= S or (layer.sliding and A.window <= max_win):
+        if not seq or max_win >= S or (layer.sliding and A.window <= max_win):
             idx = (kv._idx % S) if isinstance(kv, (RotatingKVCache, BatchRotatingKVCache)) else 0
             counts = mx.minimum(kv.offset, S) if batch else _small(mx.int32, (S,) * (1 if seq else M))
             if use_seq_mma:
