@@ -575,6 +575,13 @@ def _reads_by_size(engine) -> bool:
     return bool(getattr(getattr(engine, "lm", None), "read_room_by_size", False))
 
 
+def _outgrows(lru, cache) -> bool:
+    """(Inkling 2 only) Whether a request's state is larger than all the prompt cache may hold (mlx-lm's cache then
+    drops its entries oldest first until it fits, the new one last: nothing is left)."""
+    limit = getattr(lru, "max_bytes", None)
+    return bool(limit) and sum(getattr(c, "nbytes", 0) for c in cache) > limit
+
+
 def chain_cache(max_size: int, max_bytes: int, *, compress_states: bool = True):
     """mlx-lm's LRUPromptCache, without the stale copies of a conversation where the cache cannot be
     cut back (a recurrent state; mlx-lm drops the prefixes a new entry extends only for trimmable
@@ -1261,6 +1268,11 @@ class HybridBatchEngine(BatchEngine):
             from . import qwen4_fast
 
             return qwen4_fast.drafts_ok(self.lm, cache)
+        if type(getattr(self.lm, "model", None)).__module__.rsplit(".", 1)[-1] == "zaya":
+            # (ZAYA only: its convolution states record a pass's tokens when asked)
+            from . import zaya_fast
+
+            return zaya_fast.drafts_ok(self.lm, cache)
 
         n = getattr(self, "_solo_gdn", None)
         if n is None:  # the fused GDN layers, or 0 when any layer cannot record its states
@@ -1322,10 +1334,19 @@ class HybridBatchEngine(BatchEngine):
         from .spec.policy import RoundRequested
 
         r.draft_src = None
+        if getattr(r, "draft_q", None) is not None:  # (ZAYA only: the logits its last drafts were drawn from)
+            r.draft_q = None
         allowed, _ = self._drafts_allowed(r, cache)
         if not allowed:
             return []
         mtp = getattr(self.lm, "mtp", None)
+        if getattr(mtp, "single_forward", False):
+            draft = self._solo_lookup_draft(r, cache)
+            if self._model_drafts(r, cache) and not draft:
+                draft = self._solo_model_draft(r, cache)
+                if draft:
+                    r.draft_src = "model"
+            return draft
         has_mtp = (
             mtp is not None
             and not getattr(self.lm, "draft_off", False)
@@ -1370,6 +1391,8 @@ class HybridBatchEngine(BatchEngine):
             return False
         if not r.out or r.max_tokens - len(r.out) < 3 or not self._drafts_allowed(r, cache)[0]:
             return False
+        if getattr(mtp, "single_forward", False):
+            return mtp.due(r)
         fsm = self._ensure_spec_fsm(r)
         st = fsm.state
         return st.phase.value != "paused" or len(r.out) >= st.pause_until
@@ -1377,50 +1400,70 @@ class HybridBatchEngine(BatchEngine):
     def _solo_model_draft(self, r, cache, plan=None) -> List[int]:
         """Run the neural draft head under ``plan`` (``DraftPlan``) and filter proposals via ``StepCosts``."""
         mtp = self.lm.mtp
-        fsm = self._ensure_spec_fsm(r)
-        costs = fsm.costs
-        least = costs.min_p_more
-        min_cum = getattr(self.lm, "draft_min_cum", None)
-        tail = cache[len(cache) - getattr(mtp, "cache_entries", len(mtp.layers)):]
-        is_markov = hasattr(mtp, "markov_head")
-        if is_markov:
-            if min_cum is not None:
-                got = mtp.draft(r.out[-1], tail, min_p1=least, min_cum=costs.min_cum)
-            else:
-                got = mtp.draft(r.out[-1], tail, per_step_min_p=least)
-            if got is None:
-                return []
-            mx.eval(*got)
-            toks, probs = got[0].tolist(), got[1].tolist()
-            steps_run = sum(1 for p in probs if p > 0.0) or 1
-        else:
-            use_sub = True if plan is None else plan.use_subset
-            unroll = False if plan is None else plan.unroll
-            got = mtp.draft(
-                r.out[-1],
-                tail,
-                min_p1=least,
-                min_cum=costs.min_cum if min_cum is not None else None,
-                return_lists=True,
-                unroll=unroll,
-                use_subset=use_sub,
-            )
-            if got is None:
-                return []
-            toks, probs = got
-            steps_run = max(1, len(toks))
-        p0 = float(probs[0]) if probs else 0.0
-        r._last_md_meta = (steps_run, p0)
         eos = set(r.controller.eos_ids) or set(self.tokenizer.eos_token_ids)
-        if min_cum is not None:
-            filtered = list(costs.filter_proposals(tuple(toks), tuple(probs), probs_are_cumulative=not is_markov))
-        else:
-            p0_gate = min(least, costs.verify_p0)
+        if getattr(mtp, "single_forward", False):
+            # (ZAYA only: drafts from the canvas its last pass ran, drawn at the request's temperature; the logits
+            # they were drawn from are kept for the verification)
+            key = None
+            if getattr(r, "seed", None) is not None and getattr(self, "_solo_temp", 0.0):
+                key = row_key(r.seed, r.draws)
+                r.draws += 1
+            got = mtp.draft_for(r, cache, r.out[-1], getattr(self, "_solo_temp", 0.0), key)
+            if got is None:
+                return []
+            if getattr(self, "_solo_temp", 0.0):
+                r.draft_q = got[2]
+            toks, probs = (got[0], got[1]) if isinstance(got[0], list) else (got[0].tolist(), got[1].tolist())
+            least = getattr(self.lm, "draft_min_p", 0.7)
             filtered = []
-            for i, (tok, p) in enumerate(zip(toks, probs)):
-                if not (p > (p0_gate if i == 0 else least)):
+            for tok, p in zip(toks, probs):
+                if p <= least:
                     break
                 filtered.append(tok)
+        else:
+            fsm = self._ensure_spec_fsm(r)
+            costs = fsm.costs
+            least = costs.min_p_more
+            min_cum = getattr(self.lm, "draft_min_cum", None)
+            tail = cache[len(cache) - getattr(mtp, "cache_entries", len(mtp.layers)):]
+            is_markov = hasattr(mtp, "markov_head")
+            if is_markov:
+                if min_cum is not None:
+                    got = mtp.draft(r.out[-1], tail, min_p1=least, min_cum=costs.min_cum)
+                else:
+                    got = mtp.draft(r.out[-1], tail, per_step_min_p=least)
+                if got is None:
+                    return []
+                mx.eval(*got)
+                toks, probs = got[0].tolist(), got[1].tolist()
+                steps_run = sum(1 for p in probs if p > 0.0) or 1
+            else:
+                use_sub = True if plan is None else plan.use_subset
+                unroll = False if plan is None else plan.unroll
+                got = mtp.draft(
+                    r.out[-1],
+                    tail,
+                    min_p1=least,
+                    min_cum=costs.min_cum if min_cum is not None else None,
+                    return_lists=True,
+                    unroll=unroll,
+                    use_subset=use_sub,
+                )
+                if got is None:
+                    return []
+                toks, probs = got
+                steps_run = max(1, len(toks))
+            p0 = float(probs[0]) if probs else 0.0
+            r._last_md_meta = (steps_run, p0)
+            if min_cum is not None:
+                filtered = list(costs.filter_proposals(tuple(toks), tuple(probs), probs_are_cumulative=not is_markov))
+            else:
+                p0_gate = min(least, costs.verify_p0)
+                filtered = []
+                for i, (tok, p) in enumerate(zip(toks, probs)):
+                    if not (p > (p0_gate if i == 0 else least)):
+                        break
+                    filtered.append(tok)
         draft = []
         for tok in filtered:
             if tok in eos:
@@ -1560,6 +1603,11 @@ class HybridBatchEngine(BatchEngine):
         def draw(x):
             return int((mx.random.categorical(x) if k2 is None else mx.random.categorical(x, key=k2)).item())
 
+        if getattr(r, "draft_q", None) is not None and getattr(r, "draft_src", None) == "model":
+            # (ZAYA only: its drafts were drawn, not chosen, so each is kept by the two probabilities' ratio)
+            from . import zaya_fast
+
+            return zaya_fast.verify(lp, draft, r.draft_q, k1, k2)
         u = mx.random.uniform(shape=(k,)) if k1 is None else mx.random.uniform(shape=(k,), key=k1)
         keep = (u < p[mx.arange(k), mx.array(draft)]).tolist()
         out = []
@@ -1627,6 +1675,10 @@ class HybridBatchEngine(BatchEngine):
         constrained = isinstance(r.controller, LocalsController) or (
             _model_family(self.lm) in ("inkling2_loop", "qwen4_moe") and type(r.controller).__name__ == "WalkController"
         )
+        # (ZAYA only: its drafts come from a canvas of mask tokens a pass runs after its last certain token)
+        sf = getattr(self.lm, "mtp", None)
+        sf = sf if getattr(sf, "single_forward", False) else None
+        self._solo_temp = t_r
         if self.parks:
             for c in cache:
                 if isinstance(c, ArraysCache):
@@ -1635,12 +1687,26 @@ class HybridBatchEngine(BatchEngine):
             got = arrive(False)
             if got:
                 return got, x, g
+            if sf is not None:
+                sf.at(cache)  # (its costs grow with the cache)
+                object.__setattr__(self.lm, "draft_token_cost", sf.token())
             span = list(r.pend)
             draft = [] if span else self._solo_draft(r, cache)
-            if not span and not draft:
+            canvas = False
+            if sf is not None and self._model_drafts(r, cache):
+                if not span and not draft and sf.ready(r, cache):
+                    return [], x, g  # (its drafts were cut to none: a token a step for now)
+                # a new canvas where the held one is used up; none beside a prompt-lookup draft, which costs no canvas
+                canvas = (not draft or r.draft_src == "model") and sf.wants(r, cache, 1 + len(span) + len(draft))
+            if not span and not draft and not canvas:
                 return [], x, g
             r.pend = []
             toks = [x] + span + draft
+            if canvas:
+                sf.before(r, cache, len(span))
+                object.__setattr__(self.lm, "draft_model_cost", sf.cost(True))
+            elif sf is not None:
+                object.__setattr__(self.lm, "draft_model_cost", sf.cost(False))
             for c in cache:
                 if isinstance(c, ArraysCache):
                     c.want_states = bool(draft)
@@ -1719,14 +1785,18 @@ class HybridBatchEngine(BatchEngine):
                         c.token_states = c.token_conv = None
                 r.fed.extend(draft[:kept])
                 if getattr(r, "draft_src", None) == "model":
-                    self._model_draft_seen(r, len(draft), kept)
+                    if sf is not None:  # (ZAYA only: its own count of what its drafts gain)
+                        sf.seen(r, len(draft), kept, canvas)
+                    else:
+                        self._model_draft_seen(r, len(draft), kept)
                 else:
                     from .spec.policy import LookupRecord
 
                     r.solo_acc = (getattr(r, "solo_acc", None) or []) + [kept]
                     r.solo_tried = (getattr(r, "solo_tried", None) or []) + [len(draft)]
-                    self._ensure_spec_fsm(r).dispatch(LookupRecord(len(draft), kept))
-                if self._inkling() or _model_family(self.lm) == "qwen4_moe":  # (draft stats: locals.drafts)
+                    if sf is None:
+                        self._ensure_spec_fsm(r).dispatch(LookupRecord(len(draft), kept))
+                if self._inkling() or _model_family(self.lm) == "qwen4_moe" or sf is not None:  # (draft stats: locals.drafts)
                     r.drafted = (getattr(r, "drafted", None) or (0, 0, 0))  # (tokens kept, tokens drafted, draft passes)
                     r.drafted = (r.drafted[0] + kept, r.drafted[1] + len(draft), r.drafted[2] + 1)
                     if getattr(r, "draft_src", None) == "model":  # (of those, the draft model's)
@@ -1741,6 +1811,10 @@ class HybridBatchEngine(BatchEngine):
                         r.solo_resume = len(r.out) + min(32, 1 << (r.solo_miss - 1))
             self.tokens_out += len(r.out) - n0
             self._after_commit(r, n0, dead)
+            if canvas:
+                sf.drop() if id(r) in dead else sf.after(r)
+                if not draft:
+                    sf.primed(r)
             if id(r) in dead:
                 return [], None, None
             if nxt is None:
@@ -2536,6 +2610,12 @@ class HybridBatchEngine(BatchEngine):
                                 break
                             if kind == "reply":
                                 self._keep_reply(r, cp, c0)
+                            elif ink and _outgrows(lru, c0):
+                                # (Inkling 2 only) a state larger than the whole prompt cache: its copy went out of
+                                # the cache as it went in, with every entry before it, and the request, its keys and
+                                # values meanwhile shared with the copy, wrote them anew at its next chunk. The SSD
+                                # keeps such a prefix, below.
+                                pass
                             elif self._room_for_copy(lru, len(r.prompt)):
                                 lru.insert_cache(lru_key, list(r.prompt[:cp]), copy.deepcopy(c0),
                                                  cache_type="user" if kind == "shared" else kind)

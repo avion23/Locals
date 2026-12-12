@@ -635,8 +635,27 @@ def check_model(model: str) -> None:
     """Exit with what to do if ``model`` cannot run here: a GGUF model, too big for this Mac, or a name that
     is neither a folder nor a model on Hugging Face (a typo). Nothing is downloaded; offline, a model not
     downloaded yet passes (its download says what is wrong)."""
-    from .defaults import cached_snapshot, gguf_hint, hf_repo, ollama_hint, too_big
+    from .defaults import cached_snapshot, flash_ready, flash_refused, gguf_hint, hf_repo, is_flash_build, ollama_hint, too_big
 
+    if is_flash_build(model) and not flash_ready(model):  # Qwen3.8-Flash-Next's build, not made yet: fetch_model makes it
+        why = flash_refused(model)
+        if why:
+            sys.exit(f"locals: {why}")
+        return
+    from .defaults import is_zaya_build, zaya_ready
+
+    if is_zaya_build(model) and not zaya_ready(model):  # ZAYA1.5-8B-Diffusion's build, not made yet: fetch_model makes it
+        why = zaya_refused()
+        if why:
+            sys.exit(f"locals: {why}")
+        return
+    from .defaults import INKLING_BASE_GB, inkling_base_ready, is_inkling_base_build
+
+    if is_inkling_base_build(model) and not inkling_base_ready(model):  # Inkling 2 Mini Base's build, not made yet
+        why = too_big(model, weights=INKLING_BASE_GB)  # (before a 19.5 GB download that could not run)
+        if why:
+            sys.exit(f"locals: {why}")
+        return
     remembered = _load_saved().get("model") == model
     hint = (f" ({model} is the model locals remembered from an earlier command; choose one with --model, e.g. "
             f"--model qwen)") if remembered else ""
@@ -670,6 +689,18 @@ def check_model(model: str) -> None:
 def fetch_model(model: str) -> None:
     """Download the model (first run only), with progress, before the server needs it."""
     check_model(model)
+    from .defaults import flash_ready, is_flash_build
+
+    if is_flash_build(model) and not flash_ready(model):
+        return make_flash(model)
+    from .defaults import is_zaya_build, zaya_ready
+
+    if is_zaya_build(model) and not zaya_ready(model):
+        return make_zaya(model)
+    from .defaults import inkling_base_ready, is_inkling_base_build
+
+    if is_inkling_base_build(model) and not inkling_base_ready(model):
+        return make_inkling_base(model)
     if Path(model).expanduser().exists():
         return
     from huggingface_hub import snapshot_download
@@ -688,6 +719,76 @@ def fetch_model(model: str) -> None:
         from .server import _load_error
 
         sys.exit(f"locals: {_load_error(model, e) or f'could not download {model}: {e}'}")
+
+
+def zaya_refused() -> "str | None":
+    """Why ZAYA1.5-8B-Diffusion's build is not made on this Mac (its GPU cannot hold it), or None."""
+    from .defaults import HEADROOM_GB, ZAYA_GB, gpu_limit_gb, short_name, DEFAULT_MODEL
+
+    limit = gpu_limit_gb()
+    if limit and ZAYA_GB + HEADROOM_GB > limit and not os.environ.get("LOCALS_IGNORE_MEMORY"):
+        return (f"ZAYA1.5-8B-Diffusion's build is {ZAYA_GB:.1f} GB of weights and this Mac's GPU can use {limit:.1f} GB: "
+                f"--model {short_name(DEFAULT_MODEL)} fits.")
+    return None
+
+
+def make_zaya(model: str) -> None:
+    """ZAYA1.5-8B-Diffusion's build in its folder, made from Zyphra's release by the converter in a process of its
+    own (first use; a stopped run goes on where it stopped)."""
+    from .defaults import ZAYA_RELEASE
+
+    out = Path(model).expanduser()
+    print(f"making ZAYA1.5-8B-Diffusion's build in {out} from {ZAYA_RELEASE} (first run only): a 19 GB download, a file "
+          f"at a time, each converted and removed; the build is 5.9 GB. Stopping it and running the command again goes "
+          f"on where it stopped.", flush=True)
+    try:
+        code = subprocess.run([sys.executable, "-m", "locals.convert_zaya", "--out", str(out)]).returncode
+    except KeyboardInterrupt:
+        sys.exit("\nstopped the conversion; run the command again to go on where it stopped")
+    if code:
+        sys.exit(f"locals: ZAYA1.5-8B-Diffusion's build was not made (python -m locals.convert_zaya --out {out} runs "
+                 f"the same and shows why)")
+
+
+def make_inkling_base(model: str) -> None:
+    """Inkling 2 Mini Base's build in its folder, made from Thinking Machines' release by the converter in a process
+    of its own (first use). The converter refuses to start without the disk for it, and says what ``--link`` saves."""
+    from .defaults import INKLING_BASE_RELEASE
+
+    out = Path(model).expanduser()
+    cmd = [sys.executable, "-m", "locals.convert_inkling", "--repo", INKLING_BASE_RELEASE, "--out", str(out)]
+    print(f"making Inkling 2 Mini Base's build in {out} from {INKLING_BASE_RELEASE} (first run only): a 19.5 GB "
+          f"download to {out.parent / 'Inkling-2-Mini-Base'}, which can be deleted afterwards; the build is 15.6 GB. A "
+          f"stopped download goes on where it stopped.", flush=True)
+    try:
+        code = subprocess.run(cmd).returncode
+    except KeyboardInterrupt:
+        sys.exit("\nstopped the conversion; run the command again to go on where it stopped")
+    if code:
+        sys.exit(f"locals: Inkling 2 Mini Base's build was not made ({' '.join(cmd[1:])} runs the same and shows why; "
+                 f"with --link it keeps the release and takes 4.1 GB beside it instead of 15.6)")
+
+
+def make_flash(model: str) -> None:
+    """Qwen3.8-Flash-Next's build in its folder, made from Alibaba's release by the converter in a process of its own
+    (first use on a Mac that holds the model; a stopped run goes on where it stopped). The converter says what it
+    takes and refuses to start without the disk for it."""
+    from .defaults import FLASH_RELEASE, flash_bits
+
+    out, bits = Path(model).expanduser(), flash_bits(model)
+    cmd = [sys.executable, "-m", "locals.convert_qwen38", "--out", str(out)]
+    if bits:
+        cmd += ["--expert-bits", str(bits[0]), "--bits", str(bits[1])]
+    print(f"making Qwen3.8-Flash-Next's build in {out} from {FLASH_RELEASE} (first run only): a 185.5 GB download, a "
+          f"file at a time, each converted and removed. This takes as long as the download; stopping it and running "
+          f"the command again goes on where it stopped.", flush=True)
+    try:
+        code = subprocess.run(cmd).returncode
+    except KeyboardInterrupt:
+        sys.exit("\nstopped the conversion; run the command again to go on where it stopped")
+    if code:
+        sys.exit(f"locals: Qwen3.8-Flash-Next's build was not made (python -m locals.convert_qwen38 --out {out} runs "
+                 f"the conversion alone and says why); --model qwen3.8-27b is the Qwen 3.8 that needs no conversion")
 
 
 # --- the server ---------------------------------------------------------------------------------
@@ -2529,6 +2630,8 @@ def _main(argv=None):
     p.add_argument("--race", type=int, default=2, help="whole-task agents racing the parts, each in its own copy (default 2; 0: none)")
     p.add_argument("--head", type=float, default=0, help="seconds the whole-task agents run alone before the parts start (default 0: at once)")
     p.add_argument("--versions", type=int, default=3, help="agents per code part, each in its own copy (tests get two more, repairs one more; six agents at once at most); the check picks (default 3)")
+    p.add_argument("--at-once", dest="at_once", type=int, default=6,
+                   help="agents working at once at most, the whole-task ones included (default 6; fewer where each agent more slows the others much, a large model on one GPU)")
     p.add_argument("--engine", choices=list(PROVIDERS), default="locals", help="locals (ours) or mlx (stock mlx-lm, to compare)")
     p.add_argument("--report", default=None, help="write the run's report (JSON) here")
     add_server_opts(p)

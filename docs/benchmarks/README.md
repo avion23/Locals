@@ -733,6 +733,63 @@ A 96k-token prompt is refused at once: 64,512 tokens fit beside the weights on a
 second after the first token, the build without it in brackets): a file written through a tool 70.9 (73.7), a new
 file through a tool 60.6 (57.2), prose 34.7 (35.1). What the adapter does to the answers was not measured here.
 
+**Inkling 2 Mini Base** (`thinkingmachines/Inkling-2-Mini-Base`, the checkpoint before post-training; `--model
+inkling-base`, a build of 15.6 GB without a draft model, here one that links the release's file). The same Mac in
+December 2026: macOS 15.7, MLX 0.32.4, mlx-lm 0.32.2, the GPU's memory limit at 20,480 MB. Through the server's
+`/v1/completions`, each request a different prompt of 300 to 590 tokens of this repository's documentation and 256
+tokens at temperature 0; tokens per second while all the requests write (from the last one's first token to the
+first one's end):
+
+| Requests at once | mlx-lm's generator, the same build | Locals |
+|---|---|---|
+| 1 | 16.4 | 34.8 |
+| 2 | 30.9 | 57.0 |
+| 4 | 49.3 | 81.5 |
+| 8 | not run (with 4, the Mac had 9% of its memory free) | 94.4 |
+
+Counted from the first token of all, which takes in the time the later requests' prompts are read (on Locals the
+rows that write wait meanwhile): 50, 69 to 74 and 60 to 66 for Locals's 2, 4 and 8, and 28 and 42 for mlx-lm's 2
+and 4. Locals's 4 and 8 in the table were run with `--cache-gb 0.25` (the Mac's free memory: 9% at its lowest).
+
+| A text prompt | mlx-lm, nothing kept | Locals, nothing kept | Locals, the same prompt again | Locals, the same start and another ending |
+|---|---|---|---|---|
+| 2,446 tokens | 9.0 to 9.3 s (263 to 273 tokens/s), every time | 7.8 to 8.2 s (300 to 315 tokens/s) | 0.08 s | 0.15 s |
+| 7,561 tokens | | 25.5 s (296 tokens/s) | 5.3 s | 5.3 s |
+
+Before a text prompt kept its prefixes, Locals read it whole every time too (7.8 s).
+
+Longer texts were read with less held at once, a setting made for the measurement and not one Locals ships: prompts
+in chunks of 256 tokens where the model's own are 512, MLX's pool of freed buffers at 256 MB, and `--cache-gb 0.25`.
+Nothing kept, to the first token: 2,446 tokens at 271 tokens/s, 13,808 at 250 (the reply then written at 26
+tokens/s) and 17,466 at 242 (30 tokens/s), the Mac's free memory 11% and 8% at its lowest in the last two. A
+30,000-token prompt was not read to its end: in three tries, with the server's own settings and with these, with the
+SSD's copies and without, the Mac's free memory fell to 7% and the run was stopped. Inkling 2 Mini's rows above
+(32k, November) are the same code on the other weights.
+
+**Against Inkling 2 Mini, asked as a base model is** (the two builds of the same converter, one loaded at a time,
+the same Mac; in short). How well each predicts a text: the mean loss of 668 tokens after 32 of context, in nats a
+token, one sample of each kind, from this repository's files and a manual page:
+
+| The text | Inkling 2 Mini Base | Inkling 2 Mini |
+|---|---|---|
+| Documentation (prose) | 2.305 | 2.383 |
+| Python code | 1.123 | 1.152 |
+| A changelog | 2.217 | 2.378 |
+| JSON (recorded requests) | 0.431 | 0.442 |
+| A manual page (rsync) | 1.209 | 1.245 |
+| A conversation written in Inkling 2 Mini's chat format | 2.365 | 2.331 |
+
+The base model predicts plain text a little better, by 2.5 to 6.7% of the loss on each of the five, and the post-trained
+one the text in its own chat format. That is where the base model is the better of the two: as a model of text
+(scoring a text, continuing a document), and it holds 0.64 GB less, having no draft model. It was not better at
+anything else tried. Patterns shown by example in raw text (capitals, antonyms, English to French, past tenses, and
+a made-up rule; six examples, eight questions each): 40 of 40 right on both, the right answer's probability 0.92 to
+0.99 on both. Greedy continuations of a story's opening, a function's signature and a forum post's subject line, 48
+tokens each: both wrote on in the text's own form with no chat marker, and the function's 48 tokens were the same on
+both. Inkling 2 Mini continues raw text too, and it alone has chat, tools and the draft model. Not tested: sampled
+text and its variety, long texts, other languages, and what the model card says of the base model's lack of
+post-training.
+
 ## 14. Alibaba's Qwen4-35B-A3B (M4 Pro, 24 GB)
 
 Qwen4-35B-A3B (`Qwen/Qwen4-35B-A3B`: 35B, 3B read a token, text only here) in Locals's build
@@ -774,6 +831,129 @@ and 4 GB of other apps open.
 
 **Memory**: 17.5 GB of the Mac's 24 for the weights. With 4 GB of other apps open, 13% of memory was free after
 loading, 9% after 200 tokens of code and 7% after a request with tools; nothing more was written to swap.
+
+## 15. Alibaba's Qwen3.8-Flash-Next (a stand-in, on an M4 Pro)
+
+**Nothing here is the whole model or a Mac that holds it.** The model needs 73 GB of memory; these are a stand-in
+with its real shapes, random weights and 32 experts a layer where it has 512 (`locals/qwen38_standin.py`), on the M4
+Pro with 24 GB, made and measured with `python -m locals.qwen38_check`. A token's step does the model's work and
+reads its bytes (the 10 experts a layer a token picks); a prompt reads fewer experts than the model's would, so a
+stand-in of 4 layers with all 512 experts of the real size gave the prompt's speed below (2,880 tokens/s for its 4
+layers in passes of 1,024; 3,000 in passes of 2,048 or 4,096, so the pass's length is not what bounds it).
+
+| | Stand-in, M4 Pro |
+|---|---|
+| A token's step, one request, no drafts | 26.6 ms (37.5 tokens/s) |
+| A pass of 2 / 3 / 4 / 8 tokens (the drafting head reading along) | 38.0 / 50.4 / 61.1 / 107.5 ms |
+| A pass of 2 / 3 / 4 / 5 tokens without the head | 37.0 / 47.1 / 57.3 / 68.5 ms |
+| A draft of the head's | 3.8 ms |
+| A prompt of 1,024 tokens, 32 experts a layer (best case) | 315 tokens/s |
+| The same with all 512 experts a layer (4 layers measured, for 48) | about 240 tokens/s |
+| Of a step, the CPU making its operations / handing them over | 3.4 / 8.0 ms |
+
+With the experts at 8 bits the step is 30.8 ms and a pass of 2 / 3 / 4 / 8 tokens 43.9 / 57.8 / 67.9 / 116.4; with
+every large layer at 8 bits (the default build on a Mac of 256 GB or more), 36.5 ms and 49.4 / 61.4 / 70.9 / 118.0,
+so the widths are a third apart for one token and a tenth for eight. At 6,000 tokens of context a
+step is 27.8 ms (4-bit). Through the server, four requests at once wrote 128 tokens in 2.6 s, and a 4,170-token
+system prompt took 13.4 s to read and 0.7 s the next time, from the prompt cache. A 32,263-token prompt was read in
+129 s (250 tokens/s, where a short one reads at 315), its next question took 2.0 s with 32,250 tokens from the cache,
+and the Mac's free memory did not go under 32%.
+
+Leaving a part out of a step of 25.6 ms (no drafting head): the experts 10.5 ms, the gated delta layers 6.4, the
+hyper-connections' gates 3.5, the output layer 2.8, attention 2.0. Before the kernels for this model's sizes three
+parts of a layer fell back to MLX's own operations: 28.3 ms a step, and 60.5 for a pass of four tokens (58.6 now).
+
+**A faster GPU, measured the only way this Mac can.** The same layers with less work in each (so the same 2,100
+operations a step): a third of the work, 11.9 to 12.9 ms a step (16.3 to 17.7 before the kernels and the replayed
+step); almost none, 9.4 to 10.2 ms. So about 10 ms of a step here is fixed (Python 2 to 3 ms after `mx.compile`, 5
+before; MLX launching the operations 6 to 7), and a GPU three times as fast as the M4 Pro's would bring a step of the
+real model to roughly 12 to 14 ms on this Mac's CPU, not to 9. An M3 Ultra's cores are slower than an M4 Pro's, so
+the fixed part is larger there. A token more in a pass is not free there either: with a third of the work a pass of
+2 / 3 / 4 tokens is 17.5 / 21.5 / 24.2 ms beside a step of 12.6 (each row's experts are its own arithmetic), so the
+head's drafts should be worth about what they are on the M4 Pro (code and JSON 15 to 30% for Qwen4-35B-A3B), not
+more. A pass's own fixed cost was cut on the way: the indexer's key of a group that ends in a pass, 50 operations a
+layer, is one kernel (a pass of 4 made 3,505 operations and makes 2,593; with almost no work it took 1.5 steps and
+takes 1.15; on the full-size stand-in 61.6 ms became 57.3 without the head).
+
+**On three of the release's own files** (7 December 2026, the M4 Pro; files 2, 3 and 5 of 131, which hold one whole
+decoder layer between them: layer 0's experts half and layer 1's gated delta half). Downloaded at 40 s a file with
+each sha256 checked; converted in 10 s for the three (4.4 GB), so the release's 131 files are about ten minutes of
+converting and the rest is the download. The layer's modules with the build's weights beside the same modules with
+the release's (experts decoded from their 8-bit floats, the rest bfloat16), in float32 on the same random inputs:
+
+| Bits | Gated delta layer's output differs by | Experts' output | Experts' weights |
+|---|---|---|---|
+| 8 | 1.6% | 6.1% (the router picks another expert for 2.8% of a token's ten) | 0.8% |
+| 4 | 20.4% | 15.4% | 9.7% |
+| 3 (experts) | | 30.0% | |
+
+Locals' kernels on that layer in bfloat16 are within 3% of the build's own modules in what the layer adds to the
+streams, where the modules in bfloat16 are 4% from themselves in float32. Random inputs are a quantized weight's
+hardest case and say nothing of the text: Qwen4-35B-A3B's build is 3 and 4 bits and writes right answers.
+
+**A guess for a 512 GB M3 Ultra, not a measurement**: for the 4-bit build 60 to 85 tokens/s for one request without
+drafts, somewhat more on code with them, and several requests at once well above that in total; prompts read at
+perhaps 600 to 700 tokens/s (the GPU's own work, three times the 240 here). The 8-bit build, the default there,
+does a third more GPU work a token and the same fixed work, so perhaps a tenth to a sixth fewer tokens a second:
+`python -m locals.qwen38_check` at both widths measures it in minutes, before any download. What others have published for this model on an M3 Ultra
+(not measured here, other builds and prompts): llama.cpp about 26 tokens/s, oMLX 58 with its drafter.
+
+Qwen4-35B-A3B on its real weights, with and without the replayed step, alternated: the same greedy text, 14.4 to
+14.8 ms a step either way (another process had a core busy).
+
+## 16. Zyphra's ZAYA1.5-8B-Diffusion (M4 Pro, 24 GB)
+
+ZAYA1.5-8B-Diffusion (`Zyphra/ZAYA1.5-8B-Diffusion`: 8.8B, 1.3B read a token, and draft heads of 0.67B) in
+Locals's build (`python -m locals.convert_zaya`: 5.9 GB of weights) on a MacBook Pro with an M4 Pro and 24 GB,
+December 2026, thinking off. Stock MLX is the same build through mlx-lm's generator and the model's plain modules
+(`models/zaya.py` without `zaya_fast.py`; no mlx-lm release has the model). How each part works:
+[Runtime and kernels](../runtime/README.md#zaya15-8b-diffusion-modelszayapy-zaya_fastpy).
+
+**Requests at once** (through the server, each request writing up to 128 tokens at temperature 0; tokens per second
+all requests write together; the first question's reply is 51 tokens of prose, the others' 128):
+
+| Requests at once | Stock MLX | Locals |
+|---|---|---|
+| 1 | 28.8 | 112.9 (123.7 with `LOCALS_ZAYA_DRAFT=0`) |
+| 2 | 36.9 | 146.2 |
+| 4 | 82.9 | 248.7 |
+| 8 | 167.6 | 340.5 |
+
+The Mac had 48% of its memory free with eight at once (7.5 GB at the peak in the process).
+
+**A request alone, by what it writes** (in the process, 200 tokens, tokens per second after the prompt):
+
+| | Plain modules, a token a step | Kernels, a token a step | Kernels and the model's own drafts |
+|---|---|---|---|
+| Code, greedy | 22 | 124.9 | 147.9 |
+| JSON, greedy | | 131.6 | 178.4 |
+| Prose, greedy | | 122.2 | 117.9 |
+| A worked equation, greedy | | 130.9 | 121.2 |
+| A sentence copied five times, greedy (prompt-lookup drafts) | | 319.4 | 296.8 |
+| Code, temperature 0.6 | | 120.7 | 147.5 |
+| JSON, temperature 0.6 | | 129.6 | 127.1 |
+| Prose, temperature 0.6 | | 119.2 | 114.2 |
+
+The release's decoding written plainly (a canvas every pass, plain modules) wrote the code reply at 59 tokens/s,
+5.4 tokens a pass. Where drafting loses, it is the passes tried before the request pauses them: a failed try costs
+about four and a half steps. Zyphra reports 2.1 times from drafting for one request on an NVIDIA B200, where it
+says a pass of 24 rows costs one and a half steps (both published, not measured here); on this Mac such a pass
+costs five, because each row reads its own expert (7 MB a layer) and memory traffic is what a step waits for.
+
+**A pass** (the 40 layers, without the output layer): one token 6.3 ms in kernels (32 ms through the modules), 8
+tokens 14.7, one token and a canvas 27, 8 tokens and a canvas 34 (61 through the modules); the output layer 2.4 ms
+for one row and 4.9 for eight; the draft head 4.5 ms for 7 rows and the Markov head 0.44 a draft. Of a one-token pass the experts are 1.9 ms, the projections 0.9,
+the convolution 0.9, the router 1.2 and the two residual norms 1.3 when each is timed alone.
+
+**Prompts and long contexts**: prompts are read at 980 tokens/s (5,000 tokens) and 790 (20,000). A fact placed in
+860, 5,060 and 20,060 tokens was found. A one-token pass is 7.6 ms at 4,000 cached tokens and 9.8 at 20,000; a
+150-token reply after 20,068 tokens was written at 79 tokens/s (34 before a pass waited for the one before it and
+attended 8 rows at a time).
+
+**Greedy text against the plain modules** (200 tokens, drafting on): the same for 41 tokens of code, 42 of prose,
+155 of JSON, 35 of the equation and all 83 of the copied sentence; at each first difference the modules' logits for
+the two tokens were equal or one bfloat16 step apart (32.0 and 32.25; 19.625 and 19.75; 35.25 and 35.25; 48.5 and
+48.25). The release's own code rounds logits to bfloat16 too.
 
 ## How the measurements were made
 

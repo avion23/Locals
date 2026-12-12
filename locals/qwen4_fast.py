@@ -206,6 +206,44 @@ _UPMIX = """
     }
 """
 
+# ``_UPMIX`` for a rank whose groups of 64 do not split a stream's lanes evenly (Qwen3.8-Flash-Next's 320: 5 groups,
+# 8 lanes): a stream's lanes share its row's words, 16 a group, in runs of WPL, each word by its own group's scale.
+_UPMIX_ANY = """
+    constexpr int NG = RANK / 64, LPS = 32 / N, WPS = NG * 16, WPL = (WPS + LPS - 1) / LPS;
+    const uint lane = thread_index_in_simdgroup;
+    const uint d = thread_position_in_grid.x / 32;
+    const uint s = lane / LPS, h = lane % LPS;
+    const size_t r = size_t(s) * D + d;
+    const device uint32_t* wp = w + r * WPS;
+    float part[M];
+    for (int m = 0; m < M; m++) part[m] = 0.0f;
+    for (int k = 0; k < WPL; k++) {
+        const uint wi = h * WPL + k;
+        if (wi >= WPS) break;
+        const uint word = wp[wi];
+        const float w0 = float(word & 0xffu), w1 = float((word >> 8) & 0xffu), w2 = float((word >> 16) & 0xffu), w3 = float(word >> 24);
+        const float sc = float(scales[r * NG + wi / 16]), bi = float(biases[r * NG + wi / 16]);
+        for (int m = 0; m < M; m++) {
+            const device T* a = act + size_t(m) * RANK + wi * 4;
+            const float x0 = float(a[0]), x1 = float(a[1]), x2 = float(a[2]), x3 = float(a[3]);
+            part[m] += sc * (w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3) + bi * ((x0 + x1) + (x2 + x3));
+        }
+    }
+    for (int m = 0; m < M; m++) {
+        float sum = 0.0f;
+        for (uint t = 0; t < N; t++) {
+            const float up = float(T(simd_sum(s == t ? part[m] : 0.0f)));
+            sum += float(T(1.0f / (1.0f + metal::precise::exp(-up)))) * float(normed[(size_t(m) * N + t) * D + d]);
+        }
+        if (lane == 0) out[size_t(m) * D + d] = T(sum / float(N));
+    }
+"""
+
+COMPILE = os.environ.get("LOCALS_QWEN4_COMPILE", "1") != "0"  # FusedLayer._replayed
+# FusedMoe.into: the shared expert as a slot of the experts' kernels. Off unless asked for: 240 fewer operations a step
+# (1,845 for 2,085), which was 0.5 ms of a step with almost no work a layer, nothing with a third of Qwen3.8-Flash-Next's,
+# and 0.2 ms more with all of it (an M4 Pro: the slot's arithmetic for the two products').
+SHARED_SLOT = os.environ.get("LOCALS_QWEN4_SHARED_SLOT", "0") == "1"
 FEW_ROWS = 16  # rows whose low-rank gate is ``_DOWN`` and ``_UPMIX`` (more, a prompt: MLX's products, read once for all rows)
 
 _ACT = """
@@ -236,14 +274,14 @@ _PUT = """
 # top K of the softmax over all, renormalized), the shared expert's gate (a row's last logit), then the slots in
 # expert order (within an expert, by slot) for the expert kernels.
 _ROUTE = """
-    constexpr int PER = E / 32, S = NR * K, W = E + 1;
+    constexpr int PER = E / 32, KK = K + SH, S = NR * KK, W = E + 1;
     const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     const uint tid = thread_position_in_threadgroup.x;
-    threadgroup uint pick_e[NR > 1 || K > 32 ? S : 1];
-    threadgroup float pick_p[NR > 1 || K > 32 ? S : 1];
+    threadgroup uint pick_e[(NR > 1 || K > 32 || SH) ? S : 1];
+    threadgroup float pick_p[(NR > 1 || K > 32 || SH) ? S : 1];
     uint my_e = 0;
     float my_p = 0.0f, v0 = 0.0f;
-    if (NR == 1 || sg < NR) {
+    if (sg < NR) {
         float lg[PER];
         uint taken = 0;
         for (int i = 0; i < PER; i++) lg[i] = float(logits[sg * W + lane + 32 * i]);
@@ -257,15 +295,16 @@ _ROUTE = """
             const float mv = simd_max(bv);
             const uint mi = min(simd_min(bv == mv ? bi : uint(E)), uint(E - 1));
             if (mi % 32 == lane) taken |= 1u << (mi / 32);
-            if constexpr (NR == 1 && K <= 32) {
+            if constexpr (NR == 1 && K <= 32 && !SH) {
                 if (k == 0) v0 = mv;
                 if (int(lane) == k) { my_e = mi; my_p = metal::exp(mv - v0); }
             } else if (lane == 0) {
-                pick_e[sg * K + k] = mi; pick_p[sg * K + k] = mv;
+                pick_e[sg * KK + k] = mi; pick_p[sg * KK + k] = mv;
             }
         }
+        if (SH && lane == 0) pick_e[sg * KK + K] = E;  // the shared expert: a slot more, after the routed ones
     }
-    if constexpr (NR == 1 && K <= 32) {
+    if constexpr (NR == 1 && K <= 32 && !SH) {
         const float z = simd_sum(int(lane) < K ? my_p : 0.0f);
         if (int(lane) < K) {
             inds[lane] = my_e;
@@ -282,14 +321,15 @@ _ROUTE = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg < NR && lane == 0) {
-        const float p0 = pick_p[sg * K];
+        const float p0 = pick_p[sg * KK];
         float z = 0.0f;
-        for (int k = 0; k < K; k++) z += metal::exp(pick_p[sg * K + k] - p0);
+        for (int k = 0; k < K; k++) z += metal::exp(pick_p[sg * KK + k] - p0);
         for (int k = 0; k < K; k++) {
-            inds[sg * K + k] = pick_e[sg * K + k];
-            weights[sg * K + k] = metal::exp(pick_p[sg * K + k] - p0) / z;
+            inds[sg * KK + k] = pick_e[sg * KK + k];
+            weights[sg * KK + k] = metal::exp(pick_p[sg * KK + k] - p0) / z;
         }
         gate[sg] = sigmoid_(float(logits[sg * W + E]));
+        if (SH) { inds[sg * KK + K] = E; weights[sg * KK + K] = gate[sg]; }
     }
     if (tid < S) {
         const uint e = pick_e[tid];
@@ -297,7 +337,7 @@ _ROUTE = """
         for (uint j = 0; j < S; j++) rnk += (pick_e[j] < e || (pick_e[j] == e && j < tid)) ? 1u : 0u;
         order[rnk] = tid;
     }
-    if constexpr (WANT_RUNS && (NR > 1 || K > 32)) {
+    if constexpr (WANT_RUNS && (NR > 1 || K > 32) && !SH) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         threadgroup uint sorted_e[NR > 1 || K > 32 ? S : 1];
         if (tid < S) sorted_e[tid] = pick_e[order[tid]];
@@ -319,7 +359,7 @@ _ROUTE = """
 
 # Vectorized float4 expert + shared residual stream injection, optionally fusing the next layer's hc_norm (NEXT_NORM).
 _FEED_NORM = """
-    constexpr int NS = TG / 32, P4 = (D / 4 + TG - 1) / TG;
+    constexpr int NS = TG / 32, P4 = (D / 4 + TG - 1) / TG, KK = K + SH;
     constexpr bool FULL = (P4 * 4 * TG == D);
     const uint t = thread_position_in_threadgroup.x, sr = threadgroup_position_in_grid.y;
     const uint row = sr / N, s = sr % N;
@@ -335,8 +375,14 @@ _FEED_NORM = """
         const int d = (int(t) + c * TG) * 4;
         if (FULL || d < D) {
             float4 acc = float4(0.0f);
-            for (int k = 0; k < K; k++) acc = fma(load_f4_<T>(ys + (size_t(row) * K + k) * D + d), weights[row * K + k], acc);
-            const float4 yv = round_f4_<T>(round_f4_<T>(acc) + round_f4_<T>(load_f4_<T>(shared + size_t(row) * D + d) * g_sh));
+            for (int k = 0; k < K; k++) acc = fma(load_f4_<T>(ys + (size_t(row) * KK + k) * D + d), weights[row * KK + k], acc);
+            float4 sh_v;
+            if constexpr (SH) {
+                sh_v = load_f4_<T>(ys + (size_t(row) * KK + K) * D + d) * float(T(weights[row * KK + K]));
+            } else {
+                sh_v = load_f4_<T>(shared + size_t(row) * D + d) * g_sh;
+            }
+            const float4 yv = round_f4_<T>(round_f4_<T>(acc) + round_f4_<T>(sh_v));
             const float4 nv = round_f4_<T>(load_f4_<T>(streams + sbase + d) + yv * w_inj);
             store_f4_<T>(out + sbase + d, nv);
             if constexpr (NEXT_NORM) { val[c] = nv; part[0] += dot(nv, nv); }
@@ -760,6 +806,40 @@ _GVALS = """
     for (int d = ROT + int(lane); d < IK; d += 32) dst[d] = T(pooled[d] * r * ikw[d]);
 """
 
+# The indexer's key of each group of R tokens that ends in a pass: the mean of the group's raw keys (those before the
+# pass are ``prev``'s, R - 1 a row), rounded, its RMS norm, rotary positions at the group's first token; zeros for a
+# token that ends no group. Rounded where the module rounds. A thread a number of a token's key: the module's 50
+# operations a layer whenever a group ends (every fourth step, every pass of four), one launch here.
+_GROUPKEY = """
+    constexpr int HALF = ROT / 2;
+    const uint d = thread_position_in_grid.x, j = thread_position_in_grid.y;
+    const uint b = j / L, l = j % L;
+    const int p = int(pos[j]);
+    if ((p + 1) % R != 0) { out[j * IK + d] = T(0.0f); return; }
+    const uint o = d < ROT ? (d < HALF ? d + HALF : d - HALF) : d;
+    float ss = 0.0f, own = 0.0f, other = 0.0f;
+    for (uint k = 0; k < IK; k++) {
+        float acc = 0.0f;
+        for (int t = 0; t < R; t++) {
+            const int at = int(l) - (R - 1) + t;
+            acc += at >= 0 ? float(raw[(b * L + at) * IK + k]) : float(prev[(b * (R - 1) + (R - 1 + at)) * IK + k]);
+        }
+        const float m = float(T(acc / float(R)));
+        ss += m * m;
+        if (k == d) own = m;
+        if (k == o) other = m;
+    }
+    const float r = metal::precise::rsqrt(ss / float(IK) + prm[0]);
+    float v = float(T(own * r * w[d]));
+    if (d < ROT) {
+        const float ov = float(T(other * r * w[o]));
+        const float ang = float(p - (R - 1)) * inv[d < HALF ? d : d - HALF];
+        const float cs = metal::precise::cos(ang), sn = metal::precise::sin(ang);
+        v = d < HALF ? v * cs - ov * sn : v * cs + ov * sn;
+    }
+    out[j * IK + d] = T(v);
+"""
+
 _GATE = """
     constexpr int W = QKVW;
     const uint i = thread_position_in_grid.x, row = thread_position_in_grid.y;
@@ -925,7 +1005,8 @@ class FusedGatedResidual:
                 inputs=[normed, down["weight"], down["scales"], down["biases"]],
                 template=[("T", T), ("N", n), ("D", D), ("RANK", r), ("NI", max(ni, 1)), ("M", M)], grid=((r + ni) * 32, 1, 1),
                 threadgroup=(32, 1, 1), output_shapes=[(M, r), (M, max(ni, 1))], output_dtypes=[T, T])
-            x = _kernel("upmix", ["act", "normed", "w", "scales", "biases"], ["out"], _UPMIX)(
+            x = _kernel(*(("upmix", ["act", "normed", "w", "scales", "biases"], ["out"], _UPMIX) if self._bytes == 1 else
+                          ("upmix_any", ["act", "normed", "w", "scales", "biases"], ["out"], _UPMIX_ANY)))(
                 inputs=[act, normed, up["weight"], up["scales"], up["biases"]],
                 template=[("T", T), ("N", n), ("D", D), ("RANK", r), ("M", M)], grid=(D * 32, 1, 1), threadgroup=(32, 1, 1),
                 output_shapes=[(M, D)], output_dtypes=[T])[0]
@@ -970,6 +1051,10 @@ def fuse_hyper(g) -> bool:
     g._bytes = (all(m.bits == 8 and m.group_size == 64 and getattr(m, "mode", "affine") == "affine" and "bias" not in m
                     for m in (g.down_inj, g.input_mix_weight_up)) and g._rank % 64 == 0 and (g.n * g.dims) % 64 == 0
                 and 32 % g.n == 0 and (32 // g.n) % (g._rank // 64) == 0 and 16 % (32 // g.n // (g._rank // 64)) == 0)
+    if not g._bytes and (all(m.bits == 8 and m.group_size == 64 and getattr(m, "mode", "affine") == "affine" and "bias" not in m
+                             for m in (g.down_inj, g.input_mix_weight_up))
+                         and g._rank % 64 == 0 and (g.n * g.dims) % 64 == 0 and 32 % g.n == 0):
+        g._bytes = 2  # (the kernels with ``_UPMIX_ANY``: a rank of 320, Qwen3.8-Flash-Next's)
     g.__class__ = type("FusedQwen4GatedResidual", (FusedGatedResidual, type(g)), {})
     return True
 
@@ -1159,6 +1244,33 @@ class FusedAttention:
             output_shapes=[(rows, H * DH)], output_dtypes=[T])[0]
         return product(self.o_proj, out.reshape(B, L, -1))
 
+    def _group_values(self, raw: mx.array, state, first) -> mx.array:
+        """The module's, in one kernel (``_GROUPKEY``) where a group ends in the pass."""
+        B, L, D = raw.shape
+        r = self.ratio
+        if L < r and all((f + i + 1) % r for f in first for i in range(L)):
+            return mx.zeros_like(raw)  # (no group ends here)
+        idx = 0
+        if state is not None and state.keys is not None:
+            idx = getattr(state, "_idx", None)
+            idx = int(state.offset) if idx is None else int(idx)
+        if getattr(self, "_ikw", None) is None or 0 < idx < r - 1:
+            return super()._group_values(raw, state, first)
+        prev = state.keys[:, 0, idx - (r - 1): idx] if idx else mx.zeros((B, r - 1, D), dtype=raw.dtype)
+        pos = mx.array([f + i for f in first for i in range(L)], dtype=mx.float32)
+        return _kernel("groupkey", ["raw", "prev", "pos", "w", "inv", "prm"], ["out"], _GROUPKEY)(
+            inputs=[raw, prev, pos, self._ikw, self._inv, self._ik_eps],
+            template=[("T", raw.dtype), ("IK", D), ("L", L), ("R", r), ("ROT", self.rope_dims)], grid=(D, B * L, 1),
+            threadgroup=(min(256, D), 1, 1), output_shapes=[(B, L, D)], output_dtypes=[raw.dtype])[0]
+
+    def _plain(self, first, pads, L: int, T: int):
+        """The module's; a pass of one text is every key before it and its own tokens' triangle, made of four
+        operations where the comparisons of positions took fifteen."""
+        if len(first) != 1 or L == 1 or any(pads) or T != first[0] + L:
+            return super()._plain(first, pads, L, T)
+        tri = mx.tril(mx.ones((L, L), dtype=mx.bool_))
+        return (mx.concatenate([mx.ones((L, T - L), dtype=mx.bool_), tri], axis=1) if T > L else tri)[None, None]
+
     def _picked(self, queries, qkv, cache, state, iq, meta, *, self_kv=None, last_g=None) -> mx.array:
         """Zero-copy indirect sparse GQA Flash-Decode + fused sigmoid gate for ``R`` query rows (1 <= R <= 16) past
         the budget: scores groups in ``_SCORE``, partitions top ``take`` group IDs, and reads ``cache.keys``/``values``
@@ -1268,7 +1380,8 @@ def fuse_attention(attn) -> bool:
     kernels = (mx.metal.is_available() and attn.head_dim % 32 == 0 and attn.rope_dims % 2 == 0
                and attn.rope_dims <= attn.head_dim and attn.q_norm.eps == attn.k_norm.eps
                and attn.q_norm.group == attn.head_dim == attn.k_norm.group and attn.indexer.dims <= 32 * attn.num_attention_heads
-               and attn.rope_dims <= attn.indexer.dims and attn.indexer.q_layernorm.eps == attn.q_norm.eps)
+               and attn.rope_dims <= attn.indexer.dims and attn.indexer.q_layernorm.eps == attn.q_norm.eps
+               and attn.indexer.k_layernorm.group == attn.indexer.dims)
     if kernels:
         attn._iw = mx.contiguous(attn.indexer.q_layernorm.weight.astype(mx.float32))
         attn._ikw = mx.contiguous(attn.indexer.k_layernorm.weight.astype(mx.float32))
@@ -1286,21 +1399,24 @@ class FusedProjections:
     _project = FusedAttention._project
 
 
-def route(logits: mx.array, k: int, want_runs: bool = False):
-    """A block's routing of rows of its fused router's ``logits`` (rows, E + 1): (experts (rows, k), their weights
-    (rows, k) float32, the slots in expert order, the shared expert's gate (rows,) float32[, run_p, run_end, n_uniq])."""
+def route(logits: mx.array, k: int, shared: bool = False, want_runs: bool = False):
+    """A block's routing of rows of its fused router's ``logits`` (rows, E + 1): (experts (rows, kk), their weights
+    (rows, kk) float32, the slots in expert order, the shared expert's gate (rows,) float32[, run_p, run_end, n_uniq]).
+    ``shared``: a row has a slot more, the shared expert's (index E, its weight the gate), last in expert order."""
     R, E = logits.shape[0], logits.shape[1] - 1
-    S = R * k
-    tg = 32 if (R == 1 and k <= 32) else min(1024, max(R * 32, ((S + 31) // 32) * 32))
-    runs = want_runs and (R > 1 or k > 32)
+    kk = k + int(shared)
+    S = R * kk
+    tg = 32 if (R == 1 and k <= 32 and not shared) else min(1024, max(R * 32, ((S + 31) // 32) * 32))
+    runs = want_runs and not shared and (R > 1 or k > 32)
     inds, weights, order, gate, run_p, run_end, n_uniq = _kernel(
         "route", ["logits"], ["inds", "weights", "order", "gate", "run_p", "run_end", "n_uniq"], _ROUTE)(
-        inputs=[logits], template=[("E", E), ("K", k), ("NR", R), ("WANT_RUNS", runs)], grid=(tg, 1, 1), threadgroup=(tg, 1, 1),
+        inputs=[logits], template=[("E", E), ("K", k), ("NR", R), ("SH", int(shared)), ("WANT_RUNS", runs)],
+        grid=(tg, 1, 1), threadgroup=(tg, 1, 1),
         output_shapes=[(S,), (S,), (S,), (R,), (S if runs else 1,), (S if runs else 1,), (1,)],
         output_dtypes=[mx.uint32, mx.float32, mx.uint32, mx.float32, mx.uint32, mx.uint32, mx.uint32])
     if runs:
-        return inds.reshape(R, k), weights.reshape(R, k), order, gate, run_p, run_end, n_uniq
-    return inds.reshape(R, k), weights.reshape(R, k), order, gate
+        return inds.reshape(R, kk), weights.reshape(R, kk), order, gate, run_p, run_end, n_uniq
+    return inds.reshape(R, kk), weights.reshape(R, kk), order, gate
 
 
 class FusedMoe:
@@ -1328,35 +1444,42 @@ class FusedMoe:
         gu = product(se.gate_up_proj, rows)
         return product(se.down_proj, swiglu(gu[..., : se.hidden], gu[..., se.hidden:]))
 
+    def fits(self, rows: mx.array) -> bool:
+        """Whether ``into`` takes ``rows`` (R, D): few rows of a 16-bit dtype, sizes the kernels split evenly."""
+        from .moe import experts_fit
+
+        sw, k, E, R = self.switch_mlp, self.top_k, self.num_experts, rows.shape[0]
+        return bool(self.norm_topk_prob and R <= ROUTE_ROWS and E % 32 == 0 and E <= 1024 and R * k <= 1024 and k <= E
+                    and experts_fit(rows, sw.gate_up_proj, sw.down_proj, wide=True))
+
     def into(self, x: mx.array, streams: mx.array, inj: mx.array, n: int, next_hc=None):
         """``streams`` (..., n * D) with the block's output for ``x`` (..., D) added to each by ``inj`` (rows, n), the
         weights before their sigmoid; with ``next_hc``, also computes ``next_hc.norm(out)`` in the same kernel."""
-        from .moe import experts_down, experts_fit, experts_up
+        from .moe import EXPERT_COMPACT_FROM, experts_compact_4bit, experts_down, experts_fit, experts_up, router as moe_router
 
         sw, D, k, E = self.switch_mlp, x.shape[-1], self.top_k, self.num_experts
         rows = x.reshape(-1, D)
         R = rows.shape[0]
-        if not (self.norm_topk_prob and R <= ROUTE_ROWS and E % 32 == 0 and E <= 1024 and R * k <= 1024 and k <= E
-                and experts_fit(rows, sw.gate_up_proj, sw.down_proj)):
+        if not self.fits(rows):
             return None
-        from .moe import EXPERT_COMPACT_FROM, experts_compact_4bit, router as moe_router
-
+        se, T = self.shared_expert, rows.dtype
+        slot = bool(getattr(self, "_slot", False)) and se.gate_up_proj["scales"].dtype == T and R * (k + 1) <= 1024
         r_logits = moe_router(rows, self.route_proj.weight) if (R == 1 and isinstance(self.route_proj, nn.Linear)) else self.route_proj(rows)
-        if R >= EXPERT_COMPACT_FROM and sw.gate_up_proj.bits == 4 and sw.down_proj.bits == 4:
+        if not slot and R >= EXPERT_COMPACT_FROM and sw.gate_up_proj.bits == 4 and sw.down_proj.bits == 4 and experts_fit(rows, sw.gate_up_proj, sw.down_proj):
             inds, weights, order, gate, run_p, run_end, n_uniq = route(r_logits, k, want_runs=True)
             ys = experts_compact_4bit(rows, inds, order, run_p, run_end, n_uniq, sw.gate_up_proj, sw.down_proj)
         else:
-            inds, weights, order, gate = route(r_logits, k)
-            ys = experts_down(experts_up(rows, inds, sw.gate_up_proj, order), inds, weights, sw.down_proj, order=order, raw=True)
-        T = rows.dtype
+            inds, weights, order, gate = route(r_logits, k, shared=slot)
+            h = experts_up(rows, inds, sw.gate_up_proj, order, extra=se.gate_up_proj if slot else None)
+            ys = experts_down(h, inds, weights, sw.down_proj, order=order, raw=True, extra=se.down_proj if slot else None)
         has_next = next_hc is not None
         tg = next_hc._tg if has_next else _tg(D)
         nw = next_hc._w if has_next else weights
         ne = next_hc._eps if has_next else weights
         out, next_normed = _kernel("feed_norm", ["ys", "weights", "gate", "shared", "streams", "inj", "next_w", "prm"],
                                    ["out", "next_normed"], _FEED_NORM)(
-            inputs=[ys, weights, gate, self._shared(rows), streams.reshape(R, n * D), inj, nw, ne],
-            template=[("T", T), ("N", n), ("D", D), ("K", k), ("TG", tg), ("NEXT_NORM", has_next)],
+            inputs=[ys, weights, gate, ys if slot else self._shared(rows), streams.reshape(R, n * D), inj, nw, ne],
+            template=[("T", T), ("N", n), ("D", D), ("K", k), ("SH", int(slot)), ("TG", tg), ("NEXT_NORM", has_next)],
             grid=(tg, n * R, 1), threadgroup=(tg, 1, 1),
             output_shapes=[(R, n * D), (R, n * D) if has_next else (1,)], output_dtypes=[T, T])
         return (out.reshape(streams.shape), next_normed) if has_next else out.reshape(streams.shape)
@@ -1390,6 +1513,11 @@ def fuse_moe(block) -> bool:
     se = block.shared_expert
     if isinstance(getattr(se, "gate_proj", None), nn.QuantizedLinear) and _fusable([se.gate_proj, se.up_proj]) and _swiglu_mlp(se):
         _fuse_mlp(se)
+        from .moe import shared_fits
+
+        gu = block.switch_mlp.gate_up_proj
+        block._slot = (SHARED_SLOT and block.num_experts < 1024 and isinstance(se.down_proj, nn.QuantizedLinear)
+                       and shared_fits(gu["scales"], gu, block.switch_mlp.down_proj, se.gate_up_proj, se.down_proj))
     mx.eval(block.parameters())  # a layer at a time: the separate gate and up freed before the next layer's copy
     mx.clear_cache()
     block.__class__ = type("FusedQwen4Moe", (FusedMoe, type(block)), {})
@@ -1481,6 +1609,10 @@ class FusedLayer:
             else:
                 streams = (streams.astype(mx.float32) + self.ple(streams, tokens, extra).astype(mx.float32)).astype(streams.dtype)
             normed = None
+        if COMPILE and streams.size // streams.shape[-1] <= FEW_ROWS:
+            out = self._replayed(streams, cache, extra, normed=normed, next_hc=next_hc)
+            if out is not None:
+                return out
         x, weights = a.read(normed, streams.shape[:-1]) if normed is not None else a(streams)
         normed_m, streams = m.norm(streams, (self.mixed(x, cache, extra), weights))
         x, weights = m.read(normed_m, streams.shape[:-1])
@@ -1499,6 +1631,101 @@ class FusedLayer:
                 return out
         return hc.put(streams, self.mlp(x), weights)
 
+    def _replayed(self, streams: mx.array, cache, extra, *, normed=None, next_hc=None):
+        """A few rows' step with the layer's operations replayed by MLX (``mx.compile``), not made again by Python: the
+        same kernels on the same weights, so the same numbers. A token's step is some 2,000 operations, and making
+        them took Python 5 ms of an M4 Pro, a fifth of Qwen3.8-Flash-Next's step there and, with what MLX takes to
+        launch them, most of a step on a Mac whose GPU is three times as fast. A gated delta layer is one function of
+        (streams, its two states); an attention layer's attention stays as it is (its caches grow) and the half after
+        it is one. None where the kernels do not take the rows (the caller's own path then)."""
+        a, m, mlp = self.attn_hyper_connection, self.mlp_hyper_connection, self.mlp
+        D, T = a.dims, streams.dtype
+        rows = streams.size // streams.shape[-1]
+        fns = self.__dict__.get("_fns")
+        if fns is None:
+            fns = {}
+            object.__setattr__(self, "_fns", fns)  # (not a module of the layer's: outside its parameters)
+        ok = fns.get((rows, T))
+        if ok is None:
+            ok = fns[(rows, T)] = bool(a._bytes and m._bytes and mlp.fits(mx.zeros((rows, D), dtype=T)))
+        if not ok:
+            return None
+        if not self.is_linear:
+            x, weights = a.read(normed, streams.shape[:-1]) if normed is not None else a(streams)
+            y = self.mixed(x, cache, extra)
+            if "feed" not in fns:
+                def feed(streams, y, weights):
+                    normed_m, moved = m.norm(streams, (y, weights))
+                    x, inj = m.read(normed_m, moved.shape[:-1])
+                    return mlp.into(x, moved, inj, m.n, next_hc=next_hc)
+
+                fns["feed"] = mx.compile(feed)
+                object.__setattr__(self, "_feed_nh", next_hc)
+                fn = fns["feed"]
+            elif next_hc is getattr(self, "_feed_nh", None):
+                fn = fns["feed"]
+            else:
+                extra_fns = self.__dict__.setdefault("_fns_fused", {})
+                k = ("feed", id(next_hc) if next_hc is not None else None)
+                fn = extra_fns.get(k)
+                if fn is None:
+                    def feed(streams, y, weights):
+                        normed_m, moved = m.norm(streams, (y, weights))
+                        x, inj = m.read(normed_m, moved.shape[:-1])
+                        return mlp.into(x, moved, inj, m.n, next_hc=next_hc)
+
+                    fn = extra_fns[k] = mx.compile(feed)
+            return fn(streams, y, weights)
+        from .fuse import _GDN_MAX_S, USE_GDN_KERNEL
+        from .gdn_kernel import gdn_decode
+
+        lin, S = self.linear_attn, streams.shape[1]
+        wants = bool(getattr(cache, "want_states", False)) if cache is not None else False
+        if not (USE_GDN_KERNEL and lin._gdn_ok and cache is not None and cache[0] is not None and cache[1] is not None
+                and cache.lengths is None and cache.left_padding is None and getattr(cache, "held", None) is None
+                and cache[1].dtype == mx.float32 and cache[0].dtype == T and (S <= _GDN_MAX_S or (wants and S <= 16))):
+            return None
+        want = wants and S > 1
+        has_normed = normed is not None
+        qall = getattr(lin, "_in_proj_all", None)
+        if not has_normed and next_hc is None:
+            store, key = fns, ("gdn", want)
+        else:
+            store = self.__dict__.setdefault("_fns_fused", {})
+            key = ("gdn", want, has_normed, id(next_hc) if next_hc is not None else None)
+        fn = store.get(key)
+        if fn is None:
+
+            def step(streams, conv, state, normed_in=None):
+                x, weights = a.read(normed_in, streams.shape[:-1]) if has_normed else a(streams)
+                if qall is not None and streams.size // streams.shape[-1] <= 3:
+                    proj = qall(x)
+                    ba = None
+                else:
+                    proj = product(lin.in_proj_qz, x)
+                    ba = lin.in_proj_ba(x)
+                outs = gdn_decode(proj, conv, lin._conv_w, lin.A_log, lin.dt_bias, state, lin.norm.weight, lin.num_k_heads,
+                                  lin.num_v_heads, lin.head_k_dim, lin.head_v_dim, states=want, sigmoid_gate=lin._sigmoid_gate, ba=ba)
+                normed_m, moved = m.norm(streams, (product(lin.out_proj, outs[0]), weights))
+                x, inj = m.read(normed_m, moved.shape[:-1])
+                res = mlp.into(x, moved, inj, m.n, next_hc=next_hc)
+                if next_hc is not None:
+                    out, next_normed = res
+                    base = (out, next_normed, outs[1], outs[2])
+                else:
+                    base = (res, outs[1], outs[2])
+                return base + ((outs[3], proj[..., : lin.conv_dim]) if want else ())
+
+            fn = store[key] = mx.compile(step)
+        outs = fn(streams, cache[0], cache[1], normed) if has_normed else fn(streams, cache[0], cache[1])
+        off = 1 if next_hc is not None else 0
+        if want:  # (what takes a pass back: FusedGatedDeltaNet._mix's)
+            cache.token_states = outs[3 + off]
+            cache.token_conv = (cache[0], outs[4 + off])
+        cache[0], cache[1] = outs[1 + off], outs[2 + off]
+        cache.advance(S)
+        return (outs[0], outs[1]) if next_hc is not None else outs[0]
+
 
 class FusedBody:
     """Body with cross-layer ``_FEED_NORM`` fusion across consecutive fused layers and the final mixer."""
@@ -1508,6 +1735,7 @@ class FusedBody:
         streams = mx.concatenate([h] * self.args.hc_count, axis=-1)
         at, n_layers, normed = 0, len(self.layers), None
         mixer = self.hyper_connection_mixer
+        every = int(self.hand_over)
         for i, (layer, two) in enumerate(zip(self.layers, self.extras())):
             own = cache[at] if cache is not None else None
             extra = cache[at + 1] if cache is not None and two else None
@@ -1526,7 +1754,7 @@ class FusedBody:
                     streams, normed = layer(streams, inputs, own, extra, normed=normed), None
             else:
                 streams, normed = layer(streams, inputs, own, extra), None
-            if self.hand_over:
+            if every and (i + 1) % every == 0:
                 mx.async_eval(streams, normed) if normed is not None else mx.async_eval(streams)
         draft = getattr(self, "draft", None)
         if draft is not None and cache is not None and len(cache) >= at + draft.cache_entries:
@@ -1663,6 +1891,96 @@ def bind_draft(model, folder=None, head=None) -> bool:
     return True
 
 
+MEASURED_ON = "applegpu_g16s"  # the GPU the constants above were measured on (an M4 Pro)
+
+
+def calibrate(model, force: bool = False):
+    """On a GPU other than the one this file's constants were measured on, measure them: a few steps and passes of
+    made-up tokens on a cache of their own, a second or two when the model loads.
+
+    A step is a fixed cost (Python and MLX making and launching its 2,000 operations: 10 ms on an M4 Pro, where it
+    hides behind the GPU's 14 to 26 ms) plus the GPU's work, and a faster GPU or a slower core changes which of the
+    two a choice should serve. So: how often the layers are handed to the GPU (every layer, every second or fourth,
+    or only where an attention layer does it: each handing over is a call that costs), what a token more in a pass
+    costs in steps and what a draft of the head's costs, from which the head's depth and the probability its drafts
+    stop at follow (a draft is worth its cost while the head gives it more than that cost: an M4 Pro's 0.3 + 0.2
+    gave the 0.6 that was best there). LOCALS_QWEN4_CALIBRATE=0 keeps the constants, 1 measures on any GPU; a value
+    the environment sets is kept. Returns what was measured (None where nothing was)."""
+    import time
+
+    want = os.environ.get("LOCALS_QWEN4_CALIBRATE", "auto")
+    if want == "0" or not mx.metal.is_available():
+        return None
+    if not force and want != "1" and mx.device_info().get("architecture", "") == MEASURED_ON:
+        return None
+    body, head = model.model, getattr(model, "mtp", None)
+    vocab = body.args.vocab_size
+    toks = [(7919 * i + 104729) % max(vocab - 1024, 1) for i in range(400)]
+    cache = model.make_cache()
+    mx.eval(model(mx.array([toks[:16]]), cache), [c.state for c in cache])
+    at = [16]
+
+    def passes(n: int, count: int = 14) -> float:
+        times = []
+        for _ in range(count):
+            x = mx.array([toks[at[0] % 300 : at[0] % 300 + n]])
+            at[0] += 1
+            t = time.perf_counter()
+            mx.eval(mx.argmax(model(x, cache)[0, -1]))
+            times.append(time.perf_counter() - t)
+            if n > 1:
+                model.rewind(cache, n - 1)
+        times = sorted(times[3:])
+        return times[len(times) // 2]
+
+    found = {"gpu": mx.device_info().get("architecture", "")}
+    try:
+        steps = {}
+        for every in (1, 2, 4, 0):
+            body.hand_over = every
+            steps[every] = passes(1)
+        best = min(steps, key=steps.get)
+        body.hand_over = best if steps[best] < 0.97 * steps[1] else 1  # (a layer at a time unless another is clearly faster)
+        found.update(hand_over=int(body.hand_over), step_ms={k: round(1e3 * v, 2) for k, v in steps.items()})
+        one = steps[int(body.hand_over)]
+        model.want_states(cache, True)
+        three = passes(3, 10)
+        token = max(0.05, min(1.0, (three - one) / 2 / one))
+        found.update(pass3_ms=round(1e3 * three, 2), draft_token_cost=round(token, 3))
+        if "LOCALS_QWEN4_DRAFT_TOKEN_COST" not in os.environ:
+            object.__setattr__(model, "draft_token_cost", token)
+        if head is not None:
+            tail, times = cache[-head.cache_entries:], []
+            depth, floor = head.depth, head.min_p
+            head.min_p = 0.0
+            for _ in range(10):
+                mx.eval(model(mx.array([[toks[at[0] % 300]]]), cache))
+                at[0] += 1
+                t = time.perf_counter()
+                got = head.draft(toks[at[0] % 300], tail, 2)
+                got[0].tolist(), got[1].tolist()
+                times.append(time.perf_counter() - t)
+            head.min_p = floor
+            each = sorted(times[2:])[len(times[2:]) // 2] / 2 / one  # a draft of the head's, in steps
+            stop = max(0.2, min(0.9, token + each))
+            found.update(draft_ms=round(1e3 * each * one, 2), draft_min_p=round(stop, 3))
+            if "LOCALS_QWEN4_DRAFT_MODEL_COST" not in os.environ:
+                object.__setattr__(model, "draft_model_cost", 2 * each)
+            if "LOCALS_QWEN4_DRAFT_MIN_P" not in os.environ:
+                object.__setattr__(model, "draft_min_p", stop)
+                head.min_p = stop
+            if "LOCALS_QWEN4_DRAFT_DEPTH" not in os.environ:
+                head.depth = 4 if stop < 0.4 else (3 if stop < 0.5 else depth)
+            found["draft_depth"] = head.depth
+    except Exception as e:  # noqa: BLE001  # (the constants stay: a model that loads is worth more than a tuned one)
+        body.hand_over = 1
+        found["error"] = repr(e)
+    object.__setattr__(model, "_calibration", found)
+    del cache
+    mx.clear_cache()
+    return found
+
+
 def fuse(model) -> int:
     """Fuse a Qwen4 text model in place. Returns the number of layers changed."""
     n = sum(fuse_layer(layer) for layer in model.model.layers)
@@ -1675,6 +1993,8 @@ def fuse(model) -> int:
     # (what a token more in a pass costs, in steps: the engine's prompt-lookup drafts weigh it too)
     object.__setattr__(model, "draft_token_cost", float(os.environ.get("LOCALS_QWEN4_DRAFT_TOKEN_COST", DRAFT_TOKEN_COST)))
     bind_draft(model)
+    if getattr(model, "_folder", None) is not None:  # (a build that was loaded, not a model made in a test)
+        calibrate(model)
     return n
 
 # Single-pass online (argmax, softmax_max_prob) over V logits in native dtype T (replacing astype(f32) + argmax + max + logsumexp).

@@ -22,6 +22,10 @@ MODELS = {
     # the same, its computer also doing work of the Mac's CPU (a toolbox of 60 tools in C, checks of the client's calls
     # and of the numbers an answer copies, notes, a small Python): slower. Not a repository: Qwenputer's (hf_repo)
     "qwenputer-4b-cpu": "divagr1925/Qwen3.5-4B-Qwenputer-CPU",
+    # Alibaba's Qwen3.8-27B at 4 bits (16.1 GB: 32 GB Macs and up; a 24 GB Mac with the GPU limit raised loads it and
+    # answers, with too little left for long prompts or several requests while other apps are open); also what
+    # "qwen3.8" is on a Mac that cannot hold Qwen3.8-Flash-Next (qwen38)
+    "qwen3.8-27b": "mlx-community/Qwen3.8-27B-4bit",
 }
 
 
@@ -41,10 +45,13 @@ MEASURED_M2_PRO = {
 # Models the M2 Pro's 16 GB cannot hold, measured as above on the Mac named ("on")
 MEASURED_ELSEWHERE = {
     "flint": {"weights_gb": 16.6, "mlx": 202, "locals": 319, "on": "an M4 Pro (24 GB)"},
+    # (no 8 at once: on the M4 Pro's 24 GB with other apps open it has under 5 GB left, and four at once took the Mac
+    # to 5% of its memory free)
+    "qwen3.8-27b": {"weights_gb": 15.0, "note": "one request at 13 to 15 tps on an M4 Pro (24 GB) at best; made for 32 GB and up"},
 }
 SHORT = {"qwen3.5-4b": "qwen", "qwen3.5-2b": "qwen3.5-2b", "gemma-4-e4b": "gemma", "lfm2.5-2.6b": "lfm",
          "minicpm5-2b": "minicpm", "lfm3-1.7b": "lfm3", "flint": "flint", "qwenputer-4b": "qwenputer",
-         "qwenputer-4b-cpu": "qwenputer-cpu"}
+         "qwenputer-4b-cpu": "qwenputer-cpu", "qwen3.8-27b": "qwen3.8-27b"}
 # Agent tasks done in the end-to-end suite (tests/e2e: real agent tools on real coding tasks, an M2 Pro), the same
 # eight for each (OpenCode's four, Hermes's and OpenClaw's two; Qwen3.5-4B also did all 18 with eight tools):
 # Gemma 4 E4B repeats itself on the longer ones (the server's loop guard cuts it) and gives up early (2 to 3 of 8).
@@ -196,6 +203,146 @@ def _resident_gb(path: Path) -> "float | None":
         return None
 
 
+# Qwen 3.8 by the Mac's memory ("qwen3.8"): Qwen3.8-Flash-Next (125B parameters, 6B a token) where its build fits,
+# which is a Mac with 128 GB or more (73 GB of weights at 4 bits; at the release's 8, 136 GB, from 256 GB), and
+# Qwen3.8-27B at 4 bits on smaller ones. Flash-Next is no repository to download as it is: its build is made on the
+# Mac from Alibaba's 185.5 GB release (convert_qwen38; app.fetch_model runs it on first use). "qwen3.8-flash" and
+# "qwen3.8-27b" name one of the two on any Mac.
+FLASH_FROM_GB = 120.0  # (a Mac sold with 128 GB reports 128)
+FLASH_NAMES = ("qwen3.8-flash", "qwen3.8-flash-next")
+FLASH_RELEASE = "Qwen/Qwen3.8-Flash-Next-FP8"
+
+
+def flash_build(gb: "float | None" = None) -> str:
+    """The folder of Qwen3.8-Flash-Next's build for a Mac with ``gb`` of memory (this Mac's): the name and the bits
+    the converter chooses there, 8 from 256 GB and 4 below; a build of other bits that is there whole, made by
+    hand (the faster 4-bit one on a large Mac), where that one is not."""
+    gb = memory_gb() if gb is None else gb
+    bits = 8 if gb * 2**30 >= 250e9 else 4  # (convert_qwen38.defaults and folder_name, which import MLX)
+    models = Path("~/models").expanduser()
+    own = models / f"Qwen3.8-Flash-Next-MLX-{bits}bit"
+    if not flash_ready(own):
+        made = sorted(f for f in models.glob("Qwen3.8-Flash-Next-MLX-*bit") if flash_ready(f))
+        if made:
+            return str(made[0])
+    return str(own)
+
+
+def is_flash_build(model) -> bool:
+    """Whether ``model`` is a folder of Qwen3.8-Flash-Next's build as the converter names it (made or not)."""
+    path = Path(str(model)).expanduser()
+    return path.name.startswith("Qwen3.8-Flash-Next-MLX-") and path.parent == Path("~/models").expanduser()
+
+
+def flash_ready(model) -> bool:
+    """Whether the build in this folder is whole (the converter writes its config last)."""
+    return (Path(str(model)).expanduser() / "config.json").exists()
+
+
+def qwen38(gb: "float | None" = None) -> str:
+    """What "qwen3.8" is on a Mac with ``gb`` of memory (this Mac's): Flash-Next's build from 128 GB, Qwen3.8-27B
+    at 4 bits below."""
+    gb = memory_gb() if gb is None else gb
+    return flash_build(gb) if gb >= FLASH_FROM_GB else MODELS["qwen3.8-27b"]
+
+
+def flash_bits(model) -> "tuple | None":
+    """(the experts' bits, the other large layers') a build's folder name says, None for another name."""
+    import re
+
+    m = re.search(r"-MLX-(?:(\d)bit|mixed-(\d)-(\d)bit)$", Path(str(model)).name)
+    return None if not m else (int(m[1]), int(m[1])) if m[1] else (int(m[2]), int(m[3]))
+
+
+def flash_refused(model, gb: "float | None" = None) -> "str | None":
+    """Why Flash-Next's build is not made on this Mac (too little memory for it), or None. It names the Qwen 3.8 a
+    smaller Mac gets only where that one fits (a 16 GB Mac holds neither: the advice led to a second refusal)."""
+    import os
+
+    gb = memory_gb() if gb is None else gb
+    if not gb or gb >= FLASH_FROM_GB or os.environ.get("LOCALS_IGNORE_MEMORY"):
+        return None
+    why = (f"Qwen3.8-Flash-Next needs a Mac with 128 GB of memory or more (73 GB of weights at 4 bits, made from a "
+           f"185.5 GB release); this Mac has {gb:.0f} GB.")
+    small, limit = MEASURED_ELSEWHERE["qwen3.8-27b"]["weights_gb"], gpu_limit_gb()
+    if not limit or small + HEADROOM_GB <= limit:
+        return (f"{why} Here --model qwen3.8 is Qwen3.8-27B at 4 bits ({small:.0f} GB of weights), which is also "
+                f"--model qwen3.8-27b.")
+    if wired_limit_hint(small):  # (a 24 GB Mac as macOS sets it: the GPU may use 16 GB, and the model needs 17)
+        return (f"{why} Here --model qwen3.8 is Qwen3.8-27B at 4 bits ({small:.0f} GB of weights), also --model "
+                f"qwen3.8-27b: it fits once the GPU may use more of this Mac's memory, and that command says how.")
+    return (f"{why} Qwen3.8-27B at 4 bits, the Qwen 3.8 for smaller Macs, does not fit this one either "
+            f"({small:.0f} GB of weights; its GPU can use {limit:.1f} GB): --model {short_name(DEFAULT_MODEL)} does.")
+
+
+# Zyphra's ZAYA1.5-8B-Diffusion (8.8B parameters, 1.3B a token; it drafts for itself: models/zaya.py): no repository
+# to download as it is either. Its build (5.9 GB: experts at 4 bits, the rest at 8 or as released) is made on the Mac
+# from Zyphra's 19 GB release (convert_zaya; app.fetch_model runs it on first use).
+ZAYA_NAMES = ("zaya", "zaya1.5", "zaya-1.5", "zaya1.5-8b", "zaya1.5-8b-diffusion")
+ZAYA_RELEASE = "Zyphra/ZAYA1.5-8B-Diffusion"
+ZAYA_GB = 5.9
+
+
+def zaya_build() -> str:
+    """The folder of ZAYA1.5-8B-Diffusion's build."""
+    return str(Path("~/models").expanduser() / "ZAYA1.5-8B-Diffusion-MLX-mixed-4-8bit")
+
+
+def is_zaya_build(model) -> bool:
+    """Whether ``model`` is the folder of ZAYA1.5-8B-Diffusion's build as the converter names it (made or not)."""
+    path = Path(str(model)).expanduser()
+    return path.name.startswith("ZAYA1.5-8B-Diffusion-MLX-") and path.parent == Path("~/models").expanduser()
+
+
+def zaya_ready(model) -> bool:
+    """Whether the build in this folder is whole (the converter writes its config last)."""
+    return (Path(str(model)).expanduser() / "config.json").exists()
+
+
+# Thinking Machines' Inkling 2 Mini Base (Inkling 2 Mini before post-training: it continues text, and its release has
+# no chat template and no draft model): no repository to download as it is either. Its build (15.6 GB: the experts as
+# released or 4-bit, the rest at 8 bits or as released, as Inkling 2 Mini's) is made on the Mac from Thinking
+# Machines' 19.5 GB release (convert_inkling --repo; app.fetch_model runs it on first use).
+INKLING_BASE_NAMES = ("inkling-base", "inkling-2-mini-base", "inkling2-mini-base", "inkling-mini-base")
+INKLING_BASE_RELEASE = "thinkingmachines/Inkling-2-Mini-Base"
+INKLING_BASE_GB = 14.5  # (the build's 15.6e9 bytes, in the units of weights_gb)
+INKLING_LINK = "model-release.safetensors"  # (convert_inkling.LINK, which imports MLX)
+
+
+def inkling_base_build() -> str:
+    """The folder of Inkling 2 Mini Base's build."""
+    return str(Path("~/models").expanduser() / "Inkling-2-Mini-Base-MLX-nvfp4")
+
+
+def is_inkling_base_build(model) -> bool:
+    """Whether ``model`` is the folder of Inkling 2 Mini Base's build as the converter names it (made or not)."""
+    path = Path(str(model)).expanduser()
+    return path.name == "Inkling-2-Mini-Base-MLX-nvfp4" and path.parent == Path("~/models").expanduser()
+
+
+def inkling_base_ready(model) -> bool:
+    """Whether the build in this folder is whole: the converter writes its config last, and a build that links the
+    release's weight file (convert_inkling --link) needs that file where the link says."""
+    path = Path(str(model)).expanduser()
+    link = path / INKLING_LINK
+    return (path / "config.json").exists() and (not link.is_symlink() or link.exists())
+
+
+def _held_bytes(path: Path, f: Path) -> int:
+    """The bytes of a weight file a model holds: the file's, or, for the release's file an Inkling build links
+    (convert_inkling --link: the experts of 20 layers, of a 19.5 GB file), what the build's config says it uses."""
+    if f.name == INKLING_LINK and f.is_symlink():
+        import json
+
+        try:
+            used = json.loads((path / "config.json").read_text()).get("release_weights") or {}
+            if used.get("file") == f.name:
+                return int(used["bytes"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+    return f.stat().st_size
+
+
 def is_qwenputer(model) -> bool:
     """Whether ``model`` is Qwenputer, either version (models/qwenputer.py: served by code of its own; every other
     model is not)."""
@@ -229,7 +376,7 @@ def weights_gb(model: str, remote: bool = False) -> "float | None":
         files = list(path.glob("*.safetensors"))
         if files:
             resident = _resident_gb(path)
-            return resident if resident is not None else sum(f.stat().st_size for f in files) / 2**30
+            return resident if resident is not None else sum(_held_bytes(path, f) for f in files) / 2**30
     if not remote:
         return None
     try:
@@ -251,14 +398,14 @@ def weights_gb(model: str, remote: bool = False) -> "float | None":
         return None
 
 
-def too_big(model: str, remote: bool = False) -> "str | None":
+def too_big(model: str, remote: bool = False, weights: "float | None" = None) -> "str | None":
     """Why ``model`` cannot run on this Mac (its weights and HEADROOM_GB exceed the GPU memory), or None.
-    LOCALS_IGNORE_MEMORY=1 skips the check."""
+    LOCALS_IGNORE_MEMORY=1 skips the check. ``weights``: those of a build not made yet, in GB."""
     import os
 
     if os.environ.get("LOCALS_IGNORE_MEMORY"):
         return None
-    w, limit = weights_gb(model, remote), gpu_limit_gb()
+    w, limit = weights if weights is not None else weights_gb(model, remote), gpu_limit_gb()
     if not w or not limit or w + HEADROOM_GB <= limit:
         return None
     raise_to = wired_limit_hint(w)
@@ -389,7 +536,11 @@ ALIASES = {"qwen": "qwen3.5-4b", "qwen3.5": "qwen3.5-4b", "gemma": "gemma-4-e4b"
 MODEL_HELP = ("model: qwen (Qwen3.5-4B, the default from 16 GB of memory), qwen3.5-2b (the default below), gemma (Gemma 4 "
               "E4B), lfm (LFM2.5-2.6B), lfm3 (LFM3-1.7B), minicpm (MiniCPM5-2B), flint (Recursive's Flint, 24 GB Macs and up), qwenputer "
               "(Qwen3.5-4B with a computer in its weights that runs its calc tool), qwenputer-cpu (the same, its computer "
-              "also doing CPU work: 60 tools, checks, a small Python; slower), or any mlx-lm model id or local path")
+              "also doing CPU work: 60 tools, checks, a small Python; slower), qwen3.8 (Qwen3.8-Flash-Next on a Mac with 128 GB "
+              "or more, made from its release on first use; Qwen3.8-27B at 4 bits on smaller ones, 32 GB and up), zaya (Zyphra's "
+              "ZAYA1.5-8B-Diffusion, which drafts its own tokens; 5.9 GB, made from its 19 GB release on first use), "
+              "inkling-base (Thinking Machines' Inkling 2 Mini Base, which continues text: /v1/completions, no chat; 15.6 GB, "
+              "made from its 19.5 GB release on first use, 24 GB Macs and up), or any mlx-lm model id or local path")
 
 
 def short_name(model: str) -> str:
@@ -412,6 +563,14 @@ def model_id(name: str) -> str:
         ollama = key.removesuffix(":latest").replace(":", "-")  # Ollama's names: qwen3.5:4b, gemma4:e4b, qwen3.5
         if ollama in ALIASES or ollama in MODELS:
             key = ollama
+    if key in ("qwen3.8", "qwen-3.8", "qwen3-8") and not Path(name).expanduser().exists():
+        return qwen38()  # by this Mac's memory: Flash-Next's build, or the 27B
+    if key in FLASH_NAMES and not Path(name).expanduser().exists():
+        return flash_build()
+    if key in ZAYA_NAMES and not Path(name).expanduser().exists():
+        return zaya_build()
+    if key in INKLING_BASE_NAMES and not Path(name).expanduser().exists():
+        return inkling_base_build()
     if key in ALIASES or key in MODELS:
         return MODELS[ALIASES.get(key, key)]
     path = Path(name).expanduser()

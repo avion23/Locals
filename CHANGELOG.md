@@ -2,6 +2,153 @@
 
 ## 0.2.3 (unreleased)
 
+- Thinking Machines' Inkling 2 Mini Base runs in Locals: `--model inkling-base` (`thinkingmachines/Inkling-2-Mini-Base`,
+  released 2026-12-11: Inkling 2 Mini before post-training). Its release has the same tensors as Inkling 2 Mini's,
+  name for name and shape for shape, with other values (the same bytes are only the vision tower's backbone, which
+  the build leaves out, the routers' biases and the experts' scale constants), the same tokenizer, no draft model and no chat template, and it ends a text with `<|endoftext|>`. So it runs on
+  Inkling 2 Mini's model code, kernels and engine as they are, and what is new is around them:
+  - The first command that names it makes its build with `python -m locals.convert_inkling --repo
+    thinkingmachines/Inkling-2-Mini-Base` (the 19.5 GB release into 15.6 GB, as Inkling 2 Mini's: experts as released
+    or 4-bit, attention, embedding and output layer 8-bit). The converter refuses to start on a disk without room for
+    both. `--link` (for either model) leaves the experts of layers 0 to 19, which a build holds as released anyway, in
+    the release's own file and links it: 4.1 GB beside a release that stays, instead of 15.6. The model takes those
+    tensors from the linked file under the release's names and reads nothing else of it; a linked build's weights
+    are a whole build's, tensor for tensor (a test on a small model), and its size on this Mac's GPU is counted from
+    what it uses of that file.
+  - It is asked for text: `/v1/completions`, and Ollama's `/api/generate` with `raw`. A chat request (OpenAI's,
+    Anthropic's, Ollama's) is refused with the reason, since the release has no chat template and Locals makes none
+    up. A prompt is encoded as it is: the model gives `<|begin_of_text|>` a probability under 0.0001 after
+    `<|endoftext|>`, and a text with it in front costs 2.07 nats a token where the text alone costs 2.02.
+  - A raw prompt keeps its prefixes, on Inkling 2 only (`server.Server._text_checkpoints`; Inkling 2 Mini's text
+    requests too). The model's state cannot be cut back to a shorter prefix, so a text prompt asked again, or one
+    that shares its start with the last, was read whole each time. Now its end is kept in the prompt cache and the
+    last multiple of 2,048 tokens before it also on the SSD, as a conversation's prefix is. On an M4 Pro with 24 GB:
+    a 2,446-token prompt asked again answers after 0.08 s (7.8 s before), the same prompt with another ending after
+    0.15 s (7.8 s), a 7,561-token prompt asked again after 5.3 s (25.5 s; from the multiple at 6,144, its end's copy
+    not fitting beside the weights there). A request that starts from a kept prefix computes what the request that
+    kept it computed, bit for bit, from the prompt cache or from the SSD. A prompt read to a kept prefix and on from
+    it is not bit for bit a prompt read whole: the first part goes through a single text's cache and the batch's
+    after it, the whole read through the batch's alone, and bfloat16 rounds the two arrangements differently (on the
+    real weights, the same 48 tokens fed to both: the same top token at 46 positions, 0.005 nats apart on average,
+    and the greedy texts part at the fifth token). `LOCALS_TEXT_CHECKPOINTS=0` reads every text prompt whole.
+  - Measured on that Mac (macOS 15.7, MLX 0.32.4, mlx-lm 0.32.2, the GPU's limit at 20,480 MB), through the server,
+    256 tokens at temperature 0 after prompts of 300 to 590 tokens, tokens/s while all requests write: 34.8, 57.0,
+    81.5 and 94.4 for 1, 2, 4 and 8 at once; mlx-lm's generator on the same build 16.4, 30.9 and 49.3 for 1, 2 and 4.
+    Prompts: 300 to 315 tokens/s (mlx-lm 263 to 273). The build loads in 9 to 13 s once its files have been read.
+  - Against Inkling 2 Mini, both asked as a base model is (the same converter's builds, one sample of each kind):
+    the base model predicts plain text a little better, 2.305 against 2.383 nats a token on documentation, 1.123
+    against 1.152 on Python, 2.217 against 2.378 on a changelog, 0.431 against 0.442 on JSON and 1.209 against 1.245
+    on a manual page, and the post-trained one a conversation in its own chat format (2.331 against 2.365). Patterns
+    shown by example in raw text: 40 of 40 on both. Greedy continuations of a story, a function and a forum post:
+    plain text from both, the function token for token the same. So the base model is the better model of text and
+    0.64 GB smaller, and not better at the rest of what was tried; sampled text, long texts and other languages were
+    not tried.
+  - On Inkling 2, a kept prefix whose state is larger than the whole prompt cache is no longer copied into it:
+    mlx-lm's cache drops its entries oldest first until the new one fits, so the copy pushed every entry out and
+    went last itself, and the request, sharing its keys and values with the copy meanwhile, wrote them again. The
+    SSD keeps such a prefix, as before.
+  - Longer texts, read with less held at once (for the measurement: chunks of 256 tokens, MLX's pool at 256 MB,
+    `--cache-gb 0.25`): 13,808 tokens at 250 tokens/s and 17,466 at 242, the reply then at 26 and 30 tokens/s, with
+    11% and 8% of that Mac's memory free at the lowest.
+  - Not measured: 8 requests at once on mlx-lm (with 4, that 24 GB Mac had 9% of its memory free), and a
+    30,000-token text (three tries, with the server's own settings and with those above, each stopped when the Mac's
+    free memory fell to 7%; Inkling 2 Mini, the same code on other weights, read 32,000 tokens at 226 tokens/s in
+    November). The build measured is a linked one; a whole build (without `--link`) has not been made from the real
+    release.
+
+- Zyphra's ZAYA1.5-8B-Diffusion runs in Locals: `--model zaya` (`models/zaya.py`, `zaya_fast.py`,
+  `python -m locals.convert_zaya`; no mlx-lm release has the model). 8.8B parameters of which a token reads 1.3B: 40
+  layers of compressed convolutional attention (queries and keys from a convolution over the token and the two
+  before it, half of a value from the token before) and one expert of 16 a token. The model drafts for itself: a pass
+  runs 16 mask tokens after the text (the canvas), whose states through a draft head and a small Markov head give the
+  next 7 tokens, and the next pass verifies them with the model's own output layer, so the text is what one token a
+  step writes (at a temperature a drawn draft is kept by the ratio of the two probabilities, and every token keeps
+  the model's distribution). The first command that names it makes its build: the 19 GB release a file at a time into
+  5.9 GB (experts 4-bit, attention's projections and the embedding 8-bit, routers and convolutions as released). A
+  pass of up to 32 rows is kernels of this model's own (the scaled residual with its norm, the convolution with the
+  queries' and keys' norm and rotation, the router) and `moe.py`'s for the experts, in place of the plain modules'
+  many small operations: a one-token pass of the 40 layers takes 6.3 ms where it took 32. On an M4 Pro with 24 GB, through the server, 128 tokens each at temperature 0, for
+  1, 2, 4 and 8 requests at once: 113, 146, 249 and 341 tokens/s, where mlx-lm's generator on the same build and the
+  model's plain modules gives 29, 37, 83 and 168. A request alone, 200 tokens: 125 to 131 tokens/s a token a step
+  (the plain modules: 22), and with the model's own drafts 148 on code and 178 on JSON, 118 on prose and 121 on a
+  worked equation (a pass with a canvas costs that Mac five steps, so drafting pays only where most drafts are kept; a request
+  whose drafts lose goes on a token a step and tries again later; `LOCALS_ZAYA_DRAFT=0`: never). A canvas serves two
+  passes here where the release's servers run one a pass. Prompts are read at 980 tokens/s, and at 20,000 tokens of
+  context a reply is written at 79. Tool calls are Qwen3.5's in `<zyphra_tool_call>` tags (`zaya_xml`). Every engine
+  change is for ZAYA alone. Not done: a number-by-number comparison with transformers' or vLLM's code (no PyTorch on
+  the Mac it was written on: the model is checked against a NumPy transcription of transformers' code, the kernels
+  against the plain modules in float32 on the real weights, 3e-6 apart); in bfloat16 the kernels and the modules
+  round differently, and greedy text leaves the plain modules' at the first token whose two best logits are one
+  bfloat16 step apart (after 35 to 155 tokens in four of five checks, never in the fifth).
+  [Its numbers](docs/benchmarks/README.md#16-zyphras-zaya15-8b-diffusion-m4-pro-24-gb).
+- `--model qwen3.8` is the Qwen 3.8 the Mac holds: Qwen3.8-Flash-Next's build on a Mac with 128 GB of memory or more
+  (at the release's 8 bits from 256 GB, at 4 below), made from Alibaba's release by the first command that names it,
+  and Qwen3.8-27B at 4 bits (`mlx-community/Qwen3.8-27B-4bit`, 15 GB of weights, for 32 GB of memory and up) on a
+  smaller one. `qwen3.8-flash` and `qwen3.8-27b` name one of the two on any Mac; Flash-Next is refused with the reason
+  where the memory is under 128 GB, and the refusal names the 27B only where that fits (a 16 GB Mac is told its own
+  default). `tests/test_qwen38_real.py` (`LOCALS_QWEN38_REAL=1`; nothing downloaded) asks the model a Mac gets, then
+  Qwen4-35B-A3B's build if it is there (Flash-Next's code at a size a 24 GB Mac holds), ten questions with one right
+  answer each through the server, and stops the server if the Mac runs short of memory. Flash-Next itself has not run
+  yet.
+- Alibaba's Qwen3.8-Flash-Next (the open weights behind Qwen3.8-Flash: Qwen4-35B-A3B's architecture at 125B
+  parameters, 6B a token, released as 8-bit floats) has a converter, `python -m locals.convert_qwen38`: the 185.5 GB
+  release a file at a time into a build with its large layers at the release's 8 bits (136 GB of weights; the default
+  on a Mac with 256 GB or more) or at 4 (73 GB, the faster one), its 51 GB n-gram table kept byte for byte. It runs as
+  `qwen4_moe`, for Macs of 128 GB and up. Its sizes got kernels of their own (the experts' 2,560 inputs and 640 hidden
+  units, the hyper-connections' rank of 320), a few rows' step is replayed by MLX in place of being built by Python
+  each token (`mx.compile`: the same numbers), the indexer's key of a finished group is one kernel (a draft's check of
+  4 tokens: 900 fewer operations), and on a GPU other than an M4 Pro's the model measures how often to hand its layers
+  over and what a draft costs when it loads. **The whole model has not run in Locals yet**: it was written against a
+  stand-in of the model's real shapes with random weights (`locals/qwen38_standin.py`), whose step on an M4 Pro is
+  26.8 ms (37 tokens/s; 28.3 ms before these kernels, and with a third of the work a layer, which stands for a faster
+  GPU, 12.8 ms against 16.3 to 17.7). Of the release itself, its tokenizer, its chat template and three of its 131
+  weight files have been through Locals: the converter end to end (4.4 GB in 10 s), and a whole layer of the real
+  weights through the step's kernels, whose outputs differ from the release's own weights' by 2 to 6% at 8 bits and 15
+  to 20% at 4. `python -m locals.qwen38_check` makes that stand-in on any Mac, or takes a build, and reports the step,
+  where its time goes and whether every layer took its fast path. Qwen4-35B-A3B writes the same text at the same speed
+  as before.
+- `locals run` starts faster and wastes fewer steps. What every agent of a run reads first (the project, the task, the
+  parts) is an exchange of its own at the start of each conversation, read once by a request of one token before the
+  agents start, and so is what a stage's agents read alike (the code the test writers are shown, the failing output
+  the fixers read). As the start of each agent's message, every agent asked at once read all of it: six agents with
+  2,650-token prompts, Qwen3.5-4B on an M4 Pro, wrote their first tokens after 24 s, now 6 (a model that reads six
+  rows in the time of one gains little: Qwen3.8-Flash-Next's stand-in, 6 to 9 s either way). An agent whose write
+  leaves fewer tests failing and none of them in its part ends there, where it used to read and run on while its stage
+  waited; in a stage with no tests yet it is told so in place of running the check itself (where the check's summary
+  says so: pytest's and unittest's are read; under a check with no summary read here, `go test` or `node --test`,
+  agents are told what they were before). "Fix a.py so that the tests in test_a.py pass" is no longer read as asking
+  for tests (the pattern stopped at the file name's dot, and the agents owned the tests they had to pass). A bug-fix
+  task with two parts, the same model, runs of the two harnesses in turn: 37 to 45 s before and 9 to 17 s now in
+  Python, 64 to 77 s and 28 to 45 s in JavaScript checked by `npm test` (four runs each, all passed); a task that
+  writes three files with their tests is as it was (the model passes it in one to five minutes or fails it, with
+  either). `--at-once` sets how many agents work at once (6): on that Mac one request writes at 67 to 79 tokens/s
+  alone and 37 a row with six, so fewer are faster where a task is easy for the model. The request helper's branch
+  without a stop event raised before sending (an import made `urllib` a local name); nothing used it until now.
+- `locals run` on a task its agents get stuck on, from the traces of runs that failed after ten minutes. (1) A test
+  run's output is shown without the source of the libraries its tracebacks pass through (`solve.brief_output`): pytest
+  printed 4,300 characters of `subprocess.py` for each test that runs a program, and an agent is shown the last 1,500,
+  so of five failures it saw one error line. (2) A change an agent tries to make to a file of another part is still
+  refused, and is now tried as a version of that part when the stage is picked, and the part gets a fixer in the next
+  round: a test writer that had found the fault in `cli.py` was refused three times, and the fixers went to the two
+  parts the output named. (3) Whole-task agents are renewed at each repair round: one that has ended, or whose copy is
+  no further than the project (as many tests failing), gives way to one that starts from the project as the parts left
+  it, shown the failing check, with every file its own. One of the first ones wrote 2,000 tokens a step for nine
+  minutes while the run waited for it. (4) An agent that runs the same command five times (also with another number in
+  it each time, where it says the same again: the server's loop guard compares calls exactly; a file read a page at a
+  time is not that), or that has written and then makes eight calls that change nothing, ends. (5) When the model has
+  to plan (the task names no files), the whole-task agents start while it does, on the project and the task alone:
+  nothing ran during that call. One of them that passes is taken with the files it named itself, and the parts' files
+  its copy does not have are taken out. (6) A test file that no longer loads is ranked below any number of failed
+  tests: pytest's "1 error in 0.06s" counted as one failure, and a repair round's pick replaced a project with ten of
+  fifteen tests passing by one whose tests did not import. (7) A file name no file can have (a part over 255 bytes, a
+  control character) is refused like a path outside the project, in the plan and in the agents' tools: a model with
+  random weights wrote 3,000 characters as a name, and "File name too long" ended the run. Measured with Qwen3.5-4B on
+  an M4 Pro, runs of the two harnesses in turn: a task the model plans (a small library with its tests) 48 to 71 s in
+  six runs, where it took 79 to 164 before these changes (the whole-task agents' first request 0.2 s into the run in
+  place of 9 to 12); in four earlier runs, 44 and 63 s, one failed by a fault fixed since, and one left 2 of 15 tests
+  failing after four repair rounds and 15 minutes, where the harness before passed all ten of its runs (72 to 164 s).
+  The task of three files with their tests shows no difference still: 55 to 134 s or a failure after ten minutes with
+  these changes (three of five runs passed, made before (6)), 53 to 232 s or a failure without (three of four).
 - Alibaba's Qwen4-35B-A3B runs in Locals, text only (`models/qwen4_moe.py`, `qwen4_fast.py`,
   `python -m locals.convert_qwen4`; no mlx-lm release has the model). 40 layers over four residual streams joined by
   hyper-connections: 30 gated delta layers and 10 of sparse attention whose indexer picks the 512 groups of four
