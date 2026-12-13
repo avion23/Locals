@@ -121,9 +121,16 @@ def multipole_deltas(cache, rows: int) -> list[int]:
 
 
 def extract_multipole_row(cache, idx: int):
-    k = cache.extract(idx)
     states = multipole_row_states(cache)
     pins = multipole_row_pins(cache)
+    if getattr(cache, "keys", None) is None:
+        if idx < len(states) and states[idx] is not None:
+            cls = getattr(cache, "_mp_cls", MultipoleKVCache)
+            out = cls(pins[idx] if idx < len(pins) else 0)
+            out._mp = states[idx]
+            return out
+        return KVCache()
+    k = cache.extract(idx)
     if idx < len(states) and states[idx] is not None:
         cls = getattr(cache, "_mp_cls", MultipoleKVCache)
         out = cls(pins[idx])
@@ -239,7 +246,15 @@ class MultipoleKVCache(KVCache):
         return b
 
     def filter(self, batch_indices: mx.array):
-        super().filter(batch_indices)
+        idx_list = batch_indices.tolist() if hasattr(batch_indices, "tolist") else list(batch_indices)
+        if not idx_list:
+            self.keys = self.values = None
+            self.offset = 0
+            self._mp = MultipoleState()
+            return
+        if self.keys is not None:
+            self.keys = self.keys[batch_indices]
+            self.values = self.values[batch_indices]
         if self._mp.bias is not None:
             self._mp = replace(self._mp, bias=self._mp.bias[batch_indices])
 
@@ -250,51 +265,141 @@ _mlx_cache.MultipoleKVCache = MultipoleKVCache
 
 def multipole_delta(cache) -> int:
     mp = getattr(cache, "_mp", None)
-    return 0 if mp is None else mp.delta
+    if mp is not None:
+        return mp.delta
+    states = multipole_row_states(cache)
+    return 0 if (len(states) != 1 or states[0] is None) else states[0].delta
 
 
 def multipole_bias(cache) -> mx.array | None:
     mp = getattr(cache, "_mp", None)
-    return None if mp is None else mp.bias
+    if mp is not None:
+        return mp.bias
+    states = multipole_row_states(cache)
+    return None if (len(states) != 1 or states[0] is None) else states[0].bias
 
 
 def has_multipole_bias(cache) -> bool:
-    return multipole_bias(cache) is not None
+    return any(m is not None and m.bias is not None for m in multipole_row_states(cache))
+
+
+def all_multipole_bias(cache, rows: int | None = None) -> bool:
+    states = multipole_row_states(cache, rows)
+    return bool(states) and all(m is not None and m.bias is not None for m in states)
+
+
+def trim_multipole(cache, n: int) -> int:
+    """Fail-closed trim of ``n`` uncompacted tail tokens across single-stream or batched multipole caches.
+
+    Never silently under-trims (like ``MultipoleKVCache.trim`` clamping) and never slices into
+    compacted tree cells (like ``BatchKVCache.trim``). Raises ``ValueError`` if ``n`` exceeds any row's tail.
+    """
+    n = int(n)
+    if n < 0:
+        raise ValueError(f"trim_multipole requires n >= 0 (got {n})")
+    if n == 0:
+        return 0
+    if hasattr(cache, "_idx"):
+        phys = int(cache._idx)
+        b = _batch_rows(cache)
+        states = multipole_row_states(cache, b)
+        pad = getattr(cache, "left_padding", None)
+        pads = [max(0, int(p)) for p in pad.tolist()] if pad is not None else [0] * b
+        for i in range(b):
+            m_i = states[i]
+            prot = (m_i.sink + m_i.cells) if (m_i is not None and m_i.delta > 0) else 0
+            avail = phys - pads[i] - prot
+            if n > avail:
+                raise ValueError(
+                    f"trim_multipole({n}) exceeds available tail ({avail}) on batch row {i} "
+                    f"(phys={phys}, pad={pads[i]}, protected={prot})"
+                )
+        trimmed = cache.trim(n)
+        if trimmed != n:
+            raise RuntimeError(f"BatchKVCache.trim({n}) returned {trimmed}")
+        return n
+    mp = getattr(cache, "_mp", None)
+    phys = int(cache.offset)
+    prot = (mp.sink + mp.cells) if (mp is not None and mp.delta > 0) else 0
+    avail = phys - prot
+    if n > avail:
+        raise ValueError(
+            f"trim_multipole({n}) exceeds available tail ({avail}) (phys={phys}, protected={prot})"
+        )
+    trimmed = cache.trim(n)
+    if trimmed != n:
+        raise RuntimeError(f"KVCache.trim({n}) returned {trimmed}")
+    return n
 
 
 def multipole_mask(cache, total_len: int, num_q_heads: int, dtype) -> mx.array | None:
-    """Additive SDPA log-mass bias (B, H, 1, total_len) for a compacted cache, or None when uncompacted."""
-    mp = getattr(cache, "_mp", None)
-    if mp is None or mp.bias is None:
+    """Additive SDPA log-mass bias (B, H, 1, total_len) for a compacted or mixed batch cache, or None when uncompacted."""
+    states = multipole_row_states(cache)
+    if not any(m is not None and m.bias is not None for m in states):
         return None
-    B, HK, cells = mp.bias.shape
-    sink = min(mp.sink, total_len)
-    take = min(cells, max(0, total_len - sink))
-    cached = getattr(cache, "_mp_mask_buf", None)
-    if (
-        cached is not None
-        and cached[0] is mp.bias
-        and cached[1] == num_q_heads
-        and cached[2] == dtype
-        and cached[3] == sink
-        and cached[4] == take
-        and total_len <= cached[5].shape[3]
-    ):
-        return cached[5][..., :total_len]
-    tail_cap = max(0, total_len - sink - take) + 256
-    bias_t = mp.bias[:, :, :take].astype(dtype)
-    if num_q_heads != HK:
-        bias_t = mx.repeat(bias_t, num_q_heads // HK, axis=1)
-    parts = []
-    if sink > 0:
-        parts.append(mx.zeros((B, num_q_heads, 1, sink), dtype=dtype))
-    if take > 0:
-        parts.append(bias_t[:, :, None, :])
-    if tail_cap > 0:
-        parts.append(mx.zeros((B, num_q_heads, 1, tail_cap), dtype=dtype))
-    buf = mx.concatenate(parts, axis=3)
-    cache._mp_mask_buf = (mp.bias, num_q_heads, dtype, sink, take, buf)
-    return buf[..., :total_len]
+    B = len(states)
+    pad = getattr(cache, "left_padding", None)
+    pad0 = max(0, int(pad.tolist()[0])) if (pad is not None and B == 1) else 0
+    if B == 1 and pad0 == 0:
+        mp = states[0]
+        _, HK, cells = mp.bias.shape
+        sink = min(mp.sink, total_len)
+        take = min(cells, max(0, total_len - sink))
+        cached = getattr(cache, "_mp_mask_buf", None)
+        if (
+            cached is not None
+            and cached[0] is mp.bias
+            and cached[1] == num_q_heads
+            and cached[2] == dtype
+            and cached[3] == sink
+            and cached[4] == take
+            and total_len <= cached[5].shape[3]
+        ):
+            return cached[5][..., :total_len]
+        tail_cap = max(0, total_len - sink - take) + 256
+        bias_t = mp.bias[:, :, :take].astype(dtype)
+        if num_q_heads != HK:
+            bias_t = mx.repeat(bias_t, num_q_heads // HK, axis=1)
+        parts = []
+        if sink > 0:
+            parts.append(mx.zeros((1, num_q_heads, 1, sink), dtype=dtype))
+        if take > 0:
+            parts.append(bias_t[:, :, None, :])
+        if tail_cap > 0:
+            parts.append(mx.zeros((1, num_q_heads, 1, tail_cap), dtype=dtype))
+        buf = mx.concatenate(parts, axis=3)
+        cache._mp_mask_buf = (mp.bias, num_q_heads, dtype, sink, take, buf)
+        return buf[..., :total_len]
+
+    pads = [max(0, int(p)) for p in pad.tolist()] if pad is not None else [0] * B
+    hk = next(int(m.bias.shape[1]) for m in states if m is not None and m.bias is not None)
+    rows = []
+    for b in range(B):
+        p_b = min(pads[b], total_len)
+        rem = total_len - p_b
+        m_b = states[b]
+        parts = []
+        if p_b > 0:
+            parts.append(mx.full((1, num_q_heads, 1, p_b), -mx.inf, dtype=dtype))
+        if rem > 0:
+            if m_b is None or m_b.bias is None:
+                parts.append(mx.zeros((1, num_q_heads, 1, rem), dtype=dtype))
+            else:
+                cells_b = int(m_b.bias.shape[2])
+                sink_b = min(m_b.sink, rem)
+                take_b = min(cells_b, max(0, rem - sink_b))
+                tail_b = max(0, rem - sink_b - take_b)
+                bias_b = m_b.bias[:1, :, :take_b].astype(dtype)
+                if num_q_heads != hk:
+                    bias_b = mx.repeat(bias_b, num_q_heads // hk, axis=1)
+                if sink_b > 0:
+                    parts.append(mx.zeros((1, num_q_heads, 1, sink_b), dtype=dtype))
+                if take_b > 0:
+                    parts.append(bias_b[:, :, None, :])
+                if tail_b > 0:
+                    parts.append(mx.zeros((1, num_q_heads, 1, tail_b), dtype=dtype))
+        rows.append(mx.concatenate(parts, axis=3) if len(parts) > 1 else parts[0])
+    return mx.concatenate(rows, axis=0) if len(rows) > 1 else rows[0]
 
 
 def _pool_group(
@@ -305,18 +410,20 @@ def _pool_group(
     c2: float,
     qw_w,
 ) -> tuple[mx.array, mx.array, mx.array]:
-    """Pool ``group`` adjacent equal-mass cells (or raw tokens when ``b is None``) via parallel-axis variance."""
+    """Pool ``group`` adjacent equal-mass cells (or raw tokens when ``b is None``) with pure ``ln(N_G)`` or optional variance bias."""
     B, HK, N, DH = k.shape
     g = N // group
     kf = k.astype(mx.float32).reshape(B, HK, g, group, DH)
     vf = v.astype(mx.float32).reshape(B, HK, g, group, v.shape[3])
     km = mx.mean(kf, axis=3)
     vm = mx.mean(vf, axis=3)
+    log_g = math.log(float(group))
+    base_b = mx.full((B, HK, g), log_g, dtype=mx.float32) if b is None else (log_g + mx.mean(b.reshape(B, HK, g, group), axis=-1))
+    if qw_w is None:
+        return km.astype(k.dtype), vm.astype(v.dtype), base_b
     # Shift-invariant centered variance in f32 avoids E[k^2] - E[k]^2 cancellation on bf16/fp16 keys.
     between_var = mx.mean(mx.square(kf - km[:, :, :, None, :]), axis=3)
     var_term = c2 * mx.sum(between_var * qw_w, axis=-1)
-    log_g = math.log(float(group))
-    base_b = log_g if b is None else (log_g + mx.mean(b.reshape(B, HK, g, group), axis=-1))
     return km.astype(k.dtype), vm.astype(v.dtype), base_b + var_term
 
 
@@ -324,7 +431,7 @@ def compact_multipole_kv(
     cache,
     *,
     scale: float,
-    qw_sq=1.0,
+    qw_sq=None,
     chunk: int = 16,
     sink: int = 16,
     tail: int = 256,
@@ -333,6 +440,8 @@ def compact_multipole_kv(
     min_batch_chunks: int = 4,
 ) -> bool:
     """Compact middle tokens of an unpadded B=1 KVCache or BatchKVCache into an O(log T) multipole cascade."""
+    if getattr(cache, "want_states", False):
+        return False
     mp: MultipoleState | None = getattr(cache, "_mp", None)
     if mp is None or chunk <= 1 or radix <= 1 or cache.keys is None or cache.keys.shape[0] != 1:
         return False
@@ -357,7 +466,10 @@ def compact_multipole_kv(
     lo, hi = eff_sink + cells, eff_sink + cells + evict
     k_old, v_old = cache.keys[:, :, :phys, :], cache.values[:, :, :phys, :]
     c2 = 0.5 * (scale * scale)
-    qw_w = qw_sq[None, None, None, :] if isinstance(qw_sq, mx.array) else qw_sq
+    if qw_sq is None or (not isinstance(qw_sq, mx.array) and float(qw_sq) == 0.0):
+        qw_w = None
+    else:
+        qw_w = qw_sq[None, None, None, :] if isinstance(qw_sq, mx.array) else qw_sq
 
     k_new, v_new, b_new = _pool_group(k_old[:, :, lo:hi, :], v_old[:, :, lo:hi, :], None, eff_chunk, c2, qw_w)
 

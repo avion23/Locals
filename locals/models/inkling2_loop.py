@@ -256,6 +256,7 @@ class Attention(nn.Module):
     Otherwise over everything, with dynamic ones and queries scaled by the log of the position."""
 
     soft = None  # attention weights from scores in one kernel (set by locals/inkling.py: see attend)
+    flash = None  # tiled FlashAttention for L >= 2 (set by locals/inkling.py: attend_flash)
 
     def __init__(self, args: TextArgs, sliding: bool):
         super().__init__()
@@ -358,6 +359,10 @@ class Attention(nn.Module):
             out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask,
                                                        sinks=base_sink.astype(q.dtype))
             return out.transpose(0, 2, 1, 3)
+        if L > 1 and self.flash is not None:
+            flashed = self.flash(q, k, v, bias, sinks, scale=self.scale, window=self.window, q0=end - L, k0=end - S, idx=0)
+            if flashed is not None:
+                return flashed
         step = max(1, MAX_SCORES // S)  # (a chunk of a prompt over a long context: a few queries at a time)
         soft = self.soft if L > 1 else None  # (a one-token step's window is written round and round: not in order)
         if self.window and L > QUERY_BLOCK and not isinstance(end, mx.array):
@@ -629,7 +634,8 @@ class Taps:
         """A pass's states (each (rows, tokens, hidden)) into the draft model's caches, the entries after ``own``."""
         self.states = states
         if self.drafter is not None and cache is not None and len(cache) > own:
-            self.drafter.absorb(mx.stack(states, axis=2), cache[own:])
+            rewindable = any(getattr(c, "want_states", False) for c in cache)
+            self.drafter.absorb(mx.stack(states, axis=2), cache[own:], rewindable=rewindable)
 
 
 class _Embedding:
@@ -802,7 +808,12 @@ class Model(nn.Module):
             in_dims = module.weight.shape[-1]
             group_size, bits = in_dims // scales.shape[-1], out[f"{path}.weight"].shape[-1] * 32 // in_dims
             if (bits, group_size) in _EXPERT_MODES:
-                quantized.append((path, module.to_quantized(group_size, bits, mode=_EXPERT_MODES[bits, group_size],
+                mode = _EXPERT_MODES[bits, group_size]
+                if mode == "mxfp8":
+                    from ..inkling_experts import validate_mxfp8_scale_array
+
+                    validate_mxfp8_scale_array(scales)
+                quantized.append((path, module.to_quantized(group_size, bits, mode=mode,
                                                             global_scale=f"{path}.global_scale" in out)))
         if quantized:
             self.update_modules(tree_unflatten(quantized))

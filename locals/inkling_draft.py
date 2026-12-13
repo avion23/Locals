@@ -19,7 +19,7 @@ from typing import List, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.models.cache import RotatingKVCache
+from mlx_lm.models.cache import BatchRotatingKVCache, RotatingKVCache
 
 from .multipole_kv import (
     MultipoleKVCache,
@@ -460,9 +460,53 @@ def _markov_fused_step(latent: mx.array, base_row: mx.array, fold_bias: mx.array
     )
 
 
-def _stored(cache):
-    """The keys and values written to ``cache`` (excludes unwritten padding rows)."""
-    return cache.keys_and_values()
+def _stored(cache, window: Optional[int] = None):
+    """The keys and values written to ``cache`` (excludes unwritten padding rows), capped to ``window`` when non-rotated."""
+    k, v = cache.keys_and_values()
+    if window is not None and k is not None and k.shape[2] > window and not getattr(cache, "rotated", False):
+        k, v = k[..., -window:, :], v[..., -window:, :]
+    return k, v
+
+
+def _draft_offset(cache, rows: int):
+    if isinstance(cache.offset, mx.array) and cache.offset.shape[0] > 1:
+        ds = multipole_deltas(cache, rows)
+        return cache.offset + mx.array(ds, dtype=cache.offset.dtype) if any(ds) else cache.offset
+    delta = multipole_delta(cache)
+    return cache.offset + delta if delta else cache.offset
+
+
+def _draft_mask(cache, k_old_len: int, total_len: int, num_q_heads: int, dtype, window: Optional[int] = None):
+    """Shared SDPA mask for both packed DraftLayer and unpacked DraftAttention."""
+    if os.environ.get("LOCALS_DSPARK_MULTIPOLE_MASK", "0") == "1":
+        mp_m = multipole_mask(cache, total_len, num_q_heads, dtype)
+        if mp_m is not None:
+            return mp_m
+    pad = getattr(cache, "left_padding", None)
+    if pad is None:
+        return None
+    raw_pads = pad.tolist()
+    if (
+        window is not None
+        and getattr(cache, "keys", None) is not None
+        and cache.keys.shape[2] > k_old_len
+        and not getattr(cache, "rotated", False)
+    ):
+        trimmed = cache.keys.shape[2] - k_old_len
+        pads = [max(0, int(p) - trimmed) for p in raw_pads]
+    else:
+        pads = [max(0, int(p)) for p in raw_pads]
+    if not any(p > 0 for p in pads):
+        return None
+    rinds = mx.arange(k_old_len, dtype=mx.int32)
+    valid_old = rinds[None, :] >= mx.array(pads, dtype=mx.int32)[:, None]
+    if getattr(cache, "rotated", False):
+        valid_old = mx.roll(valid_old, shift=int(cache._idx), axis=-1)
+    if total_len > k_old_len:
+        valid = mx.concatenate([valid_old, mx.ones((len(pads), total_len - k_old_len), dtype=mx.bool_)], axis=1)
+    else:
+        valid = valid_old
+    return valid[:, None, None, :]
 
 
 def _pack_linear(mods: list, quant_bits: int = 0, group_size: int = 64):
@@ -519,13 +563,17 @@ class DraftAttention(nn.Module):
         """Compact only the global draft cache into an O(log T) 1D multipole tree; target verification stays exact."""
         if self.window is not None or cache.keys is None or cache.keys.shape[0] != 1:
             return
+        if getattr(cache, "want_states", False):
+            return
         chunk = int(os.environ.get("LOCALS_DSPARK_MULTIPOLE_CHUNK", "16"))
         if chunk <= 1:
             return
-        qw_sq = getattr(self, "_qw_sq", None)
-        if qw_sq is None:
-            qw_sq = prepare_q_var_weights(self.q_norm.weight, self.head_dim)
-            object.__setattr__(self, "_qw_sq", qw_sq)
+        qw_sq = None
+        if os.environ.get("LOCALS_DSPARK_MULTIPOLE_VAR", "0") == "1":
+            qw_sq = getattr(self, "_qw_sq", None)
+            if qw_sq is None:
+                qw_sq = prepare_q_var_weights(self.q_norm.weight, self.head_dim)
+                object.__setattr__(self, "_qw_sq", qw_sq)
         compact_multipole_kv(
             cache,
             scale=self.head_dim**-0.5,
@@ -537,7 +585,7 @@ class DraftAttention(nn.Module):
             level_cap=int(os.environ.get("LOCALS_DSPARK_MULTIPOLE_CAP", "256")),
         )
 
-    def absorb(self, context: mx.array, cache) -> None:
+    def absorb(self, context: mx.array, cache, *, compact: bool = True) -> None:
         """The context's keys and values into the cache, at the positions of its tokens (a row's own count: the
         cache's offset plus any compacted multipole delta, one per row in a batch)."""
         if self._kv_ctx is not None:
@@ -547,19 +595,31 @@ class DraftAttention(nn.Module):
         else:
             k_raw, v_raw = self.k_proj_ctx(context), self.v_proj_ctx(context)
         k = self.k_norm_ctx(self._split(k_raw, self.kv_heads))
-        if isinstance(cache.offset, mx.array) and cache.offset.shape[0] > 1:
-            ds = multipole_deltas(cache, int(cache.offset.shape[0]))
-            true_off = cache.offset + mx.array(ds, dtype=cache.offset.dtype) if any(ds) else cache.offset
-        else:
-            delta = multipole_delta(cache)
-            true_off = cache.offset + delta if delta else cache.offset
+        true_off = _draft_offset(cache, context.shape[0])
         cache.update_and_fetch(self.rope(k, true_off), self._split(v_raw, self.kv_heads))
+        if not compact or getattr(cache, "want_states", False):
+            return
+        if (
+            self.window is not None
+            and isinstance(cache, (RotatingKVCache, BatchRotatingKVCache))
+            and cache.keys is not None
+            and not getattr(cache, "rotated", False)
+            and cache._idx == cache.keys.shape[2]
+            and cache.keys.shape[2] > self.window
+        ):
+            trim_size = cache.keys.shape[2] - self.window
+            cache.keys = cache.keys[..., trim_size:, :]
+            cache.values = cache.values[..., trim_size:, :]
+            cache._idx = self.window
+            if isinstance(cache, BatchRotatingKVCache):
+                cache.left_padding = cache.left_padding - trim_size
+            return
         self._maybe_multipole_compact(cache)
 
     def __call__(self, x: mx.array, cache) -> mx.array:
         """The block ``x`` over the cache's context and itself; the block's keys and values are not kept."""
-        k, v = _stored(cache)
-        offset = cache.offset + multipole_delta(cache)
+        k, v = _stored(cache, window=self.window)
+        offset = _draft_offset(cache, x.shape[0])
         if self._qkv is not None:
             qkv = _call_packed(x, self._qkv)
             nq = self.heads * self.head_dim
@@ -572,7 +632,7 @@ class DraftAttention(nn.Module):
         v_blk = self._split(v_raw, self.kv_heads)
         k_all = mx.concatenate([k, k_blk], axis=2)
         v_all = mx.concatenate([v, v_blk], axis=2)
-        mask = multipole_mask(cache, k_all.shape[2], self.heads, q.dtype)
+        mask = _draft_mask(cache, k.shape[2], k_all.shape[2], self.heads, q.dtype, window=self.window)
         out = mx.fast.scaled_dot_product_attention(q, k_all, v_all, scale=self.head_dim**-0.5, mask=mask)
         flat = out.transpose(0, 2, 1, 3).reshape(*x.shape[:2], -1)
         return _call_packed(flat, self._o) if self._o is not None else self.o_proj(flat)
@@ -650,13 +710,12 @@ class DraftLayer(nn.Module):
         if self._pre_fn is not None and (mlp_slice is None or (mlp_slice.step is None and mlp_slice.start is not None and mlp_slice.stop is not None)):
             sa = self.self_attn
             q, k_new, v_new, residual = self._pre_fn(x, residual)
-            k_old, v_old = _stored(cache)
-            delta = multipole_delta(cache)
-            off = cache.offset + delta if delta else cache.offset
+            k_old, v_old = _stored(cache, window=sa.window)
+            off = _draft_offset(cache, x.shape[0])
             k = mx.concatenate([k_old, sa.rope(k_new, off)], axis=2)
             v = mx.concatenate([v_old, v_new], axis=2)
-            # RoPE-rotated multipole centroids remain unweighted (mask=None) so +ln(N) does not drown out [MASK] block queries.
-            aout = mx.fast.scaled_dot_product_attention(sa.rope(q, off), k, v, scale=sa.head_dim**-0.5, mask=None)
+            mask = _draft_mask(cache, k_old.shape[2], k.shape[2], sa.heads, q.dtype, window=sa.window)
+            aout = mx.fast.scaled_dot_product_attention(sa.rope(q, off), k, v, scale=sa.head_dim**-0.5, mask=mask)
             if mlp_slice is not None:
                 return self._post_fn(aout, residual, mlp_slice.start, mlp_slice.stop)
             return self._post_fn(aout, residual, 0, 0)
@@ -818,10 +877,12 @@ class Drafter(nn.Module):
         mixed = mx.sum(feats.astype(mx.float32) * alpha[row][None, None, :, None], axis=2)
         return norm(mixed).astype(feats.dtype)
 
-    def absorb(self, feats: mx.array, cache: list) -> None:
+    def absorb(self, feats: mx.array, cache: list, *, rewindable: bool = False) -> None:
         """What the target's pass left for its tokens, (rows, tokens, taps, hidden), into the draft caches: after
         every pass of the target, a prompt's chunk or a step, so the caches hold what the target's do."""
         B, L, ntaps, D = feats.shape
+        is_rewindable = rewindable or any(getattr(c, "want_states", False) for c in cache)
+        compact = not is_rewindable
         alpha, dw = self._alpha, getattr(self, "_dflare_w", None)
         nl = len(self.layers)
         if alpha is not None and dw is not None and mx.metal.is_available() and D % 4 == 0 and feats.dtype in (mx.bfloat16, mx.float16, mx.float32):
@@ -837,11 +898,12 @@ class Drafter(nn.Module):
                 output_dtypes=[feats.dtype],
             )[0]
             for i, (layer, entry) in enumerate(zip(self.layers, cache)):
-                layer.self_attn.absorb(mixed[i], entry)
+                layer.self_attn.absorb(mixed[i], entry, compact=compact)
         else:
             for i, (layer, entry) in enumerate(zip(self.layers, cache)):
-                layer.self_attn.absorb(self.mix(feats, i, layer.dflare_norm), entry)
-        cache[0].ink_feats = feats[:, -_INK_FEATS_TAIL:] if L > _INK_FEATS_TAIL else feats
+                layer.self_attn.absorb(self.mix(feats, i, layer.dflare_norm), entry, compact=compact)
+        keep_tail = L if is_rewindable else _INK_FEATS_TAIL
+        cache[0].ink_feats = feats[:, -keep_tail:] if L > keep_tail else feats
 
     def draft(self, anchor: int, cache: list, count: Optional[int] = None,
               min_p1: float = 0.0, min_cum: float = 0.0, per_step_min_p: float = 0.0):
