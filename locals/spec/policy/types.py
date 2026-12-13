@@ -150,13 +150,20 @@ class StepCosts:
         probs_are_cumulative: bool,
     ) -> Tuple[int, ...]:
         """Accept proposals satisfying sunk-cost Step-0 and forward cumulative stopping laws."""
+        if len(tokens) != len(probs):
+            raise ValueError(f"tokens and probs must have equal length, got {len(tokens)} != {len(probs)}")
         kept = []
         cum = 1.0
-        p0_gate = min(self.min_p_more, self.verify_p0)
+        p0_gate = self.verify_p0
         for i, (tok, p) in enumerate(zip(tokens, probs)):
-            if not (math.isfinite(p) and p > 0.0):
+            if not (math.isfinite(p) and 0.0 < p <= 1.0):
                 break
-            cum = p if probs_are_cumulative else (cum * p)
+            if probs_are_cumulative:
+                if p > cum:
+                    break
+                cum = p
+            else:
+                cum = cum * p
             if not math.isfinite(cum):
                 break
             if i == 0:

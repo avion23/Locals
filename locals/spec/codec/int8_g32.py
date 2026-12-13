@@ -72,9 +72,11 @@ _KERNELS: Dict[str, Any] = {}
 
 def encode_array_cpu(arr: mx.array) -> mx.array:
     """Pure MLX/CPU encoder matching the Metal kernel bit-for-bit (including 0x7fc0 NaN sentinel)."""
-    if arr.dtype != mx.float32 or arr.shape[-1] % BLOCK != 0:
-        raise ValueError(f"encode_array requires float32 with last dim % 32 == 0, got {arr.dtype} {arr.shape}")
+    if arr.dtype != mx.float32 or arr.ndim < 1 or arr.shape[-1] % BLOCK != 0:
+        raise ValueError(f"encode_array requires float32 with ndim >= 1 and last dim % 32 == 0, got {arr.dtype} {arr.shape}")
     out_shape = (*arr.shape[:-1], arr.shape[-1] // BLOCK, PACKED_BYTES)
+    if arr.size == 0:
+        return mx.zeros(out_shape, dtype=mx.uint8)
     blocks = mx.contiguous(arr).reshape(-1, BLOCK)
     ubits = blocks.view(mx.uint32) & mx.array(0x7FFFFFFF, dtype=mx.uint32)
     amax_u = mx.max(ubits, axis=-1)
@@ -95,6 +97,8 @@ def decode_array_cpu(packed: mx.array) -> mx.array:
     if packed.dtype != mx.uint8 or packed.ndim < 2 or packed.shape[-1] != PACKED_BYTES:
         raise ValueError(f"decode_array requires uint8[..., 34], got {packed.dtype} {packed.shape}")
     out_shape = (*packed.shape[:-2], packed.shape[-2] * BLOCK)
+    if packed.size == 0:
+        return mx.zeros(out_shape, dtype=mx.float32)
     flat = mx.contiguous(packed).reshape(-1, PACKED_BYTES)
     codes = flat[:, :32].view(mx.int8).astype(mx.float32)
     bits = mx.contiguous(flat[:, 32:]).view(mx.uint16).reshape(-1)
@@ -109,12 +113,14 @@ def decode_array_cpu(packed: mx.array) -> mx.array:
 
 def encode_array(arr: mx.array, *, use_metal: bool = True) -> mx.array:
     """Quantize float32 ``(..., D)`` (``D % 32 == 0``) into uint8 ``(..., D // 32, 34)``."""
-    if arr.dtype != mx.float32 or arr.shape[-1] % BLOCK != 0:
-        raise ValueError(f"encode_array requires float32 with last dim % 32 == 0, got {arr.dtype} {arr.shape}")
+    if arr.dtype != mx.float32 or arr.ndim < 1 or arr.shape[-1] % BLOCK != 0:
+        raise ValueError(f"encode_array requires float32 with ndim >= 1 and last dim % 32 == 0, got {arr.dtype} {arr.shape}")
+    out_shape = (*arr.shape[:-1], arr.shape[-1] // BLOCK, PACKED_BYTES)
+    if arr.size == 0:
+        return mx.zeros(out_shape, dtype=mx.uint8)
     if use_metal and mx.metal.is_available():
         x = mx.contiguous(arr)
         n_blocks = x.size // BLOCK
-        out_shape = (*x.shape[:-1], x.shape[-1] // BLOCK, PACKED_BYTES)
         k = _KERNELS.get("enc")
         if k is None:
             k = _KERNELS["enc"] = mx.fast.metal_kernel(
@@ -140,10 +146,12 @@ def decode_array(packed: mx.array, *, use_metal: bool = True) -> mx.array:
     """Restore float32 ``(..., D)`` from uint8 ``(..., D // 32, 34)``."""
     if packed.dtype != mx.uint8 or packed.ndim < 2 or packed.shape[-1] != PACKED_BYTES:
         raise ValueError(f"decode_array requires uint8[..., 34], got {packed.dtype} {packed.shape}")
+    out_shape = (*packed.shape[:-2], packed.shape[-2] * BLOCK)
+    if packed.size == 0:
+        return mx.zeros(out_shape, dtype=mx.float32)
     if use_metal and mx.metal.is_available():
         x = mx.contiguous(packed)
         n_blocks = x.size // PACKED_BYTES
-        out_shape = (*x.shape[:-2], x.shape[-2] * BLOCK)
         k = _KERNELS.get("dec")
         if k is None:
             k = _KERNELS["dec"] = mx.fast.metal_kernel(
@@ -168,7 +176,7 @@ def decode_array(packed: mx.array, *, use_metal: bool = True) -> mx.array:
 def encode_prompt_cache(
     cache: List[Any],
     *,
-    enabled: bool = True,
+    enabled: bool = False,
     sync: bool = True,
 ) -> Tuple[List[Any], Optional[str]]:
     """Return a shallow-copied prompt cache with qualifying 4D recurrent float32 states compressed."""

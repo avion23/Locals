@@ -398,7 +398,7 @@ class CallStream:
         self.schemas: Dict[str, dict] = {}
         for t in tool_specs(tools):
             self.schemas[t["function"]["name"]] = param_schemas(t["function"].get("parameters"))
-        self.prev = [(name, json.loads(args)) for name, args in prev]  # (name, arguments) of the previous turn's calls
+        self.prev = [(name, _args_dict(args)) for name, args in prev]  # (name, arguments) of the previous turn's calls
         self.max_calls = max_calls
         self.ids: List[str] = []
         self.sent: List[str] = []
@@ -629,6 +629,18 @@ def split_reasoning(text: str, fmt=None, thinking: Optional[bool] = None) -> Tup
             return (body.strip(), "") if (thinking or opened) else ("", text)
         return reasoning.strip(), rest.lstrip("\n")
     return "", text
+
+
+def in_thinking(text: str, fmt=None, thinking: Optional[bool] = None) -> bool:
+    """Whether ``text`` is currently inside an unclosed thinking block."""
+    s = text.lstrip()
+    if fmt is not None and getattr(fmt, "opens_thinking", False):
+        return s.startswith(fmt.think_open) and fmt.think_close not in s[len(fmt.think_open):]
+    opened = s.startswith("<think>")
+    if thinking or opened:
+        body = s[len("<think>"):] if opened else text
+        return THINK_CLOSE not in body
+    return False
 
 
 def parse_reply(text: str, tools: Optional[List[dict]] = None, fmt=None,

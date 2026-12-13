@@ -600,9 +600,34 @@ _INK_END = "<|end_message|>"
 _INK_CALL = re.compile(r"<\|message_model\|>([^<]*)<\|content_invoke_tool_json\|>")
 
 
+def _ink_object(schema: dict, depth: int = 0) -> str:
+    """A JSON object schema's regex, compact: enforces ``{...}`` (never a scalar) and honours
+    ``properties``, ``required``, and ``additionalProperties``."""
+    ap = schema.get("additionalProperties")
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else None
+    extra = None
+    if ap is True:
+        extra = _JSTR + ":" + _json_value(max(0, 2 - depth), "")
+    elif isinstance(ap, dict):
+        val = _ink_value(ap, depth + 1) if depth < 2 else _json_value(0, "")
+        extra = _JSTR + ":" + val
+    if props and depth < 2 and (ap in (None, False) or len(props) <= 8):
+        req = schema.get("required")
+        required = {r for r in req if isinstance(r, str)} if isinstance(req, list) else set()
+        pieces = [(re.escape(json.dumps(p, ensure_ascii=False)) + ":" + _ink_value(sc, depth + 1), p in required)
+                  for p, sc in sorted(props.items()) if isinstance(p, str)]
+        if pieces:
+            return r"\{" + _ink_members(pieces, 0, False, extra=extra) + r"\}"
+    if ap is False:
+        return r"\{\}"
+    if extra is None:
+        extra = _JSTR + ":" + _json_value(max(0, 2 - depth), "")
+    return r"\{(" + extra + "(," + extra + r")*)?\}"
+
+
 def _ink_value(schema, depth: int = 0) -> str:
-    """A JSON value of the schema's type, compact: a string, a number, an enum's values, a list of its items' type;
-    any JSON value where the schema does not say (or says an object: its keys are the model's)."""
+    """A JSON value of the schema's type, compact: a string, a number, an enum's values, a list of its items' type,
+    or an object (with its properties and additionalProperties); any JSON value where the schema does not say."""
     from .oai import _types
 
     free = _json_value(3 - depth, "")
@@ -611,7 +636,7 @@ def _ink_value(schema, depth: int = 0) -> str:
     if isinstance(schema.get("enum"), list) and schema["enum"]:
         return "(" + "|".join(re.escape(json.dumps(v, ensure_ascii=False, separators=(",", ":"))) for v in schema["enum"]) + ")"
     types = _types(schema)
-    if not types or "object" in types:
+    if not types:
         return free
     alts = []
     if "string" in types:
@@ -627,22 +652,31 @@ def _ink_value(schema, depth: int = 0) -> str:
     if "array" in types:
         item = _ink_value(schema.get("items"), depth + 1) if depth < 2 else _json_value(0, "")
         alts.append(r"\[(" + item + "(," + item + r")*)?\]")
+    if "object" in types:
+        alts.append(_ink_object(schema, depth))
     if not alts:
         return free
     return alts[0] if len(alts) == 1 else "(" + "|".join(alts) + ")"
 
 
-def _ink_members(pieces, i: int, started: bool) -> str:
+def _ink_members(pieces, i: int, started: bool, extra: Optional[str] = None) -> str:
     """The members of a JSON object from ``pieces[i:]`` ((its regex, whether it must be there) each), in their
-    order with commas between those present; ``started``: one is written already."""
+    order with commas between those present; ``started``: one is written already. ``extra`` allows additional
+    key:value pairs before, between, and after declared properties when ``additionalProperties`` is open."""
     if i == len(pieces):
+        if extra:
+            return "(," + extra + ")*" if started else "(" + extra + "(," + extra + ")*)?"
         return ""
     rx, must = pieces[i]
     if started:
-        return ("," + rx if must else "(," + rx + ")?") + _ink_members(pieces, i + 1, True)
+        take = ("(," + extra + ")*" if extra else "") + "," + rx + _ink_members(pieces, i + 1, True, extra)
+        if must:
+            return take
+        return "(" + take + "|" + _ink_members(pieces, i + 1, True, extra) + ")" if extra else "(," + rx + ")?" + _ink_members(pieces, i + 1, True)
+    lead = "(" + extra + ",)*" if extra else ""
     if must:
-        return rx + _ink_members(pieces, i + 1, True)
-    return "(" + rx + _ink_members(pieces, i + 1, True) + "|" + _ink_members(pieces, i + 1, False) + ")"
+        return lead + rx + _ink_members(pieces, i + 1, True, extra)
+    return "(" + lead + rx + _ink_members(pieces, i + 1, True, extra) + "|" + _ink_members(pieces, i + 1, False, extra) + ")"
 
 
 class Inkling(ToolFormat):
@@ -709,17 +743,37 @@ class Inkling(ToolFormat):
         left to itself, writes them so too (``content`` before ``path``). In the schema's order a reply was not what
         the next request held in its place: the agent's whole step was read again, where the finished row's state
         was there to go on from."""
-        from .oai import param_schemas, tool_specs
+        from .oai import _resolved, param_schemas, tool_specs
 
         out = []
         for t in tool_specs(specs):
             fn = t["function"]
-            params = param_schemas(fn.get("parameters"))
-            req = fn["parameters"].get("required") if isinstance(fn.get("parameters"), dict) else None
+            raw_params = fn.get("parameters")
+            params = param_schemas(raw_params)
+            if isinstance(raw_params, str):
+                try:
+                    raw_params = json.loads(raw_params)
+                except ValueError:
+                    raw_params = {}
+            pdict = raw_params if isinstance(raw_params, dict) else {}
+            req = pdict.get("required")
             required = {r for r in req if isinstance(r, str)} if isinstance(req, list) else set()
+            ap = pdict.get("additionalProperties")
+            extra = None
+            if ap is True:
+                extra = _JSTR + ":" + _json_value(2, "")
+            elif isinstance(ap, dict):
+                extra = _JSTR + ":" + _ink_value(_resolved(ap, pdict), 1)
             pieces = [(re.escape(json.dumps(p, ensure_ascii=False)) + ":" + _ink_value(sc), p in required)
                       for p, sc in sorted(params.items())]
-            args = r"\{" + _ink_members(pieces, 0, False) + r"\}" if pieces else json_args_regex("")
+            if pieces and (ap in (None, False) or len(pieces) <= 8):
+                args = r"\{" + _ink_members(pieces, 0, False, extra=extra) + r"\}"
+            elif ap is False:
+                args = r"\{\}"
+            elif extra is not None:
+                args = r"\{(" + extra + "(," + extra + r")*)?\}"
+            else:
+                args = json_args_regex("")
             name = re.escape(fn["name"])
             out.append(re.escape(_INK_MSG) + name + re.escape("<|content_invoke_tool_json|>") + r'\{"name":"' + name
                        + '","args":' + args + r"\}" + re.escape(_INK_END))
@@ -749,16 +803,17 @@ class Inkling(ToolFormat):
         calls = self.parse_calls(raw[i:])
         sent = [(c.get("function") or {}).get("name") for c in msg.get("tool_calls") or []]
         args = [(c.get("function") or {}).get("arguments") for c in msg.get("tool_calls") or []]
-        if not calls or [n for n, _ in calls] != sent or [a for _, a in calls] != args:
+        if [n for n, _ in calls] != sent or [a for _, a in calls] != args:
             return msg
         if (msg.get("content") or "").strip() != (text or "").strip():
             return msg
         given = msg.get("reasoning_content")
         if isinstance(given, str) and given.strip() and given.strip() != (thought or "").strip():
             return msg
-        out = {**msg, "content": text or "",
-               "tool_calls": [{**c, "function": {**(c.get("function") or {}), "arguments": a}}
-                              for c, (_, a) in zip(msg["tool_calls"], calls)]}
+        out = {**msg, "content": text or ""}
+        if calls:
+            out["tool_calls"] = [{**c, "function": {**(c.get("function") or {}), "arguments": a}}
+                                 for c, (_, a) in zip(msg["tool_calls"], calls)]
         out.pop("reasoning_content", None)
         if thought:
             out["reasoning_content"] = thought
@@ -1326,6 +1381,7 @@ def chat_template(tokenizer) -> str:
 
 
 _EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_EFFORT_RANK = {"off": 0, "none": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
 
 
 def reasoning_efforts(template: str) -> Optional[List[str]]:
@@ -1338,15 +1394,19 @@ def reasoning_efforts(template: str) -> Optional[List[str]]:
 
 
 def effort_for(asked: str, allowed: List[str]) -> str:
-    """The value of ``allowed`` nearest to ``asked`` (OpenAI's none ... xhigh scale; a tie goes up)."""
+    """The value of ``allowed`` nearest to ``asked`` (OpenAI's none/off ... xhigh scale; a tie goes up)."""
     a = asked.strip().lower()
     if not allowed or a in allowed:
         return a if a in allowed or not allowed else allowed[0]
-    known = [x for x in allowed if x in _EFFORTS]
-    if a not in _EFFORTS or not known:
+    if a in _EFFORT_RANK and _EFFORT_RANK[a] == 0:
+        for off in ("none", "off"):
+            if off in allowed:
+                return off
+    known = [x for x in allowed if x in _EFFORT_RANK]
+    if a not in _EFFORT_RANK or not known:
         return allowed[0]
-    i = _EFFORTS.index(a)
-    return min(known, key=lambda x: (abs(_EFFORTS.index(x) - i), -_EFFORTS.index(x)))
+    i = _EFFORT_RANK[a]
+    return min(known, key=lambda x: (abs(_EFFORT_RANK[x] - i), -_EFFORT_RANK[x]))
 
 
 def detect(tokenizer) -> ToolFormat:
