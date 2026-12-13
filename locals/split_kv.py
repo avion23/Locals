@@ -234,7 +234,8 @@ class SplitKVCache(KVCache):
         self._tail_v = mx.concatenate([v, mx.zeros(v.shape[:2] + (need - have, v.shape[3]), v.dtype)], axis=2)
         mx.eval(self._tail_k, self._tail_v)
 
-    def update_and_fetch(self, keys: mx.array, values: mx.array) -> Tuple[mx.array, mx.array]:
+    def update_tail(self, keys: mx.array, values: mx.array) -> Tuple[Optional[mx.array], Optional[mx.array]]:
+        """Append ``(keys, values)`` into the private suffix slab without touching or concatenating ``prefix``."""
         prev = self._tail_len
         seq_len = keys.shape[2]
         if self._tail_k is None or (prev + seq_len) > self._tail_k.shape[2]:
@@ -261,6 +262,10 @@ class SplitKVCache(KVCache):
         self.offset = self.prefix_len + self._tail_len
         self._tail_k[..., prev : self._tail_len, :] = keys
         self._tail_v[..., prev : self._tail_len, :] = values
+        return self.tail_keys, self.tail_values
+
+    def update_and_fetch(self, keys: mx.array, values: mx.array) -> Tuple[mx.array, mx.array]:
+        self.update_tail(keys, values)
         return self.keys_and_values()
 
     def size(self) -> int:
@@ -777,7 +782,8 @@ class SharedBatchSplitKVCache(BatchKVCache):
         self._tail_v = mx.concatenate([v, mx.zeros(v.shape[:2] + (need - have, v.shape[3]), v.dtype)], axis=2)
         mx.eval(self._tail_k, self._tail_v)
 
-    def update_and_fetch(self, keys: mx.array, values: mx.array) -> Tuple[mx.array, mx.array]:
+    def update_tail(self, keys: mx.array, values: mx.array) -> Tuple[Optional[mx.array], Optional[mx.array]]:
+        """Append ``(keys, values)`` into the private tail slab without touching or concatenating ``prefix``."""
         prev = self._tail_idx
         seq_len = keys.shape[2]
         if self._tail_k is None or (prev + seq_len) > self._tail_k.shape[2]:
@@ -805,6 +811,10 @@ class SharedBatchSplitKVCache(BatchKVCache):
         self._idx = self.prefix.length + self._tail_idx
         self._tail_k[..., prev : self._tail_idx, :] = keys
         self._tail_v[..., prev : self._tail_idx, :] = values
+        return self.tail_keys, self.tail_values
+
+    def update_and_fetch(self, keys: mx.array, values: mx.array) -> Tuple[mx.array, mx.array]:
+        self.update_tail(keys, values)
         return self.keys_and_values()
 
     def prepare(self, *, left_padding=None, lengths=None, right_padding=None) -> None:

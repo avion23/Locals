@@ -96,7 +96,7 @@ def test_a_system_prompts_snapshot_comes_back_as_before(tmp_path):
 
 
 
-def test_int8_recurrent_state_codec_in_chain_cache_and_disk_cache(tmp_path):
+def test_int8_recurrent_state_codec_in_chain_cache_and_disk_cache(tmp_path, monkeypatch):
     import mlx.core as mx
     from locals import state_codec
     from locals.hybrid_batch import DiskPromptCache
@@ -107,6 +107,12 @@ def test_int8_recurrent_state_codec_in_chain_cache_and_disk_cache(tmp_path):
     mx.eval(gdn.state)
     raw_bytes = gdn[1].nbytes  # 65,536 bytes
 
+    # Default hot RAM & disk caches are exact float32 unless LOCALS_STATE_CODEC_INT8=1.
+    lru_exact = chain_cache(max_size=10, max_bytes=1 << 30)
+    lru_exact.insert_cache("m", [10, 20, 30], [gdn], cache_type="system")
+    assert lru_exact.nbytes == gdn[0].nbytes + raw_bytes
+
+    monkeypatch.setenv("LOCALS_STATE_CODEC_INT8", "1")
     lru = chain_cache(max_size=10, max_bytes=1 << 30)
     lru.insert_cache("m", [10, 20, 30], [gdn], cache_type="system")
     # Caller live tensor stays float32; stored entry is 3.765x compressed (34 bytes per 32 floats)
