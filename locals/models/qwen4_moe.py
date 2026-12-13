@@ -1038,7 +1038,7 @@ class Draft(nn.Module):
 
         thr0 = self.min_p if min_p1 is None else min_p1
         thr_cum = thr0 if min_cum is None else min_cum
-        marks = [(c.offset, getattr(c, "_idx", None)) for c in (own, extra)]
+        marks = [(c.offset, getattr(c, "_idx", None), getattr(c, "_tail_idx", None), getattr(c, "_tail_len", None)) for c in (own, extra)]
         tok, toks, probs, sure = mx.array([[anchor]], dtype=mx.int32), [], [], 1.0
         embed = body.embed_tokens(tok)
         h = pending[:, None].astype(embed.dtype)
@@ -1073,7 +1073,7 @@ class Draft(nn.Module):
             count == 2
             and (
                 (unconditional_two and (fused_readonly_ok or own_phys + 2 <= budget))
-                or (unroll and own_phys + 2 <= budget)
+                or (unroll and (fused_readonly_ok or own_phys + 2 <= budget))
             )
         )
         extra._scratch = True
@@ -1116,10 +1116,14 @@ class Draft(nn.Module):
             own._readonly_step = False
             extra._scratch = False
             extra._scratch_until = None
-            for c, (offset, idx) in zip((own, extra), marks):
+            for c, (offset, idx, tidx, tlen) in zip((own, extra), marks):
                 c.offset = offset
                 if idx is not None:
                     c._idx = idx
+                if tidx is not None:
+                    c._tail_idx = tidx
+                if tlen is not None:
+                    c._tail_len = tlen
         if return_lists:
             return toks, probs
         return mx.array(toks, dtype=mx.int32), mx.array(probs, dtype=mx.float32)
