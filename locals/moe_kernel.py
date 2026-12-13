@@ -15,6 +15,7 @@ from typing import Optional
 import mlx.core as mx
 
 _HEADER = """
+#pragma clang fp reassociate(off)
 constant float FP4[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
                           -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};  // e2m1 (mxfp4's values)
 // nibble i of w as a float, without an int -> float conversion (slow on Apple GPUs): OR-ed into the mantissa of
@@ -23,6 +24,29 @@ constant float FP4[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
 // nibble i of w read as e2m1 (mxfp4's sign, 2 exponent bits with bias 1, 1 mantissa bit), as half bits: sign to
 // bit 15, exponent and mantissa to bits 9-11; the value is then 2^-14 times e2m1's (its subnormal 0.5 too)
 #define E2M1(w, i) float(as_type<half>(ushort(((((w) >> (4 * (i))) & 0x8u) << 12) | ((((w) >> (4 * (i))) & 0x7u) << 9))))
+template <typename T> inline void load8_(const device T* p, thread float* xv) {
+    for (int i = 0; i < 8; i++) xv[i] = float(p[i]);
+}
+template <> inline void load8_<float>(const device float* p, thread float* xv) {
+    const float4 a = *((const device packed_float4*)p);
+    const float4 b = *((const device packed_float4*)(p + 4));
+    xv[0] = a.x; xv[1] = a.y; xv[2] = a.z; xv[3] = a.w;
+    xv[4] = b.x; xv[5] = b.y; xv[6] = b.z; xv[7] = b.w;
+}
+template <> inline void load8_<half>(const device half* p, thread float* xv) {
+    const float4 a = float4(*((const device packed_half4*)p));
+    const float4 b = float4(*((const device packed_half4*)(p + 4)));
+    xv[0] = a.x; xv[1] = a.y; xv[2] = a.z; xv[3] = a.w;
+    xv[4] = b.x; xv[5] = b.y; xv[6] = b.z; xv[7] = b.w;
+}
+template <> inline void load8_<bfloat16_t>(const device bfloat16_t* p, thread float* xv) {
+    const ushort4 a = ushort4(*((const device packed_ushort4*)p));
+    const ushort4 b = ushort4(*((const device packed_ushort4*)(p + 4)));
+    xv[0] = as_type<float>(uint(a.x) << 16); xv[1] = as_type<float>(uint(a.y) << 16);
+    xv[2] = as_type<float>(uint(a.z) << 16); xv[3] = as_type<float>(uint(a.w) << 16);
+    xv[4] = as_type<float>(uint(b.x) << 16); xv[5] = as_type<float>(uint(b.y) << 16);
+    xv[6] = as_type<float>(uint(b.z) << 16); xv[7] = as_type<float>(uint(b.w) << 16);
+}
 """
 
 _GROUP = r"""
@@ -125,9 +149,7 @@ _EXPERTS = r"""
                 const int p = order[p0 + c0 + c];
                 const int xr = GLU ? p / KE : p;
                 float xv[8];
-                for (int i = 0; i < 8; i++) {
-                    xv[i] = float(x[xr * K + kk + i]);
-                }
+                load8_(x + xr * K + kk, xv);
                 for (int r = 0; r < R; r++) {
                     float d0 = 0.0f, d1 = 0.0f;
                     for (int i = 0; i < 8; i++) {
@@ -147,7 +169,7 @@ _EXPERTS = r"""
                 const float g = simd_sum(a0[c][r]);
                 const float u = GLU ? simd_sum(a1[c][r]) : 0.0f;
                 if (lane == 0) {
-                    out[p * N + n0 + r] = GLU ? g / (1.0f + metal::exp(-g)) * u : g;
+                    out[p * N + n0 + r] = GLU ? (g < -88.0f ? 0.0f : g / (1.0f + metal::precise::exp(-g))) * u : g;
                 }
             }
         }

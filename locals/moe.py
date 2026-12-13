@@ -181,6 +181,7 @@ def route_topk(logits: mx.array, k: int, order: bool = False):
 # Weights are MLX's affine format with groups of 64: a group is a little-endian bit stream of 2 * BITS 32-bit words.
 
 _QDOT_HEADER = """
+#pragma clang fp reassociate(off)
 // Values 8c..8c+7 of a group as one integer: value i at bits BITS*i (3 bits: four 24-bit chunks in three words).
 // A chunk kept in a register is a uint up to 4 bits and a ulong from 5 (40 to 64 bits).
 template <bool WIDE> struct chunk_type { typedef uint type; };
@@ -203,6 +204,73 @@ inline ulong chunk8(const device uint32_t* wp, int c) {
     return v;  // (5 to 8 bits: 40 to 64 bits, which a uint cut short)
 }
 
+// Vectorized loader for a 64-weight group (WPG = 2 * BITS uint32 words) into 8 chunks: zero OOB overrun.
+template <int BITS, typename W>
+inline void load_group(const device uint32_t* wp, thread W* out) {
+    if constexpr (BITS == 2) {
+        const uint4 a = *((const device packed_uint4*)wp);
+        out[0] = W(a.x & 0xffffu); out[1] = W(a.x >> 16);
+        out[2] = W(a.y & 0xffffu); out[3] = W(a.y >> 16);
+        out[4] = W(a.z & 0xffffu); out[5] = W(a.z >> 16);
+        out[6] = W(a.w & 0xffffu); out[7] = W(a.w >> 16);
+    } else if constexpr (BITS == 3) {
+        const uint4 a = *((const device packed_uint4*)(wp + 0));
+        const uint2 b = *((const device packed_uint2*)(wp + 4));
+        out[0] = W(a.x & 0xffffffu);
+        out[1] = W((a.x >> 24) | ((a.y & 0xffffu) << 8));
+        out[2] = W((a.y >> 16) | ((a.z & 0xffu) << 16));
+        out[3] = W(a.z >> 8);
+        out[4] = W(a.w & 0xffffffu);
+        out[5] = W((a.w >> 24) | ((b.x & 0xffffu) << 8));
+        out[6] = W((b.x >> 16) | ((b.y & 0xffu) << 16));
+        out[7] = W(b.y >> 8);
+    } else if constexpr (BITS == 4) {
+        const uint4 a = *((const device packed_uint4*)(wp + 0));
+        const uint4 b = *((const device packed_uint4*)(wp + 4));
+        out[0] = W(a.x); out[1] = W(a.y); out[2] = W(a.z); out[3] = W(a.w);
+        out[4] = W(b.x); out[5] = W(b.y); out[6] = W(b.z); out[7] = W(b.w);
+    } else if constexpr (BITS == 5) {
+        const uint4 a = *((const device packed_uint4*)(wp + 0));
+        const uint4 b = *((const device packed_uint4*)(wp + 4));
+        const uint2 c = *((const device packed_uint2*)(wp + 8));
+        out[0] = W(ulong(a.x) | (ulong(a.y) << 32));
+        out[1] = W((ulong(a.y) >> 8) | (ulong(a.z) << 24));
+        out[2] = W((ulong(a.z) >> 16) | (ulong(a.w) << 16));
+        out[3] = W((ulong(a.w) >> 24) | (ulong(b.x) << 8));
+        out[4] = W(ulong(b.y) | (ulong(b.z) << 32));
+        out[5] = W((ulong(b.z) >> 8) | (ulong(b.w) << 24));
+        out[6] = W((ulong(b.w) >> 16) | (ulong(c.x) << 16));
+        out[7] = W((ulong(c.x) >> 24) | (ulong(c.y) << 8));
+    } else if constexpr (BITS == 6) {
+        const uint4 a = *((const device packed_uint4*)(wp + 0));
+        const uint4 b = *((const device packed_uint4*)(wp + 4));
+        const uint4 c = *((const device packed_uint4*)(wp + 8));
+        out[0] = W(ulong(a.x) | (ulong(a.y) << 32));
+        out[1] = W((ulong(a.y) >> 16) | (ulong(a.z) << 16));
+        out[2] = W(ulong(a.w) | (ulong(b.x) << 32));
+        out[3] = W((ulong(b.x) >> 16) | (ulong(b.y) << 16));
+        out[4] = W(ulong(b.z) | (ulong(b.w) << 32));
+        out[5] = W((ulong(b.w) >> 16) | (ulong(c.x) << 16));
+        out[6] = W(ulong(c.y) | (ulong(c.z) << 32));
+        out[7] = W((ulong(c.z) >> 16) | (ulong(c.w) << 16));
+    } else if constexpr (BITS == 8) {
+        const uint4 a = *((const device packed_uint4*)(wp + 0));
+        const uint4 b = *((const device packed_uint4*)(wp + 4));
+        const uint4 c = *((const device packed_uint4*)(wp + 8));
+        const uint4 d = *((const device packed_uint4*)(wp + 12));
+        out[0] = W(ulong(a.x) | (ulong(a.y) << 32));
+        out[1] = W(ulong(a.z) | (ulong(a.w) << 32));
+        out[2] = W(ulong(b.x) | (ulong(b.y) << 32));
+        out[3] = W(ulong(b.z) | (ulong(b.w) << 32));
+        out[4] = W(ulong(c.x) | (ulong(c.y) << 32));
+        out[5] = W(ulong(c.z) | (ulong(c.w) << 32));
+        out[6] = W(ulong(d.x) | (ulong(d.y) << 32));
+        out[7] = W(ulong(d.z) | (ulong(d.w) << 32));
+    } else {
+        for (int c = 0; c < 8; c++) out[c] = W(chunk8<BITS>(wp, c));
+    }
+}
+
 // The 8 inputs of a chunk divided by 2^(BITS*i), so a value is masked in place, not shifted (as MLX's qmv does);
 // a power of two scales a float exactly. BITS * 8 > 32 (5 to 8 bits) does not fit a uint: shifted there.
 // 3 bits: a masked value (below 2^23) becomes a float without an int-to-float conversion, ORed into the mantissa of
@@ -218,11 +286,12 @@ template <> inline void load8_<half>(const device half* p, thread float* xv) {
     xv[4] = b.x; xv[5] = b.y; xv[6] = b.z; xv[7] = b.w;
 }
 template <> inline void load8_<bfloat16_t>(const device bfloat16_t* p, thread float* xv) {
-    const uint4 u = *((const device packed_uint4*)p);
-    xv[0] = as_type<float>(u.x << 16); xv[1] = as_type<float>(u.x & 0xffff0000u);
-    xv[2] = as_type<float>(u.y << 16); xv[3] = as_type<float>(u.y & 0xffff0000u);
-    xv[4] = as_type<float>(u.z << 16); xv[5] = as_type<float>(u.z & 0xffff0000u);
-    xv[6] = as_type<float>(u.w << 16); xv[7] = as_type<float>(u.w & 0xffff0000u);
+    const ushort4 a = ushort4(*((const device packed_ushort4*)p));
+    const ushort4 b = ushort4(*((const device packed_ushort4*)(p + 4)));
+    xv[0] = as_type<float>(uint(a.x) << 16); xv[1] = as_type<float>(uint(a.y) << 16);
+    xv[2] = as_type<float>(uint(a.z) << 16); xv[3] = as_type<float>(uint(a.w) << 16);
+    xv[4] = as_type<float>(uint(b.x) << 16); xv[5] = as_type<float>(uint(b.y) << 16);
+    xv[6] = as_type<float>(uint(b.z) << 16); xv[7] = as_type<float>(uint(b.w) << 16);
 }
 
 template <int BITS>
@@ -271,7 +340,7 @@ _UP_SRC = """
     const uint lane = thread_index_in_simdgroup;
     const uint S = nslots[0];
     const uint j0 = (sgid % NB) * R, p = sgid / NB;
-    if (p >= S || lane >= NG) return;
+    if (p >= S) return;
     const uint e = inds[order[p]];
     if (p > 0 && inds[order[p - 1]] == e) return;  // not its run's first slot: that one's simdgroup serves it
     uint q_end = p + 1;
@@ -280,33 +349,37 @@ _UP_SRC = """
     const size_t row0 = size_t(EB) * 2 * I + j0;  // the units' gate rows; their up rows are I further
     typename chunk_type<(BITS * 8 > 32)>::type wg[R][8], wu[R][8];
     float sg[R], bg[R], su[R], bu[R];
-    for (int r = 0; r < R; r++) {
-        for (int c = 0; c < 8; c++) {
-            wg[r][c] = chunk8<BITS>(WB + (row0 + r) * ROWW + g * WPG, c);
-            wu[r][c] = chunk8<BITS>(WB + (row0 + r + I) * ROWW + g * WPG, c);
+    if (lane < NG) {
+        for (int r = 0; r < R; r++) {
+            load_group<BITS>(WB + (row0 + r) * ROWW + g * WPG, wg[r]);
+            load_group<BITS>(WB + (row0 + r + I) * ROWW + g * WPG, wu[r]);
+            sg[r] = float(SB[(row0 + r) * NG + g]);
+            bg[r] = float(BB[(row0 + r) * NG + g]);
+            su[r] = float(SB[(row0 + r + I) * NG + g]);
+            bu[r] = float(BB[(row0 + r + I) * NG + g]);
         }
-        sg[r] = float(SB[(row0 + r) * NG + g]);
-        bg[r] = float(BB[(row0 + r) * NG + g]);
-        su[r] = float(SB[(row0 + r + I) * NG + g]);
-        bu[r] = float(BB[(row0 + r + I) * NG + g]);
     }
     for (uint q = p; q < q_end; q++) {
         const uint slot = order[q], t = slot / K;
         const device T* xr = x + size_t(t) * D + g * 64;
         float qg[R], qu[R], xs = 0.0f;
         for (int r = 0; r < R; r++) { qg[r] = 0.0f; qu[r] = 0.0f; }
-        for (int c = 0; c < 8; c++) {
-            float xv[8];
-            load8_<T>(xr + c * 8, xv);
-            xs += ((xv[0] + xv[1]) + (xv[2] + xv[3])) + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
-            prescale8<BITS>(xv);
-            for (int r = 0; r < R; r++) {
-                qg[r] += qdot8<BITS>(wg[r][c], xv);
-                qu[r] += qdot8<BITS>(wu[r][c], xv);
+        if (lane < NG) {
+            for (int c = 0; c < 8; c++) {
+                float xv[8];
+                load8_<T>(xr + c * 8, xv);
+                xs += ((xv[0] + xv[1]) + (xv[2] + xv[3])) + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+                prescale8<BITS>(xv);
+                for (int r = 0; r < R; r++) {
+                    qg[r] += qdot8<BITS>(wg[r][c], xv);
+                    qu[r] += qdot8<BITS>(wu[r][c], xv);
+                }
             }
         }
         for (int r = 0; r < R; r++) {  // (one group a lane: the simd_sum is each row's whole sum)
-            const T gt = T(simd_sum(sg[r] * qg[r] + bg[r] * xs)), ut = T(simd_sum(su[r] * qu[r] + bu[r] * xs));
+            const float pv = lane < NG ? (sg[r] * qg[r] + bg[r] * xs) : 0.0f;
+            const float pu = lane < NG ? (su[r] * qu[r] + bu[r] * xs) : 0.0f;
+            const T gt = T(simd_sum(pv)), ut = T(simd_sum(pu));
             if (lane == 0) {
                 const T sig = T(1.0f / (1.0f + metal::exp(-float(gt))));
                 const T act = T(float(gt) * float(sig));
@@ -338,7 +411,7 @@ _DOWN_SRC = """
     for (int r = 0; r < R; r++) {
         const size_t wrow = size_t(EB) * D + row0 + r * RPS;
         const device uint32_t* wp = WB + wrow * ROWW + g * WPG;
-        for (int c = 0; c < 8; c++) wd[r][c] = chunk8<BITS>(wp, c);
+        load_group<BITS>(wp, wd[r]);
         sc[r] = float(SB[wrow * NG + g]);
         bi[r] = float(BB[wrow * NG + g]);
     }
@@ -548,117 +621,138 @@ EXPERT_MAX_ROWS = 16  # more tokens (a prompt): gather_qmm, sorted, reads each e
 # From this many tokens a simdgroup of experts_up takes 2 hidden units and a lane of experts_down 4 output rows; fewer
 # tokens have too few simdgroups to spread over the GPU that way.
 EXPERT_ROWS_FROM = 4
-EXPERT_COMPACT_FROM = 5  # from 5 rows (40+ slots), compact unique-expert runs with 128-bit uint4 4-bit weight loads
+EXPERT_COMPACT_FROM = 5  # from 5 rows (40+ slots), compact unique-expert runs with vectorized group weight loads
 
-_UP_COMPACT4_SRC = """
-    #define UNROLL_MOE _Pragma("clang loop unroll(full)")
-    constexpr int NG = D / 64, ROWW = NG * 8;
+_UP_COMPACT_SRC = """
+    constexpr int NG = D / 64, WPG = 2 * BITS;
+    constexpr uint ROWW = NG * WPG, NB = I / R;
     const uint sgid = thread_position_in_grid.x / 32;
     const uint lane = thread_index_in_simdgroup;
-    const uint u = sgid / I, j0 = sgid % I;
-    if (u >= n_uniq[0] || lane >= NG) return;
-    const uint p = run_p[u], q_end = run_end[u];
-    const uint e = inds[order[p]];
-    const size_t row0 = size_t(e) * 2 * I + j0;
-    const device uint32_t* wpg = w + row0 * ROWW + lane * 8;
-    const device uint32_t* wpu = w + (row0 + I) * ROWW + lane * 8;
-    const uint4 wg0 = *((const device packed_uint4*)(wpg + 0));
-    const uint4 wg1 = *((const device packed_uint4*)(wpg + 4));
-    const uint4 wu0 = *((const device packed_uint4*)(wpu + 0));
-    const uint4 wu1 = *((const device packed_uint4*)(wpu + 4));
-    const float sg = float(scales[row0 * NG + lane]), bg = float(biases[row0 * NG + lane]);
-    const float su = float(scales[(row0 + I) * NG + lane]), bu = float(biases[(row0 + I) * NG + lane]);
-    const uint gws[8] = {wg0.x, wg0.y, wg0.z, wg0.w, wg1.x, wg1.y, wg1.z, wg1.w};
-    const uint uws[8] = {wu0.x, wu0.y, wu0.z, wu0.w, wu1.x, wu1.y, wu1.z, wu1.w};
-
-    for (uint q = p; q < q_end; q++) {
-        const uint slot = order[q], t = slot / K;
-        const device T* xr = x + size_t(t) * D + lane * 64;
-        float qg = 0.0f, qu = 0.0f, xs = 0.0f;
-        UNROLL_MOE for (int c = 0; c < 8; c++) {
-            float xv[8];
-            load8_<T>(xr + c * 8, xv);
-            xs += ((xv[0] + xv[1]) + (xv[2] + xv[3])) + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
-            prescale8<4>(xv);
-            qg += qdot8<4>(gws[c], xv);
-            qu += qdot8<4>(uws[c], xv);
-        }
-        const T gt = T(simd_sum(sg * qg + bg * xs)), ut = T(simd_sum(su * qu + bu * xs));
-        if (lane == 0) {
-            const T sig = T(1.0f / (1.0f + metal::exp(-float(gt))));
-            const T act = T(float(gt) * float(sig));
-            h[size_t(slot) * I + j0] = T(float(act) * float(ut));
-        }
-    }
-    #undef UNROLL_MOE
-"""
-
-_DOWN_COMPACT4_SRC = """
-    #define UNROLL_MOE _Pragma("clang loop unroll(full)")
-    constexpr int NG = I / 64, RPS = 32 / NG, ROWW = NG * 8;
-    const uint sgid = thread_position_in_grid.x / 32;
-    const uint lane = thread_index_in_simdgroup;
-    const uint u = sgid / (D / RPS), rb = sgid % (D / RPS);
-    const uint g = lane % NG, row0 = rb * RPS + lane / NG;
+    const uint u = sgid / NB, j0 = (sgid % NB) * R;
     if (u >= n_uniq[0]) return;
     const uint p = run_p[u], q_end = run_end[u];
     const uint e = inds[order[p]];
-    const size_t wrow = size_t(e) * D + row0;
-    const device uint32_t* wp = w + wrow * ROWW + g * 8;
-    const uint4 wd0 = *((const device packed_uint4*)(wp + 0));
-    const uint4 wd1 = *((const device packed_uint4*)(wp + 4));
-    const float sc = float(scales[wrow * NG + g]), bi = float(biases[wrow * NG + g]);
-    const uint dws[8] = {wd0.x, wd0.y, wd0.z, wd0.w, wd1.x, wd1.y, wd1.z, wd1.w};
+    const size_t row0 = size_t(e) * 2 * I + j0;
+    typename chunk_type<(BITS * 8 > 32)>::type wg[R][8], wu[R][8];
+    float sg[R], bg[R], su[R], bu[R];
+    if (lane < NG) {
+        for (int r = 0; r < R; r++) {
+            load_group<BITS>(w + (row0 + r) * ROWW + lane * WPG, wg[r]);
+            load_group<BITS>(w + (row0 + r + I) * ROWW + lane * WPG, wu[r]);
+            sg[r] = float(scales[(row0 + r) * NG + lane]);
+            bg[r] = float(biases[(row0 + r) * NG + lane]);
+            su[r] = float(scales[(row0 + r + I) * NG + lane]);
+            bu[r] = float(biases[(row0 + r + I) * NG + lane]);
+        }
+    }
+    for (uint q = p; q < q_end; q++) {
+        const uint slot = order[q], t = slot / K;
+        const device T* xr = x + size_t(t) * D + lane * 64;
+        float qg[R], qu[R], xs = 0.0f;
+        for (int r = 0; r < R; r++) { qg[r] = 0.0f; qu[r] = 0.0f; }
+        if (lane < NG) {
+            for (int c = 0; c < 8; c++) {
+                float xv[8];
+                load8_<T>(xr + c * 8, xv);
+                xs += ((xv[0] + xv[1]) + (xv[2] + xv[3])) + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+                prescale8<BITS>(xv);
+                for (int r = 0; r < R; r++) {
+                    qg[r] += qdot8<BITS>(wg[r][c], xv);
+                    qu[r] += qdot8<BITS>(wu[r][c], xv);
+                }
+            }
+        }
+        for (int r = 0; r < R; r++) {
+            const float pv = lane < NG ? (sg[r] * qg[r] + bg[r] * xs) : 0.0f;
+            const float pu = lane < NG ? (su[r] * qu[r] + bu[r] * xs) : 0.0f;
+            const T gt = T(simd_sum(pv)), ut = T(simd_sum(pu));
+            if (lane == 0) {
+                const T sig = T(1.0f / (1.0f + metal::exp(-float(gt))));
+                const T act = T(float(gt) * float(sig));
+                h[size_t(slot) * I + j0 + r] = T(float(act) * float(ut));
+            }
+        }
+    }
+"""
 
+_DOWN_COMPACT_SRC = """
+    constexpr int NG = I / 64, WPG = 2 * BITS, RPS = 32 / NG;
+    constexpr uint ROWW = NG * WPG, ROWS = RPS * R;
+    const uint sgid = thread_position_in_grid.x / 32;
+    const uint lane = thread_index_in_simdgroup;
+    const uint rb = sgid % (D / ROWS), u = sgid / (D / ROWS);
+    const uint g = lane % NG, row0 = rb * ROWS + lane / NG;
+    if (u >= n_uniq[0]) return;
+    const uint p = run_p[u], q_end = run_end[u];
+    const uint e = inds[order[p]];
+    typename chunk_type<(BITS * 8 > 32)>::type wd[R][8];
+    float sc[R], bi[R];
+    for (int r = 0; r < R; r++) {
+        const size_t wrow = size_t(e) * D + row0 + r * RPS;
+        load_group<BITS>(w + wrow * ROWW + g * WPG, wd[r]);
+        sc[r] = float(scales[wrow * NG + g]);
+        bi[r] = float(biases[wrow * NG + g]);
+    }
     for (uint q = p; q < q_end; q++) {
         const uint slot = order[q];
         const device T* hr = h + size_t(slot) * I + g * 64;
-        float qv = 0.0f, xs = 0.0f;
-        UNROLL_MOE for (int c = 0; c < 8; c++) {
+        float qv[R], xs = 0.0f;
+        for (int r = 0; r < R; r++) qv[r] = 0.0f;
+        for (int c = 0; c < 8; c++) {
             float xv[8];
             load8_<T>(hr + c * 8, xv);
             xs += ((xv[0] + xv[1]) + (xv[2] + xv[3])) + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
-            prescale8<4>(xv);
-            qv += qdot8<4>(dws[c], xv);
+            prescale8<BITS>(xv);
+            for (int r = 0; r < R; r++) qv[r] += qdot8<BITS>(wd[r][c], xv);
         }
-        float pv = sc * qv + bi * xs;
-        for (uint off = NG / 2; off > 0; off /= 2) pv += simd_shuffle_xor(pv, off);
-        if (g == 0) ys[size_t(slot) * D + row0] = T(pv);
+        for (int r = 0; r < R; r++) {
+            float pv = sc[r] * qv[r] + bi[r] * xs;
+            for (uint off = NG / 2; off > 0; off /= 2) pv += simd_shuffle_xor(pv, off);
+            if (g == 0) ys[size_t(slot) * D + row0 + r * RPS] = T(pv);
+        }
     }
-    #undef UNROLL_MOE
 """
 
 
-def experts_compact_4bit(x: mx.array, inds: mx.array, order: mx.array, run_p: mx.array, run_end: mx.array,
-                         n_uniq: mx.array, gate_up, down) -> mx.array:
-    """Bit-exact compact unique-expert 4-bit routed MLP (gate_up + swiglu + down -> raw (S, D)) for R >= 5 rows."""
+def experts_compact(x: mx.array, inds: mx.array, order: mx.array, run_p: mx.array, run_end: mx.array,
+                    n_uniq: mx.array, gate_up, down) -> mx.array:
+    """Bit-exact compact unique-expert routed MLP (gate_up + swiglu + down -> raw (S, D)) for 2/3/4/5/6/8-bit affine."""
     global _up_compact_kernel, _down_compact_kernel
     if _up_compact_kernel is None:
         _up_compact_kernel = mx.fast.metal_kernel(
-            name="locals_experts_up_compact4",
+            name="locals_experts_up_compact",
             input_names=["x", "inds", "order", "w", "scales", "biases", "run_p", "run_end", "n_uniq"],
-            output_names=["h"], source=_UP_COMPACT4_SRC, header=_QDOT_HEADER)
+            output_names=["h"], source=_UP_COMPACT_SRC, header=_QDOT_HEADER)
         _down_compact_kernel = mx.fast.metal_kernel(
-            name="locals_experts_down_compact4",
+            name="locals_experts_down_compact",
             input_names=["h", "inds", "order", "w", "scales", "biases", "run_p", "run_end", "n_uniq"],
-            output_names=["ys"], source=_DOWN_COMPACT4_SRC, header=_QDOT_HEADER)
+            output_names=["ys"], source=_DOWN_COMPACT_SRC, header=_QDOT_HEADER)
     T_, D = x.shape
     K = inds.shape[-1]
     I = gate_up["weight"].shape[1] // 2
+    E_up = gate_up["weight"].shape[0]
+    E_dn = down["weight"].shape[0]
     S = T_ * K
+    r_up = 2 if I % 2 == 0 else 1
     rps = 32 // (I // 64)
+    r_dn = 4 if D % (4 * rps) == 0 else 1
     flat_inds = inds.reshape(-1)
     wu, su, bu = _experts_buffers(gate_up)
     wd, sd, bd = _experts_buffers(down)
     (h,) = _up_compact_kernel(
         inputs=[x, flat_inds, order, wu, su, bu, run_p, run_end, n_uniq],
-        template=[("T", x.dtype), ("D", D), ("I", I), ("K", K)],
-        grid=(S * I * 32, 1, 1), threadgroup=(128, 1, 1), output_shapes=[(S, I)], output_dtypes=[x.dtype])
+        template=[("T", x.dtype), ("BITS", gate_up.bits), ("D", D), ("I", I), ("K", K), ("R", r_up)],
+        grid=(min(S, E_up) * (I // r_up) * 32, 1, 1), threadgroup=(128, 1, 1),
+        output_shapes=[(S, I)], output_dtypes=[x.dtype])
     (ys,) = _down_compact_kernel(
         inputs=[h, flat_inds, order, wd, sd, bd, run_p, run_end, n_uniq],
-        template=[("T", x.dtype), ("D", D), ("I", I), ("K", K)],
-        grid=(S * (D // rps) * 32, 1, 1), threadgroup=(128, 1, 1), output_shapes=[(S, D)], output_dtypes=[x.dtype])
+        template=[("T", x.dtype), ("BITS", down.bits), ("D", D), ("I", I), ("K", K), ("R", r_dn)],
+        grid=(min(S, E_dn) * (D // (rps * r_dn)) * 32, 1, 1), threadgroup=(128, 1, 1),
+        output_shapes=[(S, D)], output_dtypes=[x.dtype])
     return ys
+
+
+experts_compact_4bit = experts_compact
 
 
 def _up_wide(D: int) -> bool:

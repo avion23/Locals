@@ -254,9 +254,13 @@ class FusedGatedDeltaNet(nn.Module):
                 # recurrent state after every token, and what rebuilds the conv state
                 cache.token_states = outs[3]
                 cache.token_conv = (cache[0], proj[..., : self.conv_dim])
+            else:
+                cache.token_states = cache.token_conv = None
             cache[0], cache[1] = outs[1], outs[2]
             cache.advance(S)
             return y
+        if cache is not None:
+            cache.token_states = cache.token_conv = None
         if held is not None:
             raise RuntimeError("a parked row needs the fused single-token step (hybrid_batch's park)")
         c, v = self.conv_dim, self.value_dim

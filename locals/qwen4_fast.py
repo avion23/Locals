@@ -26,10 +26,12 @@ chosen logits' softmax is float32).
 
 from __future__ import annotations
 
+import math
 import os
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 from mlx_lm.models.cache import ArraysCache, BatchKVCache
 
 from .fuse import FusedGatedDeltaNet, _concat_quantized, _fusable
@@ -66,6 +68,17 @@ template <typename T> inline float4 round_f4_(float4 v) {
     return float4(float(T(v.x)), float(T(v.y)), float(T(v.z)), float(T(v.w)));
 }
 inline float sigmoid_(float x) { return 1.0f / (1.0f + metal::precise::exp(-x)); }
+inline float rope_angle_(int p_i, float ch, float cl) {
+    const int p_q = p_i / 4096;
+    const float p_hi = float(p_q) * 4096.0f, p_lo = float(p_i - p_q * 4096);
+    const float phi_h = p_hi * ch, plo_h = metal::fma(p_hi, ch, -phi_h);
+    const float phi_l = p_lo * ch, plo_l = metal::fma(p_lo, ch, -phi_l);
+    float s = (phi_h - metal::rint(phi_h)) + (phi_l - metal::rint(phi_l));
+    s -= metal::rint(s);
+    float rem = s + (plo_h + plo_l + metal::fma(p_hi, cl, p_lo * cl));
+    rem -= metal::rint(rem);
+    return metal::fma(rem, 6.2831854820251465f, rem * -1.7484555314695172e-7f);
+}
 #define TOP1_PUSH(v_expr, idx_expr) do { \
     const float v_ = (v_expr); \
     const int ix_ = (idx_expr); \
@@ -279,12 +292,16 @@ _ROUTE = """
     const uint tid = thread_position_in_threadgroup.x;
     threadgroup uint pick_e[(NR > 1 || K > 32 || SH) ? S : 1];
     threadgroup float pick_p[(NR > 1 || K > 32 || SH) ? S : 1];
+    threadgroup uint sorted_e[(WANT_RUNS && (NR > 1 || K > 32 || SH)) ? S : 1];
     uint my_e = 0;
     float my_p = 0.0f, v0 = 0.0f;
     if (sg < NR) {
         float lg[PER];
         uint taken = 0;
-        for (int i = 0; i < PER; i++) lg[i] = float(logits[sg * W + lane + 32 * i]);
+        for (int i = 0; i < PER; i++) {
+            const float v = float(logits[sg * W + lane + 32 * i]);
+            lg[i] = isnan(v) ? -INFINITY : v;
+        }
         for (int k = 0; k < K; k++) {
             float bv = -INFINITY;
             uint bi = E;
@@ -297,7 +314,10 @@ _ROUTE = """
             if (mi % 32 == lane) taken |= 1u << (mi / 32);
             if constexpr (NR == 1 && K <= 32 && !SH) {
                 if (k == 0) v0 = mv;
-                if (int(lane) == k) { my_e = mi; my_p = metal::exp(mv - v0); }
+                if (int(lane) == k) {
+                    my_e = mi;
+                    my_p = isfinite(v0) ? metal::precise::exp(mv - v0) : (mv == v0 ? 1.0f : 0.0f);
+                }
             } else if (lane == 0) {
                 pick_e[sg * KK + k] = mi; pick_p[sg * KK + k] = mv;
             }
@@ -315,18 +335,30 @@ _ROUTE = """
                 rnk += (ej < my_e || (ej == my_e && j < int(lane))) ? 1u : 0u;
             }
             order[rnk] = lane;
+            if constexpr (WANT_RUNS) {
+                run_p[lane] = lane;
+                run_end[lane] = lane + 1;
+            }
         }
-        if (lane == 0) gate[0] = sigmoid_(float(logits[E]));
+        if (lane == 0) {
+            gate[0] = sigmoid_(float(logits[E]));
+            if constexpr (WANT_RUNS) n_uniq[0] = K;
+        }
         return;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg < NR && lane == 0) {
         const float p0 = pick_p[sg * KK];
         float z = 0.0f;
-        for (int k = 0; k < K; k++) z += metal::exp(pick_p[sg * KK + k] - p0);
+        for (int k = 0; k < K; k++) {
+            const float pk = pick_p[sg * KK + k];
+            const float w = isfinite(p0) ? metal::precise::exp(pk - p0) : (pk == p0 ? 1.0f : 0.0f);
+            pick_p[sg * KK + k] = w;
+            z += w;
+        }
         for (int k = 0; k < K; k++) {
             inds[sg * KK + k] = pick_e[sg * KK + k];
-            weights[sg * KK + k] = metal::exp(pick_p[sg * KK + k] - p0) / z;
+            weights[sg * KK + k] = pick_p[sg * KK + k] / z;
         }
         gate[sg] = sigmoid_(float(logits[sg * W + E]));
         if (SH) { inds[sg * KK + K] = E; weights[sg * KK + K] = gate[sg]; }
@@ -336,11 +368,9 @@ _ROUTE = """
         uint rnk = 0;
         for (uint j = 0; j < S; j++) rnk += (pick_e[j] < e || (pick_e[j] == e && j < tid)) ? 1u : 0u;
         order[rnk] = tid;
+        if constexpr (WANT_RUNS) sorted_e[rnk] = e;
     }
-    if constexpr (WANT_RUNS && (NR > 1 || K > 32) && !SH) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        threadgroup uint sorted_e[NR > 1 || K > 32 ? S : 1];
-        if (tid < S) sorted_e[tid] = pick_e[order[tid]];
+    if constexpr (WANT_RUNS) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) {
             uint u = 0;
@@ -436,13 +466,13 @@ _HEADS = """
     float part = 0.0f;
     for (int d = lane; d < dims; d += 32) { const float v = float(x[d]); part += v * v; }
     const float r = metal::precise::rsqrt(simd_sum(part) / float(dims) + prm[0]);
-    const float p_row = pos[row];
+    const int p_row = pos[row];
     for (int i = lane; i < HALF; i += 32) {
         const int o = i + HALF;
         const float v0 = float(T(float(x[i]) * r * w[i]));
         const float v1 = float(T(float(x[o]) * r * w[o]));
         float cs;
-        const float sn = metal::precise::sincos(p_row * inv[i], cs);
+        const float sn = metal::precise::sincos(rope_angle_(p_row, inv[i], inv[HALF + i]), cs);
         dst[i] = T(v0 * cs - v1 * sn);
         dst[o] = T(v1 * cs + v0 * sn);
     }
@@ -525,16 +555,20 @@ _SELECT_TOPK = """
     const uint fin = uint(max(meta[row * 4], 0));
     const uint complete = min(fin, G);
     device uint* out = gid + size_t(row) * uint(TAKE);
+    if (uint(TAKE) == 0u) return;
     if (complete <= uint(TAKE)) {
         // Preserve unique indices 0..TAKE-1 so indices >= complete carry scores == -INFINITY and are masked out.
         for (uint i = tid; i < uint(TAKE); i += TG) out[i] = i;
         return;
     }
     auto s = scores + size_t(row) * G;
-    // Strict order-preserving bijection on {-inf, NaN} U [0, +inf]: maps -inf and NaN strictly to 0u,
-    // while mapping 0.0f -> 1u and all finite/positive-inf scores monotonically into [1u, 0x7fffffffu].
+    // Bitwise IEEE-754 total-order flip: immune to Metal FTZ/DAZ subnormal flushing and fast-math NaN quirks.
+    // Maps NaN -> 0u, -inf -> 0x007fffffu, negative floats -> ~u, +/-0.0 -> 0x80000000u, positive -> u ^ 0x80000000u.
     auto key_of = [](float x) -> uint {
-        return (x >= 0.0f) ? min((as_type<uint>(x + 0.0f) & 0x7fffffffu) + 1u, 0x7fffffffu) : 0u;
+        uint u = as_type<uint>(x);
+        if ((u & 0x7fffffffu) > 0x7f800000u) return 0u;
+        if (u == 0x80000000u) u = 0u;
+        return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
     };
     threadgroup atomic_uint hist[BINS];
     threadgroup uint cands[CANDS];
@@ -544,7 +578,7 @@ _SELECT_TOPK = """
     threadgroup uint thr[3];
     uint prefix = 0u, pmask = 0u, wanted = uint(TAKE);
     bool gathered = false, all = false;
-    for (int high = 30; high >= 0 && !all; high -= int(BITS)) {
+    for (int high = 31; high >= 0 && !all; high -= int(BITS)) {
         const uint width = min(BITS, uint(high) + 1u);
         const uint shift = uint(high) + 1u - width;
         const uint bins = 1u << width;
@@ -593,7 +627,7 @@ _SELECT_TOPK = """
         pmask |= (bins - 1u) << shift;
         wanted = thr[1];
         all = thr[2] != 0u;
-        if (high == 30 && !all && atomic_load_explicit(&hist[thr[0]], memory_order_relaxed) <= CANDS) {
+        if (high == 31 && !all && atomic_load_explicit(&hist[thr[0]], memory_order_relaxed) <= CANDS) {
             if (tid == 0) atomic_store_explicit(&cand_n, 0u, memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for (uint b = tid; b < complete; b += TG) {
@@ -702,36 +736,37 @@ _SPARSE_PASS1 = """
         }
     }
 
-    threadgroup float tm[GH][NSG], tl[GH][NSG], to[GH][NSG][DH];
+    threadgroup float tm[NSG], tl[NSG], to[NSG][DPT][32];
     for (int g = 0; g < GH; g++) {
-        if (lane == 0) { tm[g][sg] = mx_[g]; tl[g][sg] = se[g]; }
-        for (int i = 0; i < DPT; i++) to[g][sg][lane * DPT + i] = o[g][i];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int g = int(sg); g < GH; g += NSG) {
-        float M = tm[g][0];
-        for (int u = 1; u < NSG; u++) M = max(M, tm[g][u]);
-        float Lsum = 0.0f, O[DPT];
-        for (int i = 0; i < DPT; i++) O[i] = 0.0f;
-        for (int u = 0; u < NSG; u++) {
-            const float w = tm[g][u] == -INFINITY ? 0.0f : metal::precise::exp(tm[g][u] - M);
-            Lsum += tl[g][u] * w;
-            for (int i = 0; i < DPT; i++) O[i] = fma(to[g][u][lane * DPT + i], w, O[i]);
-        }
-        const uint qh = q0 + uint(g);
-        if constexpr (SPLIT == 1) {
-            const float inv = Lsum > 0.0f ? (1.0f / Lsum) : 0.0f;
-            for (int i = 0; i < DPT; i++) {
-                const int d = int(lane) * DPT + i;
-                const float att_v = float(T(O[i] * inv));
-                const float gv = float(qkv[size_t(row) * W + qh * 2 * DH + DH + d]);
-                out[(size_t(row) * H + qh) * DH + d] = T(att_v / (1.0f + metal::precise::exp(-gv)));
+        if (lane == 0) { tm[sg] = mx_[g]; tl[sg] = se[g]; }
+        for (int i = 0; i < DPT; i++) to[sg][i][lane] = o[g][i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(sg) == g % NSG) {
+            float M = tm[0];
+            for (int u = 1; u < NSG; u++) M = max(M, tm[u]);
+            float Lsum = 0.0f, O[DPT];
+            for (int i = 0; i < DPT; i++) O[i] = 0.0f;
+            for (int u = 0; u < NSG; u++) {
+                const float w = tm[u] == -INFINITY ? 0.0f : metal::precise::exp(tm[u] - M);
+                Lsum += tl[u] * w;
+                for (int i = 0; i < DPT; i++) O[i] = fma(to[u][i][lane], w, O[i]);
             }
-        } else {
-            const size_t part = (size_t(row) * H + qh) * SPLIT + split_id;
-            if (lane == 0) { pm[part] = M; pl[part] = Lsum; }
-            for (int i = 0; i < DPT; i++) po[part * DH + lane * DPT + i] = O[i];
+            const uint qh = q0 + uint(g);
+            if constexpr (SPLIT == 1) {
+                const float inv = Lsum > 0.0f ? (1.0f / Lsum) : 0.0f;
+                for (int i = 0; i < DPT; i++) {
+                    const int d = int(lane) * DPT + i;
+                    const float att_v = float(T(O[i] * inv));
+                    const float gv = float(qkv[size_t(row) * W + qh * 2 * DH + DH + d]);
+                    out[(size_t(row) * H + qh) * DH + d] = T(att_v / (1.0f + metal::precise::exp(-gv)));
+                }
+            } else {
+                const size_t part = (size_t(row) * H + qh) * SPLIT + split_id;
+                if (lane == 0) { pm[part] = M; pl[part] = Lsum; }
+                for (int i = 0; i < DPT; i++) po[part * DH + lane * DPT + i] = O[i];
+            }
         }
+        if (g + 1 < GH) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 """
 
@@ -793,13 +828,13 @@ _GVALS = """
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
     const float r = metal::precise::rsqrt(simd_sum(part) / float(IK) + prm[0]);
-    const float pos_g = float(at - (R - 1));
+    const int pos_g = at - (R - 1);
     for (int ii = int(lane); ii < HALF; ii += 32) {
         const int oo = ii + HALF;
         const float v0 = float(T(pooled[ii] * r * ikw[ii]));
         const float v1 = float(T(pooled[oo] * r * ikw[oo]));
         float cs;
-        const float sn = metal::precise::sincos(pos_g * inv[ii], cs);
+        const float sn = metal::precise::sincos(rope_angle_(pos_g, inv[ii], inv[HALF + ii]), cs);
         dst[ii] = T(v0 * cs - v1 * sn);
         dst[oo] = T(v1 * cs + v0 * sn);
     }
@@ -814,7 +849,7 @@ _GROUPKEY = """
     constexpr int HALF = ROT / 2;
     const uint d = thread_position_in_grid.x, j = thread_position_in_grid.y;
     const uint b = j / L, l = j % L;
-    const int p = int(pos[j]);
+    const int p = pos[j];
     if ((p + 1) % R != 0) { out[j * IK + d] = T(0.0f); return; }
     const uint o = d < ROT ? (d < HALF ? d + HALF : d - HALF) : d;
     float ss = 0.0f, own = 0.0f, other = 0.0f;
@@ -833,8 +868,9 @@ _GROUPKEY = """
     float v = float(T(own * r * w[d]));
     if (d < ROT) {
         const float ov = float(T(other * r * w[o]));
-        const float ang = float(p - (R - 1)) * inv[d < HALF ? d : d - HALF];
-        const float cs = metal::precise::cos(ang), sn = metal::precise::sin(ang);
+        const int ii = int(d < HALF ? d : d - HALF);
+        float cs;
+        const float sn = metal::precise::sincos(rope_angle_(p - (R - 1), inv[ii], inv[HALF + ii]), cs);
         v = d < HALF ? v * cs - ov * sn : v * cs + ov * sn;
     }
     out[j * IK + d] = T(v);
@@ -1161,8 +1197,8 @@ class FusedAttention:
         B, L, _ = x.shape
         rows = B * L
         if (rows > STEP_ROWS or cache is None or state is None
-                or (B > 1 and L > 1 and (getattr(cache, "right_padding", None) is not None
-                                         or getattr(state, "right_padding", None) is not None))):
+                or (B > 1 and L > 1 and (getattr(cache, "_right_padding", None) is not None
+                                         or getattr(state, "_right_padding", None) is not None))):
             return super().__call__(x, cache, state)
         ix, H, HK, DH, T = self.indexer, self.num_attention_heads, self.num_key_value_heads, self.head_dim, x.dtype
         w0 = (2 * H + 2 * HK) * DH
@@ -1174,7 +1210,12 @@ class FusedAttention:
         # (steps of 1..16 rows with any query past the budget: indirect sparse Flash-Decode, no _PICK gather or full-T mask)
         picked = (not has_mp) and any((f + i + 1) // r > take for f in first for i in range(L))
         scratch = getattr(state, "_scratch", False)
-        skip_ix = has_mp or (scratch and not picked)
+        horizon = getattr(state, "_scratch_until", None)
+        can_cross = (not has_mp) and (
+            (horizon // r > take) if horizon is not None
+            else any((f + L - 1 + STEP_ROWS) // r > take for f in first)
+        )
+        skip_ix = has_mp or (scratch and not picked and not can_cross)
         use_fused_ik = qkv_ik is not None and not skip_ix and (qkv_ik.bits != 4 or rows <= 2)
         p = product(qkv_ik if use_fused_ik else self.qkv_proj, x).reshape(rows, -1)
         qkvw = p.shape[-1]
@@ -1187,7 +1228,7 @@ class FusedAttention:
             iw = qk.shape[-1]
         dims = [("T", T), ("H", H), ("HK", HK), ("DH", DH), ("QKVW", qkvw)]
         queries, keys, raw, iq = _kernel("heads", ["qkv", "ik", "qw", "kw", "iw", "inv", "pos", "prm"], ["queries", "keys", "tail", "iq"], _HEADS)(
-            inputs=[p, p if (skip_ix or use_fused_ik) else qk.reshape(rows, -1), self._qw, self._kw, self._iw, self._inv, pos.reshape(rows).astype(mx.float32), self._eps],
+            inputs=[p, p if (skip_ix or use_fused_ik) else qk.reshape(rows, -1), self._qw, self._kw, self._iw, self._inv, pos.reshape(rows).astype(mx.int32), self._eps],
             template=[*dims, ("ROT", self.rope_dims), ("IK", ix.dims), ("IW", iw), ("IH", ix.heads), ("IK_IN_QKV", use_fused_ik)],
             grid=((H + HK + (ix.heads if picked else 0)) * 32, rows, 1), threadgroup=(32, 1, 1),
             output_shapes=[(rows, H, DH), (rows, HK, DH), (1,) if skip_ix else (rows, ix.dims), (rows, ix.heads, ix.dims) if picked else (1,)],
@@ -1257,7 +1298,7 @@ class FusedAttention:
         if getattr(self, "_ikw", None) is None or 0 < idx < r - 1:
             return super()._group_values(raw, state, first)
         prev = state.keys[:, 0, idx - (r - 1): idx] if idx else mx.zeros((B, r - 1, D), dtype=raw.dtype)
-        pos = mx.array([f + i for f in first for i in range(L)], dtype=mx.float32)
+        pos = mx.array([f + i for f in first for i in range(L)], dtype=mx.int32)
         return _kernel("groupkey", ["raw", "prev", "pos", "w", "inv", "prm"], ["out"], _GROUPKEY)(
             inputs=[raw, prev, pos, self._ikw, self._inv, self._ik_eps],
             template=[("T", raw.dtype), ("IK", D), ("L", L), ("R", r), ("ROT", self.rope_dims)], grid=(D, B * L, 1),
@@ -1330,7 +1371,7 @@ class FusedAttention:
         r = self.ratio
         has_buf = state.keys is not None
         idx = (int(state.offset) if getattr(state, "_idx", None) is None else int(state._idx)) if has_buf else 0
-        in_place = has_buf and idx + seq_len <= state.keys.shape[2] and getattr(state, "right_padding", None) is None
+        in_place = has_buf and idx + seq_len <= state.keys.shape[2] and getattr(state, "_right_padding", None) is None
         if seq_len < r and all((f + i + 1) % r for f in first for i in range(seq_len)):
             vals = mx.zeros((B, 1, seq_len, D), dtype=raw.dtype)
             if in_place:
@@ -1389,7 +1430,11 @@ def fuse_attention(attn) -> bool:
         attn._qw = mx.contiguous(attn.q_norm.weight.astype(mx.float32))
         attn._kw = mx.contiguous(attn.k_norm.weight.astype(mx.float32))
         attn._eps = mx.array([attn.q_norm.eps], dtype=mx.float32)
-        attn._inv = 1.0 / (attn.theta ** (mx.arange(0, attn.rope_dims, 2, dtype=mx.float32) / attn.rope_dims))
+        exps = np.arange(0, attn.rope_dims, 2, dtype=np.float64) / attn.rope_dims
+        cyc = (1.0 / (float(attn.theta) ** exps)) / (2.0 * math.pi)
+        cyc_hi = cyc.astype(np.float32)
+        cyc_lo = (cyc - cyc_hi.astype(np.float64)).astype(np.float32)
+        attn._inv = mx.array(np.stack([cyc_hi, cyc_lo], axis=0))  # (2, HALF) float32
         mx.eval(attn._qw, attn._kw, attn._iw, attn._ikw, attn._ik_eps, attn._inv)
     attn.__class__ = type("FusedQwen4Attention", (FusedAttention if kernels else FusedProjections, type(attn)), {})
     return True
@@ -1407,7 +1452,7 @@ def route(logits: mx.array, k: int, shared: bool = False, want_runs: bool = Fals
     kk = k + int(shared)
     S = R * kk
     tg = 32 if (R == 1 and k <= 32 and not shared) else min(1024, max(R * 32, ((S + 31) // 32) * 32))
-    runs = want_runs and not shared and (R > 1 or k > 32)
+    runs = want_runs
     inds, weights, order, gate, run_p, run_end, n_uniq = _kernel(
         "route", ["logits"], ["inds", "weights", "order", "gate", "run_p", "run_end", "n_uniq"], _ROUTE)(
         inputs=[logits], template=[("E", E), ("K", k), ("NR", R), ("SH", int(shared)), ("WANT_RUNS", runs)],
@@ -1455,7 +1500,7 @@ class FusedMoe:
     def into(self, x: mx.array, streams: mx.array, inj: mx.array, n: int, next_hc=None):
         """``streams`` (..., n * D) with the block's output for ``x`` (..., D) added to each by ``inj`` (rows, n), the
         weights before their sigmoid; with ``next_hc``, also computes ``next_hc.norm(out)`` in the same kernel."""
-        from .moe import EXPERT_COMPACT_FROM, experts_compact_4bit, experts_down, experts_fit, experts_up, router as moe_router
+        from .moe import EXPERT_COMPACT_FROM, experts_compact, experts_down, experts_fit, experts_up, router as moe_router
 
         sw, D, k, E = self.switch_mlp, x.shape[-1], self.top_k, self.num_experts
         rows = x.reshape(-1, D)
@@ -1465,9 +1510,9 @@ class FusedMoe:
         se, T = self.shared_expert, rows.dtype
         slot = bool(getattr(self, "_slot", False)) and se.gate_up_proj["scales"].dtype == T and R * (k + 1) <= 1024
         r_logits = moe_router(rows, self.route_proj.weight) if (R == 1 and isinstance(self.route_proj, nn.Linear)) else self.route_proj(rows)
-        if not slot and R >= EXPERT_COMPACT_FROM and sw.gate_up_proj.bits == 4 and sw.down_proj.bits == 4 and experts_fit(rows, sw.gate_up_proj, sw.down_proj):
+        if not slot and R >= EXPERT_COMPACT_FROM and experts_fit(rows, sw.gate_up_proj, sw.down_proj):
             inds, weights, order, gate, run_p, run_end, n_uniq = route(r_logits, k, want_runs=True)
-            ys = experts_compact_4bit(rows, inds, order, run_p, run_end, n_uniq, sw.gate_up_proj, sw.down_proj)
+            ys = experts_compact(rows, inds, order, run_p, run_end, n_uniq, sw.gate_up_proj, sw.down_proj)
         else:
             inds, weights, order, gate = route(r_logits, k, shared=slot)
             h = experts_up(rows, inds, sw.gate_up_proj, order, extra=se.gate_up_proj if slot else None)

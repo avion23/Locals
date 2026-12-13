@@ -26,6 +26,7 @@ import json
 import math
 import os
 import struct
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -415,6 +416,8 @@ class NgramTable:
         self.scales_fd = None if self.codes is not None else os.open(folder / spec["scales"], os.O_RDONLY)
         self.seen: dict = {}
         self.pool: Optional[Any] = None
+        self._lock = threading.Lock()
+        self._prefetch_pool: Optional[Any] = None
         self._warm(folder / spec["file"])
 
     def _warm(self, path) -> None:
@@ -481,61 +484,85 @@ class NgramTable:
             list(self.pool.map(read, range(w)))
 
     def close(self) -> None:
-        if getattr(self, "pool", None) is not None:
-            self.pool.shutdown(wait=False)
-            self.pool = None
-        for attr in ("fd", "scales_fd"):
-            fd = getattr(self, attr, -1)
-            if isinstance(fd, int) and fd >= 0:
+        pp = getattr(self, "_prefetch_pool", None)
+        if pp is not None:
+            self._prefetch_pool = None
+            pp.shutdown(wait=True)
+        lock = getattr(self, "_lock", None)
+        with (lock if lock is not None else contextlib.nullcontext()):
+            if getattr(self, "pool", None) is not None:
+                self.pool.shutdown(wait=False)
+                self.pool = None
+            for attr in ("fd", "scales_fd"):
+                fd = getattr(self, attr, -1)
+                if isinstance(fd, int) and fd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                    setattr(self, attr, -1)
+            for fd in getattr(self, "_fds", ()):
                 with contextlib.suppress(OSError):
                     os.close(fd)
-                setattr(self, attr, -1)
-        for fd in getattr(self, "_fds", ()):
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        if hasattr(self, "_fds"):
-            self._fds.clear()
+            if hasattr(self, "_fds"):
+                self._fds.clear()
 
     def __del__(self):
         self.close()
 
+    def prefetch(self, ids: np.ndarray):
+        """Asynchronously warm/fetch ``ids`` into the ring cache on a dedicated 1-worker thread; returns a Future."""
+        ids_copy = np.array(ids, copy=True)
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = self._lock = threading.Lock()
+        with lock:
+            if getattr(self, "_prefetch_pool", None) is None:
+                from concurrent.futures import ThreadPoolExecutor
+
+                self._prefetch_pool = ThreadPoolExecutor(1, thread_name_prefix="ngram-prefetch")
+            pool = self._prefetch_pool
+        return pool.submit(self.rows, ids_copy)
+
     def rows(self, ids: np.ndarray) -> np.ndarray:
-        keep = self.KEEP
-        buf = getattr(self, "_cache_buf", None)
-        if buf is None or buf.shape[0] != keep:
-            buf = self._cache_buf = np.empty((keep, self.dim), np.float32)
-            self.seen.clear()
-            self._ring_keys = [None] * keep
-            self._ring_idx = 0
-        smap = self.seen
-        flat = ids.reshape(-1)
-        if flat.size <= 64:
-            slots = [smap.get(k, -1) for k in flat.tolist()]
-            if -1 not in slots:
-                return buf[slots].reshape(*ids.shape, self.dim)
-        uniq, inv = np.unique(flat, return_inverse=True)
-        out, keys, miss = np.empty((uniq.size, self.dim), np.float32), uniq.tolist(), []
-        for i, r in enumerate(keys):
-            s = smap.get(r, -1)
-            if s < 0:
-                miss.append(i)
-            else:
-                out[i] = buf[s]
-        if miss:
-            got = self._read(uniq[miss])
-            out[miss] = got
-            rkeys, ridx = self._ring_keys, self._ring_idx
-            for j in range(max(0, len(miss) - keep), len(miss)):
-                k = keys[miss[j]]
-                old_k = rkeys[ridx]
-                if old_k is not None:
-                    smap.pop(old_k, None)
-                buf[ridx] = got[j]
-                smap[k] = ridx
-                rkeys[ridx] = k
-                ridx = (ridx + 1) % keep
-            self._ring_idx = ridx
-        return out[inv].reshape(*ids.shape, -1)
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = self._lock = threading.Lock()
+        with lock:
+            keep = self.KEEP
+            buf = getattr(self, "_cache_buf", None)
+            if buf is None or buf.shape[0] != keep:
+                buf = self._cache_buf = np.empty((keep, self.dim), np.float32)
+                self.seen.clear()
+                self._ring_keys = [None] * keep
+                self._ring_idx = 0
+            smap = self.seen
+            flat = ids.reshape(-1)
+            if flat.size <= 512:
+                slots = [smap.get(k, -1) for k in flat.tolist()]
+                if -1 not in slots:
+                    return buf[slots].reshape(*ids.shape, self.dim)
+            uniq, inv = np.unique(flat, return_inverse=True)
+            out, keys, miss = np.empty((uniq.size, self.dim), np.float32), uniq.tolist(), []
+            for i, r in enumerate(keys):
+                s = smap.get(r, -1)
+                if s < 0:
+                    miss.append(i)
+                else:
+                    out[i] = buf[s]
+            if miss:
+                got = self._read(uniq[miss])
+                out[miss] = got
+                rkeys, ridx = self._ring_keys, self._ring_idx
+                for j in range(max(0, len(miss) - keep), len(miss)):
+                    k = keys[miss[j]]
+                    old_k = rkeys[ridx]
+                    if old_k is not None:
+                        smap.pop(old_k, None)
+                    buf[ridx] = got[j]
+                    smap[k] = ridx
+                    rkeys[ridx] = k
+                    ridx = (ridx + 1) % keep
+                self._ring_idx = ridx
+            return out[inv].reshape(*ids.shape, -1)
 
 class SafetensorsNgramTable(NgramTable):
     """N-gram rows read directly from quantized safetensors shards on disk (e.g. MLX oQ4e checkpoints)."""
@@ -556,6 +583,8 @@ class SafetensorsNgramTable(NgramTable):
         self._fds: List[int] = []
         self._shards: List[tuple[int, int, int, int]] = []
         self.weight_scale, self.seen, self.pool = float(weight_scale), {}, None
+        self._lock = threading.Lock()
+        self._prefetch_pool = None
         quant = quant or {}
         base_q = {k: v for k, v in quant.items() if k in ("group_size", "bits", "mode")}
 
@@ -1022,6 +1051,7 @@ class Draft(nn.Module):
             )
         )
         extra._scratch = True
+        extra._scratch_until = own_phys + multipole_delta(own) + count
         try:
             if can_unroll:
                 h0 = self(h, embed, [own, extra])
@@ -1065,6 +1095,7 @@ class Draft(nn.Module):
         finally:
             own._readonly_step = False
             extra._scratch = False
+            extra._scratch_until = None
             for c, (offset, idx) in zip((own, extra), marks):
                 c.offset = offset
                 if idx is not None:
@@ -1145,21 +1176,33 @@ class TextModel(nn.Module):
         ``want_states``, through qwen4_fast's layers: a gated delta layer's state after each token is its kernel's).
         As the engine's own rewind: keys and values cut back (the indexer's are a KV cache too), a gated delta layer
         and the n-gram layer to the state after the last token kept."""
-        if drop <= 0:
+        if drop == 0:
             return
+        if drop < 0:
+            raise ValueError(f"rewind drop must be non-negative, got {drop}")
+        for c in cache:
+            if isinstance(c, ArraysCache):
+                states = getattr(c, "token_states", None)
+                old_new = getattr(c, "token_conv", None)
+                if states is None or old_new is None:
+                    raise RuntimeError("a layer kept no state per token: the pass was not one to take back")
+                s = old_new[1].shape[1]
+                if not (0 < drop < s):
+                    raise ValueError(f"rewind drop={drop} must satisfy 0 < drop < S={s}")
         for c in cache:
             if not isinstance(c, ArraysCache):
                 if c.keys is not None:
                     c.trim(drop)
                 continue
-            states = getattr(c, "token_states", None)
-            if states is None:
-                raise RuntimeError("a layer kept no state per token: the pass was not one to take back")
+            states = c.token_states
             old, new = c.token_conv
             keep = new.shape[1] - drop
             s_keep = states[keep - 1]
             c[1] = s_keep.astype(mx.float32) if s_keep.dtype != mx.float32 else s_keep
             c[0] = mx.contiguous(mx.concatenate([old, new[:, :keep]], axis=1)[:, -old.shape[1]:])
+            c.token_states = c.token_conv = None
+            if hasattr(c, "_host_last"):
+                c._host_last = None
 
     def make_cache(self) -> List[Any]:
         """A layer's cache (a gated delta layer's two arrays, or attention's keys and values), then, where it has
