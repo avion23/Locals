@@ -97,6 +97,9 @@ th:first-child,td:first-child{text-align:left}
 details.think{background:var(--think-bg);border:1px solid var(--border);border-radius:8px;padding:6px 10px;margin-bottom:10px}
 details.think summary{cursor:pointer;font-size:12px;color:var(--muted);font-weight:600;user-select:none}
 .think-body{margin-top:6px;font-size:12.5px;color:var(--muted);white-space:pre-wrap;font-family:var(--mono);max-height:320px;overflow:auto}
+.tool-blk{margin:8px 0;border:1px solid var(--border);border-radius:8px;overflow:hidden;background:var(--think-bg)}
+.tool-hd{display:flex;justify-content:space-between;align-items:center;padding:4px 10px;border-bottom:1px solid var(--border);font:11.5px var(--mono);color:var(--muted);background:var(--panel-2)}
+.tool-blk pre{margin:0;padding:8px 10px;overflow:auto;font:12px/1.45 var(--mono)}
 .md h1,.md h2,.md h3{margin:12px 0 6px;line-height:1.3}
 .md h1{font-size:1.25em}.md h2{font-size:1.12em}.md h3{font-size:1.02em}
 .md p{margin:6px 0}
@@ -392,9 +395,17 @@ details.think summary{cursor:pointer;font-size:12px;color:var(--muted);font-weig
           <summary>${m.streaming && !m.content ? "Thinking…" : "Thought"}${m.think_s ? ` (${m.think_s.toFixed(1)}s)` : ""}</summary>
           <div class="think-body">${esc(m.reasoning)}</div>
         </details>` : "";
+      const callsHtml = (!isUser && Array.isArray(m.tool_calls) && m.tool_calls.length) ? m.tool_calls.filter(Boolean).map(tc => {
+        const fn = tc.function || {};
+        let args = fn.arguments || "";
+        try { args = JSON.stringify(JSON.parse(args), null, 2); } catch {}
+        return `<div class="tool-blk"><div class="tool-hd"><span>Tool call: <b>${esc(fn.name || "tool")}</b></span>` +
+          `${tc.id ? `<span>${esc(tc.id)}</span>` : ""}</div><pre><code>${esc(args || "{}")}</code></pre></div>`;
+      }).join("") : "";
+      const hasCalls = !isUser && Array.isArray(m.tool_calls) && m.tool_calls.some(Boolean);
       const bodyHtml = isUser
         ? `<div class="md"><p>${esc(m.content).replace(/\n/g, "<br>")}</p></div>`
-        : `<div class="md">${renderMarkdown(m.content || (m.streaming && !m.reasoning ? "…" : ""))}</div>`;
+        : `<div class="md">${renderMarkdown(m.content || (m.streaming && !m.reasoning && !hasCalls ? "…" : ""))}</div>`;
       const errHtml = m.error ? `<div class="err-box">${esc(m.error)}</div>` : "";
       const usageMeta = m.meta ? `<span>${esc(m.meta)}</span>` : "";
       const regenBtn = (!isUser && idx === chat.messages.length - 1 && !aborter)
@@ -410,7 +421,7 @@ details.think summary{cursor:pointer;font-size:12px;color:var(--muted);font-weig
               <button type="button" data-copy-msg="${idx}">Copy</button>
             </div>
           </div>
-          ${thinkHtml}${bodyHtml}${errHtml}
+          ${thinkHtml}${bodyHtml}${callsHtml}${errHtml}
         </div>
       </div>`;
     }).join("");
@@ -487,6 +498,11 @@ details.think summary{cursor:pointer;font-size:12px;color:var(--muted);font-weig
     }
   }
 
+  function fmtMb(v) {
+    if (v == null) return "—";
+    return v >= 1000 ? (v / 1000).toFixed(1) + " GB" : Math.round(v) + " MB";
+  }
+
   function renderTelemetry() {
     if (!stats) return;
     const m = stats.memory || {};
@@ -495,22 +511,30 @@ details.think summary{cursor:pointer;font-size:12px;color:var(--muted);font-weig
     $("memPill").innerHTML = `GPU: <b>${Math.round(m.gpu_active_mb || 0)} / ${Math.round(m.gpu_peak_mb || 0)} MB</b>`;
 
     const engines = stats.engines || {};
-    const primary = engines.locals || Object.values(engines)[0] || {};
-    const tps = primary.decode_s ? (primary.completion_tokens / primary.decode_s).toFixed(1) : "—";
+    const selEng = ($("modelSel").value || "").split("/")[0];
+    const primary = engines[selEng] || engines.locals || Object.values(engines)[0] || {};
+    const pToks = primary.decode_tokens != null ? primary.decode_tokens : primary.completion_tokens;
+    const pTps = primary.decode_tok_s != null && primary.decode_tok_s > 0 ? primary.decode_tok_s : (primary.decode_s ? pToks / primary.decode_s : 0);
+    const tps = pTps ? Number(pTps).toFixed(1) : "—";
     const cachePct = primary.prompt_tokens ? Math.round((100 * (primary.cached_tokens || 0)) / primary.prompt_tokens) + "%" : "—";
     $("tpsPill").innerHTML = `Decode: <b>${tps} tok/s</b>`;
     $("cachePill").innerHTML = `Cache: <b>${cachePct}</b>`;
 
     if ($("telemetryDrawer").classList.contains("open")) {
-      let live = `<p style="margin:0 0 8px">Model <code>${esc(stats.model)}</code> · short <code>${esc(stats.short)}</code>` +
+      let live = `<p style="margin:0 0 6px">Model <code>${esc(stats.model)}</code> · short <code>${esc(stats.short)}</code>` +
         ` · format <code>${esc(stats.tool_call_format || "—")}</code> · thinking <code>${esc(stats.thinking_style || "none")}</code>` +
-        ` · uptime ${Math.round(stats.uptime_s || 0)}s · RSS ${Math.round(m.rss_mb || 0)} MB</p>`;
-      live += `<table><tr><th>Engine</th><th>Loaded</th><th>Reqs</th><th>Prompt</th><th>Cached</th><th>Out</th><th>Passes</th><th>tok/s</th></tr>`;
+        ` · uptime ${Math.round(stats.uptime_s || 0)}s · queue ${stats.queue_depth || 0}</p>`;
+      live += `<p style="margin:0 0 8px;color:var(--muted);font-size:12px">GPU active ${fmtMb(m.gpu_active_mb)} · peak ${fmtMb(m.gpu_peak_mb)} · cache ${fmtMb(m.gpu_cache_mb)} · wired limit ${fmtMb(m.gpu_wired_limit_mb)} · OS free ${fmtMb(m.os_free_mb)} / avail ${fmtMb(m.os_available_mb)} / ${fmtMb(m.os_total_mb)} · RSS ${fmtMb(m.rss_mb)}</p>`;
+      live += `<table><tr><th>Engine</th><th>Loaded</th><th>Reqs</th><th>Prompt</th><th>Cached</th><th>Out</th><th>Passes</th><th>Queue</th><th>Cache Mem</th><th>tok/s</th></tr>`;
       for (const [e, d] of Object.entries(engines)) {
-        const dtps = d.decode_s ? (d.completion_tokens / d.decode_s).toFixed(1) : "—";
+        const dToks = d.decode_tokens != null ? d.decode_tokens : d.completion_tokens;
+        const dVal = d.decode_tok_s != null && d.decode_tok_s > 0 ? d.decode_tok_s : (d.decode_s ? dToks / d.decode_s : 0);
+        const dtps = dVal ? Number(dVal).toFixed(1) : "—";
         const cp = d.prompt_tokens ? Math.round((100 * (d.cached_tokens || 0)) / d.prompt_tokens) + "%" : "—";
+        const q = (d.queued || 0) + (d.waiting_admission || 0);
+        const cm = d.prompt_cache_mb != null ? `${fmtMb(d.prompt_cache_mb)}${d.prompt_cache_max_mb ? "/" + fmtMb(d.prompt_cache_max_mb) : ""} (${d.prompt_cache_entries || 0})` : "—";
         live += `<tr><td>${esc(e)}</td><td>${d.loaded ? "yes" : "no"}</td><td>${d.requests}</td>` +
-          `<td>${d.prompt_tokens}</td><td>${cp}</td><td>${d.completion_tokens}</td><td>${d.passes}</td><td>${dtps}</td></tr>`;
+          `<td>${d.prompt_tokens}</td><td>${cp}</td><td>${d.completion_tokens}</td><td>${d.passes}</td><td>${q}</td><td>${cm}</td><td>${dtps}</td></tr>`;
       }
       live += `</table>`;
       if (stats.active && stats.active.length) {
@@ -535,7 +559,7 @@ curl ${esc(base)}/v1/chat/completions \\
   -H "Content-Type: application/json" \\
   -d '{"model":"${esc(mid)}","messages":[{"role":"user","content":"Hello"}]}'
 
-opencode run -m locals/qwen4 "Explain this repo"</code></pre></div>`;
+opencode run -m ${esc(mid)} "Explain this repo"</code></pre></div>`;
     }
   }
 
@@ -583,7 +607,7 @@ opencode run -m locals/qwen4 "Explain this repo"</code></pre></div>`;
     if (prefs.temp !== "" && !Number.isNaN(+prefs.temp)) payload.temperature = +prefs.temp;
     if (prefs.maxTokens !== "" && !Number.isNaN(+prefs.maxTokens)) payload.max_tokens = +prefs.maxTokens;
 
-    const reply = {role: "assistant", model: modelId, content: "", reasoning: "", streaming: true, think_s: 0, meta: "", error: ""};
+    const reply = {role: "assistant", model: modelId, content: "", reasoning: "", tool_calls: [], streaming: true, think_s: 0, meta: "", error: ""};
     chat.messages.push(reply);
     streamingChatId = chat.id;
     aborter = new AbortController();
@@ -633,6 +657,7 @@ opencode run -m locals/qwen4 "Explain this repo"</code></pre></div>`;
             const d = ch && ch.delta;
             if (!d) continue;
             if (d.reasoning_content) {
+              if (!firstToken) firstToken = performance.now();
               if (!thinkStart) thinkStart = performance.now();
               reply.reasoning += d.reasoning_content;
               reply.think_s = (performance.now() - thinkStart) / 1000;
@@ -646,6 +671,25 @@ opencode run -m locals/qwen4 "Explain this repo"</code></pre></div>`;
               tokCount++;
               dirty = true;
             }
+            if (Array.isArray(d.tool_calls)) {
+              if (!firstToken) firstToken = performance.now();
+              if (thinkStart && !reply.think_s) reply.think_s = (performance.now() - thinkStart) / 1000;
+              for (const tc of d.tool_calls) {
+                const idx = Number.isInteger(tc.index) ? tc.index : 0;
+                let cur = reply.tool_calls[idx];
+                if (!cur) {
+                  cur = {id: tc.id || "", type: tc.type || "function", function: {name: "", arguments: ""}};
+                  reply.tool_calls[idx] = cur;
+                }
+                if (tc.id) cur.id = tc.id;
+                if (tc.function) {
+                  if (tc.function.name) cur.function.name += tc.function.name;
+                  if (tc.function.arguments) cur.function.arguments += tc.function.arguments;
+                }
+              }
+              tokCount++;
+              dirty = true;
+            }
           }
         }
       } finally {
@@ -656,13 +700,19 @@ opencode run -m locals/qwen4 "Explain this repo"</code></pre></div>`;
       else reply.error = String(err.message || err);
     } finally {
       reply.streaming = false;
-      const dt = Math.max(0.001, (performance.now() - t0) / 1000);
+      const now = performance.now();
+      const dt = Math.max(0.001, (now - t0) / 1000);
       const compTok = (usage && usage.completion_tokens) || tokCount;
       const promptTok = usage && usage.prompt_tokens;
-      const tps = (compTok / dt).toFixed(1);
+      const loc = usage && usage.locals;
+      const ttftS = (loc && typeof loc.ttft_s === "number" && loc.ttft_s > 0) ? loc.ttft_s : (firstToken ? (firstToken - t0) / 1000 : 0);
+      const decDt = firstToken && compTok > 1 ? Math.max(0.001, (now - firstToken) / 1000) : dt;
+      const tpsVal = (loc && typeof loc.decode_tok_s === "number" && loc.decode_tok_s > 0) ? loc.decode_tok_s : (firstToken && compTok > 1 ? (compTok - 1) / decDt : compTok / dt);
+      const tps = Number(tpsVal).toFixed(1);
       if (!reply.error) {
-        reply.meta = (reply.meta ? reply.meta + " · " : "") + `${compTok} tok · ${tps} tok/s`;
-        $("lastUsage").textContent = promptTok ? `Last: ${promptTok} prompt + ${compTok} output (${tps} tok/s)` : `${compTok} output (${tps} tok/s)`;
+        const ttftTxt = ttftS > 0 ? `TTFT ${ttftS.toFixed(2)}s · ` : "";
+        reply.meta = (reply.meta ? reply.meta + " · " : "") + `${ttftTxt}${compTok} tok · ${tps} tok/s`;
+        $("lastUsage").textContent = promptTok ? `Last: ${promptTok} prompt + ${compTok} output (${ttftTxt}${tps} tok/s)` : `${compTok} output (${ttftTxt}${tps} tok/s)`;
       }
       aborter = null;
       streamingChatId = null;
