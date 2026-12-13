@@ -53,7 +53,15 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["locals", "locals.models", "locals.presets"]
+packages = [
+  "locals",
+  "locals.models",
+  "locals.presets",
+  "locals.spec",
+  "locals.spec.barrier",
+  "locals.spec.codec",
+  "locals.spec.policy",
+]
 
 [tool.setuptools.package-data]
 locals = ["presets/*.json", "models/*.s"]

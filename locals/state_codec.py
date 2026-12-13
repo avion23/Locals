@@ -26,11 +26,17 @@ from .spec.codec import (
 
 
 def enabled() -> bool:
-    return os.environ.get("LOCALS_STATE_CODEC_INT8", "1") != "0"
+    return os.environ.get("LOCALS_STATE_CODEC_INT8", "0") != "0"
 
 
-def encode_prompt_cache(cache: List[Any], *, sync: bool = True) -> Tuple[List[Any], Optional[str]]:
-    return _encode_prompt_cache(cache, enabled=enabled(), sync=sync)
+def encode_prompt_cache(
+    cache: List[Any],
+    *,
+    compress_states: Optional[bool] = None,
+    sync: bool = True,
+) -> Tuple[List[Any], Optional[str]]:
+    use_codec = enabled() if compress_states is None else bool(compress_states)
+    return _encode_prompt_cache(cache, enabled=use_codec, sync=sync)
 
 
 __all__ = [

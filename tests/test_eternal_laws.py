@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import ast
 import math
+import sys
 from pathlib import Path
 from unittest.mock import patch
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -14,7 +19,14 @@ import pytest
 
 from locals import qwen4_fast, service, state_codec
 from locals.hybrid_batch import DiskPromptCache, chain_cache
-from locals.spec.barrier import FullPolicy, RingIntrospection, SnapshotCell, SpscRing
+from locals.spec.barrier import (
+    FullPolicy,
+    LatestCell,
+    LatestIntrospection,
+    RingIntrospection,
+    SnapshotCell,
+    SpscRing,
+)
 from locals.spec.policy import (
     DraftMode,
     LookupRecord,
@@ -240,11 +252,17 @@ def test_law_state_codec_parity_idempotence_fail_closed_and_fingerprint(tmp_path
         assert bool(mx.all(mx.isnan(m_dec[0, 0, bad_row])).item())
     assert mx.allclose(m_dec[0, 0, 4], mx.ones((32,)) * 4.0, atol=0.04)
 
-    # 4b. 2D/3D ArraysCache tensors stay exact float32; only 4D recurrent matrices compress
+    # 4b. int8_g32 is opt-in by default; when enabled, 2D/3D stay fp32 and 4D recurrent matrices compress
     c_2d3d4d = ArraysCache(3)
     c_2d3d4d[0] = mx.random.normal((1, 9, 256)).astype(mx.float32)   # 3D conv window -> stays float32
     c_2d3d4d[1] = mx.random.normal((1, 2048)).astype(mx.float32)     # 2D pending stream -> stays float32
-    c_2d3d4d[2] = mx.random.normal((1, 4, 32, 32)).astype(mx.float32)  # 4D recurrent state -> int8 packed
+    c_2d3d4d[2] = mx.random.normal((1, 4, 32, 32)).astype(mx.float32)  # 4D recurrent state -> int8 packed when opted in
+    monkeypatch.delenv("LOCALS_STATE_CODEC_INT8", raising=False)
+    assert state_codec.enabled() is False
+    unpacked_default, default_spec = state_codec.encode_prompt_cache([c_2d3d4d])
+    assert default_spec is None and unpacked_default[0][2].dtype == mx.float32
+
+    monkeypatch.setenv("LOCALS_STATE_CODEC_INT8", "1")
     packed_list, spec = state_codec.encode_prompt_cache([c_2d3d4d])
     assert spec == "int8_g32_v1:0.2"
     assert packed_list[0][0].dtype == mx.float32 and packed_list[0][1].dtype == mx.float32
@@ -282,7 +300,7 @@ def test_law_state_codec_parity_idempotence_fail_closed_and_fingerprint(tmp_path
 
 
 def test_law_state_codec_preserves_greedy_tokens_on_qwen4_small_model():
-    from tests.test_qwen4 import _built
+    from test_qwen4 import _built
 
     m = _built(mx.bfloat16, fused=True)
     prompt = [int(x) for x in mx.random.randint(0, 90, (24,), key=mx.random.key(77)).tolist()]
@@ -371,7 +389,7 @@ def test_law_radix_select_topk_property_fuzz_and_zero_cow_unroll():
     assert all(ps >= pf - 1e-6 for ps, pf in zip(p_sub.tolist(), p_full.tolist()))
 
     # Zero-CoW Past-Budget Unroll Parity Law across both non-group and group-completing offsets
-    from tests.test_qwen4 import _built, _head
+    from test_qwen4 import _built, _head
 
     m = _built(mx.bfloat16, fused=True)
     head = _head(m)
@@ -407,18 +425,20 @@ def test_law_spsc_ring_policies_snapshot_cell_and_zero_thread_submit():
     assert [ring_bp.try_dequeue() for _ in range(4)] == [10, 20, 30, None]
     assert all(slot is None for slot in ring_bp._buf)  # RAII slot reference release
 
-    # 6b. Coalesce policy (newest wins, bounded staleness <= 3)
-    ring_co: SpscRing[str] = SpscRing(capacity=3, policy=FullPolicy.COALESCE)
-    for msg in ("a", "b", "c", "d", "e"):
-        assert ring_co.try_enqueue(msg)
-    assert ring_co.drain_latest() == "e"
-    assert ring_co.empty() and ring_co.introspect().coalesced >= 2
+    # 6b. Drop-newest policy (FIFO preserved, newest dropped on overflow)
+    ring_dn: SpscRing[int] = SpscRing(capacity=2, policy=FullPolicy.DROP_NEWEST)
+    assert [ring_dn.try_enqueue(v) for v in (1, 2, 3)] == [True, True, False]
+    assert [ring_dn.try_dequeue(), ring_dn.try_dequeue(), ring_dn.try_dequeue()] == [1, 2, None]
+    assert ring_dn.introspect() == RingIntrospection(2, FullPolicy.DROP_NEWEST, 0, 2, 2, 1, 0)
 
-    # 6c. Drop-oldest policy
-    ring_do: SpscRing[int] = SpscRing(capacity=2, policy=FullPolicy.DROP_OLDEST)
-    for v in (1, 2, 3):
-        assert ring_do.try_enqueue(v)
-    assert ring_do.drain_latest() == 3 and ring_do.introspect().overflows == 1
+    # 6c. LatestCell wait-free latest-value mailbox (newest wins, bounded staleness <= 1)
+    cell: LatestCell[str] = LatestCell()
+    assert cell.try_take() is None
+    for i, msg in enumerate(("a", "b", "c", "d", "e"), start=1):
+        assert cell.publish(msg) == i
+    assert cell.has_pending() and cell.try_take() == "e"
+    assert not cell.has_pending() and cell.try_take() is None
+    assert cell.introspect() == LatestIntrospection(published=5, taken=1, pending=0, overwritten=4)
 
     # 6d. SnapshotCell wait-free publish-on-change law
     snap = SnapshotCell(("idle", 0))

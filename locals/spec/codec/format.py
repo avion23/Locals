@@ -34,6 +34,7 @@ def is_packed_state(arr: Any) -> bool:
         isinstance(arr, mx.array)
         and arr.dtype == mx.uint8
         and arr.ndim >= 3
+        and arr.size > 0
         and arr.shape[-1] == PACKED_BYTES
     )
 

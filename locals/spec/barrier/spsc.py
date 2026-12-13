@@ -2,10 +2,11 @@
 
 Pure core module:
   - Fixed backing array ``N = capacity + 1`` (default ``capacity = 3 -> N = 4``).
-  - Producer exclusively mutates ``_tail`` and writes ``_buf[tail]``; consumer exclusively mutates ``_head``
-    and clears ``_buf[head]`` so payload references release immediately upon consumption (minimal RAII scope).
-  - Full-queue policy (``BACKPRESSURE``, ``DROP_OLDEST``, ``COALESCE``) is fixed at construction time, and
-    every drop/coalesce/backpressure rejection increments a monotonic counter exposed via ``introspect()``.
+  - Producer exclusively mutates ``_tail``, ``_enqueued``, ``_overflows``, and writes ``_buf[tail]``;
+    consumer exclusively mutates ``_head``, ``_dequeued``, ``_coalesced``, and clears ``_buf[head]`` so
+    payload references release immediately upon consumption (minimal RAII scope).
+  - Full-queue policy (``BACKPRESSURE`` or ``DROP_NEWEST``) is fixed at construction time and never mutates
+    previously accepted ring slots or consumer indices. For latest-value coalescing, use ``LatestCell``.
 """
 
 from __future__ import annotations
@@ -19,8 +20,7 @@ T = TypeVar("T")
 
 class FullPolicy(Enum):
     BACKPRESSURE = "backpressure"
-    DROP_OLDEST = "drop_oldest"
-    COALESCE = "coalesce"
+    DROP_NEWEST = "drop_newest"
 
 
 @dataclass(frozen=True)
@@ -97,20 +97,9 @@ class SpscRing(Generic[T]):
             return True
 
         match self._policy:
-            case FullPolicy.BACKPRESSURE:
+            case FullPolicy.BACKPRESSURE | FullPolicy.DROP_NEWEST:
                 self._overflows += 1
                 return False
-            case FullPolicy.COALESCE:
-                prev = (t - 1) % self._size
-                self._buf[prev] = item
-                self._overflows += 1
-                self._coalesced += 1
-                return True
-            case FullPolicy.DROP_OLDEST:
-                prev = (t - 1) % self._size
-                self._buf[prev] = item
-                self._overflows += 1
-                return True
         raise AssertionError(f"unhandled policy {self._policy!r}")
 
     def try_dequeue(self) -> Optional[T]:

@@ -7,6 +7,7 @@ known tokens costs one weight-streaming pass instead of m decode steps.
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from typing import List, Optional, Sequence, Tuple
@@ -24,15 +25,33 @@ from .vocab import TokenVocab
 NEG_INF = float("-inf")
 
 
+def _valid_logit_rows(f: mx.array) -> mx.array:
+    """(..., 1) bool mask: True iff a row has no NaN and at least one finite logit."""
+    row_nan = mx.any(mx.isnan(f), axis=-1, keepdims=True)
+    has_fin = mx.any(mx.isfinite(f), axis=-1, keepdims=True)
+    return (~row_nan) & has_fin & mx.isfinite(mx.max(f, axis=-1, keepdims=True))
+
+
 def _filtered(logits: mx.array, top_p: float = 0.0, top_k: int = 0) -> mx.array:
     """Log-probabilities after mlx-lm's filters, in its order: top-p on the untempered
     distribution, then top-k (mlx_lm.sample_utils.make_sampler)."""
-    lp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-    if (0 < top_p < 1) or (top_k and top_k < lp.shape[-1]):  # (in one sort: _keep)
+    top_p_f = float(top_p)
+    top_k_i = int(top_k or 0)
+    if not (math.isfinite(top_p_f) and 0.0 <= top_p_f <= 1.0):
+        raise ValueError(f"top_p must be finite in [0, 1], got {top_p!r}")
+    if top_k_i < 0:
+        raise ValueError(f"top_k must be >= 0, got {top_k!r}")
+    f = logits.astype(mx.float32)
+    valid = _valid_logit_rows(f)
+    lse = mx.logsumexp(mx.where(valid, f, 0.0), axis=-1, keepdims=True)
+    valid = valid & mx.isfinite(lse)
+    lp = mx.where(valid, f - mx.where(valid, lse, 0.0), -mx.inf)
+    if (0.0 < top_p_f < 1.0) or (top_k_i and top_k_i < lp.shape[-1]):  # (in one sort: _keep)
         flat = lp.reshape(-1, lp.shape[-1])
         n = flat.shape[0]
-        keep = _keep(flat, mx.full((n,), float(top_p)), mx.full((n,), int(top_k or 0)))
+        keep = _keep(flat, mx.full((n,), top_p_f), mx.full((n,), top_k_i))
         lp = mx.where(keep, flat, -mx.inf).reshape(lp.shape)
+        lp = mx.where(valid, lp, -mx.inf)
     return lp
 
 
@@ -40,25 +59,102 @@ def sample_logits(logits: mx.array, temp: float, top_p: float = 0.0, top_k: int 
     """One token per row of ``logits`` (any leading shape): the argmax at temperature 0, else
     mlx-lm's rule (top-p, then top-k, on the untempered distribution; then a categorical draw at
     ``temp``), so a sampled run of ours and one of stock mlx-lm follow the same distribution (Qwen3.5
-    recommends top_k 20 / top_p 0.95 in thinking mode, where greedy decoding loops)."""
-    if temp == 0:
-        return mx.argmax(logits, axis=-1)
-    lp = _filtered(logits, top_p, top_k) * (1.0 / temp)
-    return mx.random.categorical(lp, key=key) if key is not None else mx.random.categorical(lp)
+    recommends top_k 20 / top_p 0.95 in thinking mode, where greedy decoding loops).
+
+    Fails closed (returns -1 rather than silent token 0) on all-``-inf`` or ``NaN`` rows."""
+    temp_f = float(temp)
+    if not (math.isfinite(temp_f) and temp_f >= 0.0):
+        raise ValueError(f"temp must be finite and >= 0, got {temp!r}")
+    f = logits.astype(mx.float32)
+    valid = _valid_logit_rows(f).squeeze(-1)
+    if temp_f == 0.0:
+        drawn = mx.argmax(mx.where(valid[..., None], f, 0.0), axis=-1).astype(mx.int32)
+        return mx.where(valid, drawn, mx.array(-1, dtype=mx.int32))
+    lp = _filtered(f, top_p, top_k) * (1.0 / temp_f)
+    lp_valid = valid & mx.isfinite(mx.max(lp, axis=-1))
+    safe_lp = mx.where(lp_valid[..., None], lp, 0.0)
+    drawn = (mx.random.categorical(safe_lp, key=key) if key is not None else mx.random.categorical(safe_lp)).astype(mx.int32)
+    return mx.where(lp_valid, drawn, mx.array(-1, dtype=mx.int32))
+
+
+def verify_draft_logits(
+    logits: mx.array,
+    draft: Sequence[int],
+    temp: float,
+    top_p: float = 0.0,
+    top_k: int = 0,
+    key=None,
+) -> List[int]:
+    """Verify ``draft`` against target ``logits`` (shape ``(len(draft) + 1, V)``), failing closed
+    with ``ConstraintExhausted`` on all-``-inf`` or ``NaN`` rows and accepting deterministically
+    when ``p_d >= 1.0`` so residual sampling never invokes ``categorical`` on all-``-inf`` logits."""
+    temp_f = float(temp)
+    if not (math.isfinite(temp_f) and temp_f >= 0.0):
+        raise ValueError(f"temp must be finite and >= 0, got {temp!r}")
+    k = len(draft)
+    if logits.ndim != 2 or logits.shape[0] != k + 1:
+        raise ValueError(f"expected logits shape ({k + 1}, V), got {logits.shape}")
+    f = logits.astype(mx.float32)
+    if not bool(mx.all(_valid_logit_rows(f)).item()):
+        raise ConstraintExhausted("no valid finite logit to verify")
+    if temp_f == 0.0:
+        preds = mx.argmax(f, axis=-1).tolist()
+        out = []
+        for j, d in enumerate(draft):
+            if preds[j] != d:
+                return out + [preds[j]]
+            out.append(d)
+        return out + [preds[k]]
+    lp = _filtered(f, top_p, top_k) * (1.0 / temp_f)
+    if not bool(mx.all(mx.isfinite(mx.max(lp, axis=-1))).item()):
+        raise ConstraintExhausted("filtered logits contain no valid finite entry")
+    p = mx.softmax(lp, axis=-1)
+    k1 = k2 = None
+    if key is not None:
+        k1, k2 = mx.random.split(key)
+
+    def draw(row_lp: mx.array) -> int:
+        if not bool(mx.isfinite(mx.max(row_lp)).item()):
+            raise ConstraintExhausted("no valid residual logit to sample")
+        tok = mx.random.categorical(row_lp, key=k2) if k2 is not None else mx.random.categorical(row_lp)
+        return int(tok.item())
+
+    if k == 0:
+        return [draw(lp[0])]
+    p_d = p[mx.arange(k), mx.array(draft, dtype=mx.int32)]
+    u = mx.random.uniform(shape=(k,), key=k1) if k1 is not None else mx.random.uniform(shape=(k,))
+    p_vals = p_d.tolist()
+    keep = ((p_d >= 1.0) | (u < p_d)).tolist()
+    v_arange = mx.arange(lp.shape[-1])
+    out: List[int] = []
+    for j, d in enumerate(draft):
+        if p_vals[j] >= 1.0 or keep[j]:
+            out.append(d)
+            continue
+        rest = mx.where(v_arange == d, NEG_INF, lp[j])
+        return out + [draw(rest)]
+    return out + [draw(lp[k])]
 
 
 def sample_rows(logits: mx.array, temps, top_p: float = 0.0, top_k: int = 0) -> mx.array:
     """One token per row of ``logits`` (B, V), row i at temperature ``temps[i]``
     (0: its argmax), the same top-k / top-p filters for every row."""
     t = [float(x) for x in temps]
+    if any(not (math.isfinite(x) and x >= 0.0) for x in t):
+        raise ValueError(f"temps must be finite and >= 0, got {temps!r}")
     if all(x == t[0] for x in t):
         return sample_logits(logits, t[0], top_p, top_k)
-    greedy = mx.argmax(logits, axis=-1)
+    f = logits.astype(mx.float32)
+    valid = _valid_logit_rows(f).squeeze(-1)
+    greedy = mx.argmax(mx.where(valid[..., None], f, 0.0), axis=-1).astype(mx.int32)
     if not any(t):
-        return greedy
+        return mx.where(valid, greedy, mx.array(-1, dtype=mx.int32))
     scale = mx.array([x if x > 0 else 1.0 for x in t], dtype=mx.float32)[:, None]
-    drawn = mx.random.categorical(_filtered(logits.astype(mx.float32), top_p, top_k) / scale)
-    return mx.where(mx.array([x == 0 for x in t]), greedy, drawn)
+    lp = _filtered(f, top_p, top_k) / scale
+    lp_valid = valid & mx.isfinite(mx.max(lp, axis=-1))
+    drawn = mx.random.categorical(mx.where(lp_valid[..., None], lp, 0.0)).astype(mx.int32)
+    chosen = mx.where(mx.array([x == 0 for x in t]), greedy, drawn)
+    return mx.where(lp_valid, chosen, mx.array(-1, dtype=mx.int32))
 
 
 def row_key(seed: int, n: int) -> mx.array:
@@ -86,21 +182,36 @@ def sample_each(logits: mx.array, specs) -> mx.array:
     """One token per row of ``logits`` (B, V), row i by ``specs[i]`` = (temperature, top_p, top_k, key or None),
     each by mlx-lm's rule (sample_logits) in one pass: the filters' mask, then one draw (the Gumbel maximum) at each
     row's temperature; a row with a key (a seeded request) draws its noise with it, whatever else is in the batch."""
-    t = mx.array([float(x[0]) for x in specs], dtype=mx.float32)
-    lp = logits.astype(mx.float32)
-    lp = lp - mx.logsumexp(lp, axis=-1, keepdims=True)
-    if any((0 < x[1] < 1) or x[2] for x in specs):
-        lp = mx.where(_keep(lp, mx.array([float(x[1]) for x in specs]), mx.array([int(x[2] or 0) for x in specs])),
-                      lp, -mx.inf)
-    greedy = mx.argmax(lp, axis=-1)
-    if all(x[0] == 0 for x in specs):
-        return greedy
+    temps = [float(x[0]) for x in specs]
+    top_ps = [float(x[1]) for x in specs]
+    top_ks = [int(x[2] or 0) for x in specs]
+    if any(not (math.isfinite(x) and x >= 0.0) for x in temps):
+        raise ValueError(f"temperatures must be finite and >= 0, got {temps!r}")
+    if any(not (math.isfinite(p) and 0.0 <= p <= 1.0) for p in top_ps):
+        raise ValueError(f"top_p values must be finite in [0, 1], got {top_ps!r}")
+    if any(k < 0 for k in top_ks):
+        raise ValueError(f"top_k values must be >= 0, got {top_ks!r}")
+    t = mx.array(temps, dtype=mx.float32)
+    f = logits.astype(mx.float32)
+    valid = _valid_logit_rows(f)
+    lse = mx.logsumexp(mx.where(valid, f, 0.0), axis=-1, keepdims=True)
+    valid = valid & mx.isfinite(lse)
+    lp = mx.where(valid, f - mx.where(valid, lse, 0.0), -mx.inf)
+    if any((0.0 < p < 1.0) or k for p, k in zip(top_ps, top_ks)):
+        lp = mx.where(_keep(lp, mx.array(top_ps), mx.array(top_ks)), lp, -mx.inf)
+        lp = mx.where(valid, lp, -mx.inf)
+    valid_row = valid.squeeze(-1) & mx.isfinite(mx.max(lp, axis=-1))
+    greedy = mx.argmax(mx.where(valid_row[..., None], lp, 0.0), axis=-1).astype(mx.int32)
+    if all(x == 0.0 for x in temps):
+        return mx.where(valid_row, greedy, mx.array(-1, dtype=mx.int32))
     noise = mx.random.gumbel(lp.shape)
     for i, (temp, _, _, key) in enumerate(specs):
         if key is not None and temp > 0:
             noise[i] = mx.random.gumbel(lp.shape[-1:], key=key)
-    drawn = mx.argmax(lp / mx.where(t > 0, t, 1.0)[:, None] + noise, axis=-1)
-    return mx.where(t == 0, greedy, drawn)
+    safe_lp = mx.where(valid_row[..., None], lp, 0.0)
+    drawn = mx.argmax(safe_lp / mx.where(t > 0, t, 1.0)[:, None] + noise, axis=-1).astype(mx.int32)
+    chosen = mx.where(t == 0, greedy, drawn)
+    return mx.where(valid_row, chosen, mx.array(-1, dtype=mx.int32))
 
 
 class ConstraintExhausted(RuntimeError):
@@ -536,7 +647,7 @@ def _spec_ok(model, rotating: bool = False) -> bool:
     from mlx_lm.models.cache import ArraysCache, RotatingKVCache
 
     ok = (KVCache, ArraysCache) + ((RotatingKVCache,) if rotating else ())
-    return all(type(c) in ok for c in model.make_cache())
+    return all(isinstance(c, ok) for c in model.make_cache())
 
 
 class SpecKVCache(KVCache):
@@ -585,40 +696,72 @@ def _snapshot(cache):
     out = []
     for c in cache:
         if isinstance(c, SpecKVCache):
-            out.append((c.keys, c.values, c.offset))
+            out.append(("spec", c.keys, c.values, c.offset))
         elif hasattr(c, "_idx"):  # RotatingKVCache
-            out.append((c.keys, c.values, c.offset, c._idx))
+            out.append(("rot", c.keys, c.values, c.offset, c._idx))
+        elif isinstance(c, KVCache):
+            out.append(("kv", c.keys, c.values, c.offset, getattr(c, "_mp", None), getattr(c, "pinned_prefix", 0)))
         else:
-            out.append(list(c.cache))
+            out.append(("arr", list(c.cache)))
     return out
 
 
 def _restore(cache, snap):
     for c, sn in zip(cache, snap):
-        if isinstance(c, SpecKVCache):
-            c.keys, c.values, c.offset = sn
-        elif hasattr(c, "_idx"):
-            c.keys, c.values, c.offset, c._idx = sn
+        kind = sn[0]
+        if kind == "spec":
+            _, c.keys, c.values, c.offset = sn
+        elif kind == "rot":
+            _, c.keys, c.values, c.offset, c._idx = sn
+        elif kind == "kv":
+            _, c.keys, c.values, c.offset, mp, pin = sn
+            if mp is not None or hasattr(c, "_mp"):
+                c._mp = mp
+            if hasattr(c, "pinned_prefix"):
+                c.pinned_prefix = pin
+            if hasattr(c, "_mp_mask_buf"):
+                c._mp_mask_buf = None
         else:
-            c.cache = list(sn)
+            c.cache = list(sn[1])
 
 
 def rewind(cache, drop: int) -> None:
     """Drop the last ``drop`` fed tokens of a single-stream cache after a
-    multi-token pass: KV layers trim their offset; recurrent layers take the
-    state the fused kernel recorded after the last kept token (fuse.py sets
-    ``token_states`` and ``token_conv`` when ``want_states`` is on)."""
-    if drop <= 0:
+    multi-token pass: KV / Multipole layers trim their offset; recurrent layers
+    take the state the fused kernel recorded after the last kept token (fuse.py
+    sets ``token_states`` and ``token_conv`` when ``want_states`` is on)."""
+    if drop < 0:
+        raise ValueError(f"drop must be >= 0, got {drop}")
+    if drop == 0:
         return
+    from . import multipole_kv
+
+    trim_mp = getattr(multipole_kv, "trim_multipole", None)
     for c in cache:
         if isinstance(c, SpecKVCache):
+            if drop > c.offset:
+                raise ValueError(f"cannot rewind {drop} tokens from SpecKVCache at offset {c.offset}")
             c.offset -= drop
+        elif isinstance(c, KVCache):
+            if c.keys is None:
+                continue
+            if trim_mp is not None and getattr(c, "_mp", None) is not None:
+                trimmed = trim_mp(c, drop)
+                if isinstance(trimmed, int) and trimmed != drop:
+                    raise ValueError(f"cannot rewind {drop} tokens from multipole cache (trimmed {trimmed})")
+            else:
+                trimmed = c.trim(drop)
+                if trimmed != drop:
+                    raise ValueError(f"cannot rewind {drop} tokens from KVCache (trimmed {trimmed})")
         else:
             ts = getattr(c, "token_states", None)
             if ts is None:
                 raise RuntimeError("recurrent layer has no per-token states to rewind to")
             old, qkv = c.token_conv
-            keep = qkv.shape[1] - drop
+            s_len = int(qkv.shape[1])
+            if not (0 < drop < s_len):
+                raise ValueError(f"rewind requires 0 < drop < {s_len}, got drop={drop}")
+            keep = s_len - drop
             n_keep = old.shape[1]
             s_keep = ts[keep - 1]
             c.cache[1] = s_keep.astype(mx.float32) if s_keep.dtype != mx.float32 else s_keep
@@ -629,7 +772,7 @@ def set_want_states(cache, want: bool) -> None:
     """Whether the next multi-token pass records per-token recurrent states
     (kept until the next such pass overwrites them, for rewinding)."""
     for c in cache:
-        if not isinstance(c, SpecKVCache):
+        if not isinstance(c, KVCache):
             c.want_states = want
 
 
@@ -643,13 +786,13 @@ def make_spec_cache(model):
 
 def cache_offset(cache) -> int:
     for c in cache:
-        if isinstance(c, SpecKVCache):
+        if isinstance(c, KVCache):
             return c.offset
     raise ValueError("no KV layer in cache")
 
 
 def cache_trimmable(cache) -> bool:
-    return all(isinstance(c, SpecKVCache) for c in cache)
+    return all(isinstance(c, KVCache) and c.is_trimmable() for c in cache)
 
 
 @dataclass
@@ -768,8 +911,9 @@ class Engine:
                     y = ids[mx.argmax(lg)]
                 else:
                     key[0], sub = mx.random.split(key[0])
-                    y = ids[sample_logits(lg, temp, top_p, top_k, key=sub)]
-                return y, ctl.gpu_next(y, qg)
+                    idx = sample_logits(lg, temp, top_p, top_k, key=sub)
+                    y = mx.where(idx >= 0, ids[mx.maximum(idx, 0)], mx.array(-1, dtype=mx.int32))
+                return y, ctl.gpu_next(mx.maximum(y, 0), qg)
             logits = head_dense(self.model, h)
             m = ctl.gpu_mask(qg)
             bm = ctl.budget_mask(qg, r)
@@ -784,7 +928,7 @@ class Engine:
             else:
                 key[0], sub = mx.random.split(key[0])
                 y = sample_logits(logits, temp, top_p, top_k, key=sub)
-            return y, ctl.gpu_next(y, qg)
+            return y, ctl.gpu_next(mx.maximum(y, 0), qg)
 
         def launch(x, qg, q_host=None, r=None):
             return head(body(x), qg, q_host, r)
@@ -823,6 +967,8 @@ class Engine:
                 y2, q2 = launch(y.reshape(1, 1), qn, None, max_tokens - len(out) - 1)
                 mx.async_eval(y2) if q2 is None else mx.async_eval(y2, q2)
             yv = int(y.item())
+            if yv < 0:
+                raise ConstraintExhausted("no valid finite logit to sample")
             spec_fed = can_force is False  # the prebuilt step is committed and feeds yv
             if spec_fed:
                 fed.append(yv)
@@ -1057,6 +1203,7 @@ class Engine:
                 y2 = p2[0]
                 q2 = ctl.gpu_next(y2, st[0]) if constrained else None
                 mx.async_eval(p2, y2, *([q2] if q2 is not None else []))
+                pend = dict(preds=p2, g=g, states=st)
             yv = int(y.item()) if y_known is None else y_known
             y_known = None
             spec_fed = can_force is False
@@ -1067,6 +1214,7 @@ class Engine:
                 st_["assume_miss"] += 1
                 rewind(cache, len(g))
                 g, st = [], st[:1]
+                pend = dict(preds=None, g=[], states=None)
             if yv in eos:
                 finish = "stop"
                 break
@@ -1270,6 +1418,8 @@ class Engine:
                 key, sub = mx.random.split(key)
                 y = sample_logits(logits, temp, top_p, top_k, key=sub)
             y = int(y.item())
+            if y < 0:
+                raise ConstraintExhausted("no valid finite logit to sample")
             if y in eos:
                 finish = "stop"
                 break
