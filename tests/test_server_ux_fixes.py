@@ -638,3 +638,189 @@ def test_stats_os_mem_queue_cache_and_ui_html(monkeypatch):
     assert "firstToken - t0" in web_ui.WEB_UI_HTML
     assert "decode_tok_s" in web_ui.WEB_UI_HTML
     assert "locals/qwen4" not in web_ui.WEB_UI_HTML
+    assert "effortsKey" in web_ui.WEB_UI_HTML
+
+
+def test_passthrough_thinking_effort_and_apis(monkeypatch):
+    from pathlib import Path
+    from locals import apis
+
+    monkeypatch.setattr(srv_mod, "native_context", lambda m: None)
+
+    # 1. Qwen4 synthetic template string in locals/models/__init__.py detects qwen_xml + efforts
+    init_src = Path("locals/models/__init__.py").read_text()
+    m = re.search(r'hf\.chat_template\s*=\s*"([^"]+)"', init_src)
+    assert m is not None
+    qwen4_tpl = m.group(1)
+    assert formats.detect_from_template(qwen4_tpl).name == "qwen_xml"
+    assert formats.reasoning_efforts(qwen4_tpl) == ["xhigh", "high", "low", "off"]
+
+    # 2. Inkling effort_map parsing, effort_from_float, and unknown-string effort_for fallback
+    ink_tpl = '{%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99} -%}<|content_thinking|>reasoning_effort'
+    assert formats.reasoning_efforts(ink_tpl) == ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+    q4_effs = ["xhigh", "high", "low", "off"]
+    assert formats.effort_from_float(0.0, q4_effs) == "off"
+    assert formats.effort_from_float(0.15, q4_effs) == "low"
+    assert formats.effort_from_float(0.35, q4_effs) == "low"
+    assert formats.effort_from_float(0.75, q4_effs) == "high"
+    assert formats.effort_from_float(0.94, q4_effs) == "high"
+    assert formats.effort_from_float(1.0, q4_effs) == "xhigh"
+    for bad_f in (True, -0.1, 1.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            formats.effort_from_float(bad_f, q4_effs)
+    assert formats.effort_for("auto", ["none", "minimal", "low", "medium", "high"]) == "medium"
+    assert formats.effort_for("auto", q4_effs) == "high"
+    assert formats.effort_for("auto", ["alpha", "beta"]) == "alpha"
+
+    # 3. oai.thinking_of does not false-trigger on thinkingmachines/Inkling-2-Mini
+    assert oai.thinking_of("thinkingmachines/Inkling-2-Mini") is False
+    assert oai.thinking_of("thinkingmachines/Inkling-2-Mini", default=True) is True
+    assert oai.thinking_of("Qwen/Qwen3-30B-A3B-Thinking-2507") is True
+    assert oai.thinking_of("locals/qwen3.5-2b-thinking:latest") is True
+    assert oai.thinking_of("locals/m-think") is True
+
+    # 4. _TEMPLATE_DENY & prepare() switches / float effort / falsy-0 max_completion_tokens
+    assert "reasoning_effort" in srv_mod._TEMPLATE_DENY
+    assert srv_mod._template_switches({"reasoning_effort": "high", "preserve_thinking": True}) == {"preserve_thinking": True}
+
+    class _BaseTok:
+        def __init__(self):
+            self.seen = []
+            self._tokenizer = SimpleNamespace(
+                chat_template=self.chat_template,
+                encode=lambda s, add_special_tokens=False: [ord(c) for c in s],
+            )
+
+    class _InkMapTok(_BaseTok):
+        chat_template = (
+            '{%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99} -%}'
+            "{{ reasoning_effort }}<|message_model|><|content_thinking|><|end_message|><|content_text|><|content_invoke_tool_json|><|call_id|>"
+        )
+
+        def apply_chat_template(self, msgs, tools=None, add_generation_prompt=True, tokenize=False, **kw):
+            self.seen.append(dict(kw))
+            return "<prompt><|message_model|>"
+
+    class _Qwen38Tok(_BaseTok):
+        chat_template = "{% if enable_thinking %}<think>{% endif %}reasoning_effort not in ('xhigh', 'medium', 'low')"
+
+        def apply_chat_template(self, msgs, tools=None, add_generation_prompt=True, tokenize=False, **kw):
+            self.seen.append(dict(kw))
+            return "<prompt><think>" if kw.get("enable_thinking") else "<prompt><think>\n\n</think>"
+
+    class _Qwen4MapTok(_BaseTok):
+        chat_template = qwen4_tpl
+
+        def apply_chat_template(self, msgs, tools=None, add_generation_prompt=True, tokenize=False, **kw):
+            self.seen.append(dict(kw))
+            return "<prompt><think>" if kw.get("enable_thinking") else "<prompt><think></think>"
+
+    ink_tok = _InkMapTok()
+    s_ink = _make_stub_server(ink_tok, thinking=False)
+    # Numeric effort [0.0, 1.0]: 1.0 -> 0.99, 0.0 -> "none" + thinking=False, unknown string -> "medium"
+    p_num = s_ink.prepare({"model": "locals/m", "reasoning_effort": 1.0, "messages": [{"role": "user", "content": "hi"}]})
+    assert p_num["thinking"] is True and ink_tok.seen[-1]["reasoning_effort"] == 0.99
+    p_zero = s_ink.prepare({"model": "locals/m-thinking", "reasoning_effort": 0.0, "messages": [{"role": "user", "content": "hi"}]})
+    assert p_zero["thinking"] is False and ink_tok.seen[-1]["reasoning_effort"] == "none"
+    p_unk = s_ink.prepare({"model": "locals/m", "reasoning_effort": "auto", "messages": [{"role": "user", "content": "hi"}]})
+    assert p_unk["thinking"] is True and ink_tok.seen[-1]["reasoning_effort"] == "medium"
+
+    # Top-level enable_thinking / thinking / reasoning switches and precedence over chat_template_kwargs
+    p_top = s_ink.prepare({"model": "locals/m", "enable_thinking": False,
+                           "chat_template_kwargs": {"enable_thinking": True},
+                           "messages": [{"role": "user", "content": "hi"}]})
+    assert p_top["thinking"] is False and ink_tok.seen[-1]["reasoning_effort"] == "none"
+    assert s_ink.prepare({"model": "locals/m", "thinking": True, "messages": [{"role": "user", "content": "hi"}]})["thinking"] is True
+    assert s_ink.prepare({"model": "locals/m", "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hi"}]})["thinking"] is False
+    assert s_ink.prepare({"model": "locals/m", "thinking": {"type": "enabled"}, "messages": [{"role": "user", "content": "hi"}]})["thinking"] is True
+    assert s_ink.prepare({"model": "locals/m", "reasoning": {"enabled": True, "effort": 0.4}, "messages": [{"role": "user", "content": "hi"}]})["thinking"] is True
+    assert ink_tok.seen[-1]["reasoning_effort"] == 0.4
+    assert s_ink.prepare({"model": "locals/m", "reasoning": False, "messages": [{"role": "user", "content": "hi"}]})["thinking"] is False
+
+    # Validation errors on bad reasoning_effort
+    for bad_eff in (True, False, -0.1, 1.5, float("nan"), float("inf"), [1]):
+        with pytest.raises(ValueError):
+            s_ink.prepare({"model": "locals/m", "reasoning_effort": bad_eff, "messages": [{"role": "user", "content": "hi"}]})
+
+    # Qwen3.8 with enable_thinking=False + reasoning_effort="high" must drop reasoning_effort (no conflict)
+    q38_tok = _Qwen38Tok()
+    s_q38 = _make_stub_server(q38_tok, thinking=False)
+    p_q38_off = s_q38.prepare({"model": "locals/m", "enable_thinking": False, "reasoning_effort": "high",
+                               "messages": [{"role": "user", "content": "hi"}]})
+    assert p_q38_off["thinking"] is False and "reasoning_effort" not in q38_tok.seen[-1]
+    p_q38_num = s_q38.prepare({"model": "locals/m", "reasoning_effort": 0.5, "messages": [{"role": "user", "content": "hi"}]})
+    assert p_q38_num["thinking"] is True and q38_tok.seen[-1]["reasoning_effort"] == "medium"
+
+    # Qwen4 with float effort and off
+    q4_tok = _Qwen4MapTok()
+    s_q4 = _make_stub_server(q4_tok, thinking=False)
+    p_q4_num = s_q4.prepare({"model": "locals/m", "reasoning_effort": 0.5, "messages": [{"role": "user", "content": "hi"}]})
+    assert p_q4_num["thinking"] is True and q4_tok.seen[-1]["reasoning_effort"] == "high"
+    p_q4_zero = s_q4.prepare({"model": "locals/m", "reasoning_effort": 0, "messages": [{"role": "user", "content": "hi"}]})
+    assert p_q4_zero["thinking"] is False and q4_tok.seen[-1]["reasoning_effort"] == "off"
+
+    # Falsy-0 max_completion_tokens does not fall back to max_tokens; bool raises
+    p_mct0 = s_ink.prepare({"model": "locals/m", "max_completion_tokens": 0, "max_tokens": 100,
+                            "messages": [{"role": "user", "content": "hi"}]})
+    assert p_mct0["max_tokens"] == s_ink.max_tokens
+    p_mct50 = s_ink.prepare({"model": "locals/m", "max_completion_tokens": 50, "max_tokens": 100,
+                             "messages": [{"role": "user", "content": "hi"}]})
+    assert p_mct50["max_tokens"] == 50
+    with pytest.raises(ValueError):
+        s_ink.prepare({"model": "locals/m", "max_completion_tokens": False, "max_tokens": 100,
+                       "messages": [{"role": "user", "content": "hi"}]})
+
+    # _checkpoints() treats numeric 0 / 0.0 reasoning_effort as no thought on style="effort"
+    class _EffortStripTok:
+        chat_template = "<|content_thinking|>reasoning_effort"
+
+        def apply_chat_template(self, msgs, tools=None, add_generation_prompt=False, tokenize=False, **kw):
+            parts = []
+            for idx, m in enumerate(msgs):
+                role, content = m["role"], m.get("content", "")
+                if role == "assistant":
+                    rc = m.get("reasoning_content")
+                    if idx == len(msgs) - 1 or not rc:
+                        parts.append(f"<|msg|>{role}\n<think>\n\n</think>\n{content}<|end|>")
+                    else:
+                        parts.append(f"<|msg|>{role}\n{content}<|end|>")
+                else:
+                    parts.append(f"<|msg|>{role}\n{content}<|end|>")
+            if add_generation_prompt:
+                parts.append("<|msg|>assistant\n<think>\n")
+            return "".join(parts)
+
+        class _tokenizer:
+            @staticmethod
+            def encode(s, add_special_tokens=False):
+                return [ord(c) for c in s]
+
+    etok = _EffortStripTok()
+    es = _make_stub_server(etok, thinking=True)
+    es._ckpt_least = {"locals": 16}
+    emsgs = [{"role": "user", "content": "X" * 2500}]
+    etext = etok.apply_chat_template(emsgs, add_generation_prompt=True)
+    eprompt = etok._tokenizer.encode(etext)
+    assert not any(k == "reply" for _, k in es._checkpoints(etok, emsgs, None, {"reasoning_effort": 0.0}, etext, eprompt, style="effort"))
+    assert not any(k == "reply" for _, k in es._checkpoints(etok, emsgs, None, {"reasoning_effort": 0}, etext, eprompt, style="effort"))
+    assert any(k == "reply" for _, k in es._checkpoints(etok, emsgs, None, {"reasoning_effort": 0.5}, etext, eprompt, style="effort"))
+
+    # 5. apis.anthropic_to_chat forwards budget_tokens & output_config.effort
+    a_on = apis.anthropic_to_chat({
+        "model": "locals/m",
+        "max_tokens": 1024,
+        "messages": [{"role": "user", "content": "hi"}],
+        "thinking": {"type": "enabled", "budget_tokens": 2048},
+        "output_config": {"effort": "high"},
+    }, "locals/m")
+    assert a_on["chat_template_kwargs"] == {"enable_thinking": True}
+    assert a_on["thinking_budget"] == 2048
+    assert a_on["reasoning_effort"] == "high"
+    a_off = apis.anthropic_to_chat({
+        "model": "locals/m",
+        "max_tokens": 1024,
+        "messages": [{"role": "user", "content": "hi"}],
+        "thinking": {"type": "disabled", "budget_tokens": 2048},
+    }, "locals/m")
+    assert a_off["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "thinking_budget" not in a_off

@@ -25,6 +25,7 @@ prefix is served from the prompt cache.
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 from collections import OrderedDict
@@ -75,7 +76,7 @@ _APP_SCHEMES = ("app", "file", "tauri", "vscode-webview", "vscode-file",  # desk
 # a loop in it holds a thread and the GIL, as in vLLM's CVE for the same switch) and what the server sets
 _TEMPLATE_DENY = {"chat_template", "tokenizer_kwargs", "documents", "continue_final_message", "return_assistant_tokens_mask",
                   "tools", "messages", "add_generation_prompt", "tokenize", "return_dict", "padding", "truncation", "max_length",
-                  "return_tensors", "enable_thinking"}
+                  "return_tensors", "enable_thinking", "reasoning_effort"}
 
 
 def _template_switches(kw) -> dict:
@@ -441,20 +442,55 @@ class Server:
         # reasoned in its answers, and did 10 of 18 agent tasks where it did 15 with thinking on
         thinking = oai.thinking_of(model, self.thinking or self._seals_thinking(engine))
         kw = req.get("chat_template_kwargs") or {}
-        has_enable = isinstance(kw, dict) and isinstance(kw.get("enable_thinking"), bool)
-        if has_enable:  # vLLM / SGLang style switch
-            thinking = kw["enable_thinking"]
-        effort = req.get("reasoning_effort")
-        if effort is None and isinstance(req.get("reasoning"), dict):  # the Responses API's shape
-            effort = req["reasoning"].get("effort")
-        if effort is None and isinstance(kw, dict) and isinstance(kw.get("reasoning_effort"), str):
-            effort = kw["reasoning_effort"]
-        effort = effort.strip().lower() if isinstance(effort, str) else None
-        if effort:
-            if effort in ("none", "off"):
-                thinking = False
-            elif not has_enable:
-                thinking = True
+        top_enable = None
+        if isinstance(req.get("enable_thinking"), bool):
+            top_enable = req["enable_thinking"]
+        elif isinstance(req.get("thinking"), bool):
+            top_enable = req["thinking"]
+        elif isinstance(req.get("thinking"), dict):
+            t_type = req["thinking"].get("type")
+            if t_type in ("enabled", "adaptive"):
+                top_enable = True
+            elif t_type == "disabled":
+                top_enable = False
+        elif isinstance(req.get("reasoning"), bool):
+            top_enable = req["reasoning"]
+        elif isinstance(req.get("reasoning"), dict) and isinstance(req["reasoning"].get("enabled"), bool):
+            top_enable = req["reasoning"]["enabled"]
+        kw_enable = kw.get("enable_thinking") if isinstance(kw, dict) and isinstance(kw.get("enable_thinking"), bool) else None
+        has_enable = top_enable is not None or kw_enable is not None
+        if top_enable is not None:
+            thinking = top_enable
+        elif kw_enable is not None:  # vLLM / SGLang style switch
+            thinking = kw_enable
+        raw_effort = req.get("reasoning_effort")
+        if raw_effort is None and isinstance(req.get("reasoning"), dict):  # the Responses API's shape
+            raw_effort = req["reasoning"].get("effort")
+        if raw_effort is None and isinstance(kw, dict):
+            raw_effort = kw.get("reasoning_effort")
+        effort_str: Optional[str] = None
+        effort_num: Optional[float] = None
+        if raw_effort is not None:
+            if isinstance(raw_effort, bool):
+                raise ValueError("reasoning_effort must be a string or a number in [0.0, 1.0]")
+            if isinstance(raw_effort, (int, float)):
+                effort_num = float(raw_effort)
+                if not math.isfinite(effort_num) or effort_num < 0.0 or effort_num > 1.0:
+                    raise ValueError("reasoning_effort must be between 0.0 and 1.0")
+                if effort_num <= 0.0:
+                    thinking = False
+                elif not has_enable:
+                    thinking = True
+            elif isinstance(raw_effort, str):
+                s = raw_effort.strip().lower()
+                if s:
+                    effort_str = s
+                    if effort_str in ("none", "off"):
+                        thinking = False
+                    elif not has_enable:
+                        thinking = True
+            else:
+                raise ValueError("reasoning_effort must be a string or a number in [0.0, 1.0]")
         svc = self.service(engine)
         tok = svc.tokenizer
         if self._continues_text(engine):
@@ -564,18 +600,27 @@ class Server:
             # 30,000 tokens cached, a 10 s wait a step)
             think_kw["preserve_thinking"] = True
         think_kw.update(_template_switches(req.get("chat_template_kwargs")))  # vLLM-style template switches
-        if not thinking and style == "effort":
-            # enable_thinking=False / response_format / prefill keep effort off even if kw carried reasoning_effort
-            think_kw["reasoning_effort"] = "none"
-        if thinking and isinstance(effort, str) and effort and "reasoning_effort" not in think_kw:
-            think_kw["reasoning_effort"] = effort
         if style != "none":
             allowed = formats.reasoning_efforts(formats.chat_template(tok))
-            if not thinking and allowed and ("none" in allowed or "off" in allowed):
-                think_kw["reasoning_effort"] = formats.effort_for(effort if effort in ("none", "off") else "none", allowed)
-            elif isinstance(think_kw.get("reasoning_effort"), str) and allowed:
-                # the template's own values (Qwen3.8 raises on any but xhigh, medium, low): the nearest one
-                think_kw["reasoning_effort"] = formats.effort_for(think_kw["reasoning_effort"], allowed)
+            if not thinking:
+                if style == "effort":
+                    think_kw["reasoning_effort"] = "none"
+                elif allowed and ("none" in allowed or "off" in allowed):
+                    think_kw["reasoning_effort"] = formats.effort_for(
+                        effort_str if effort_str in ("none", "off") else "none", allowed)
+                else:
+                    think_kw.pop("reasoning_effort", None)
+            else:
+                if effort_num is not None:
+                    if style == "effort":
+                        think_kw["reasoning_effort"] = min(effort_num, 0.99)
+                    elif allowed:
+                        think_kw["reasoning_effort"] = formats.effort_from_float(effort_num, allowed)
+                elif effort_str:
+                    if allowed:
+                        think_kw["reasoning_effort"] = formats.effort_for(effort_str, allowed)
+                    elif style == "effort":
+                        think_kw["reasoning_effort"] = effort_str
         text = _render(tok, msgs, tpl_tools, add_generation_prompt=True, **think_kw)
         if style == "always" and not thinking:
             # the template opens a think block whatever the switch says (LFM2.5): closed empty here, the model
@@ -587,7 +632,8 @@ class Server:
         if len(prompt) >= limit:
             raise ContextTooLong(f"This model's maximum context length is {limit} tokens. However, your messages "
                                  f"resulted in {len(prompt)} tokens. Please reduce the length of the messages.", len(prompt), limit)
-        asked = _whole(req.get("max_completion_tokens") or req.get("max_tokens"), "max_tokens")
+        asked_val = req["max_completion_tokens"] if req.get("max_completion_tokens") is not None else req.get("max_tokens")
+        asked = _whole(asked_val, "max_tokens")
         max_tokens = asked if asked is not None and asked > 0 else self.max_tokens  # -1: "no limit"
         room = limit - len(prompt)
         if room < min(max_tokens, 256):  # a reply of a few tokens, cut: the client is told to make room instead
@@ -1019,8 +1065,11 @@ class Server:
             # thinking on, the reply has thoughts, which the template drops from an earlier turn: the stand-in reply
             # has some too (one without them keeps its empty think block, _stable_template, and the position fell
             # past the prompt's end: Claude Code, thinking on, read every earlier step of the conversation again)
+            re_val = think_kw.get("reasoning_effort")
             has_thought = bool(think_kw.get("enable_thinking")) or (
-                (style or formats.thinking_style(tok)) == "effort" and think_kw.get("reasoning_effort") not in ("none", "off")
+                (style or formats.thinking_style(tok)) == "effort"
+                and re_val not in ("none", "off")
+                and not (isinstance(re_val, (int, float)) and not isinstance(re_val, bool) and re_val <= 0.0)
             )
             thought = {"reasoning_content": "\x04R"} if has_thought else {}
             a = _render(tok, msgs + [{"role": "assistant", "content": "\x01A", **thought}] + follow, tools, add_generation_prompt=False, **think_kw)

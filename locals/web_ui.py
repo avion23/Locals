@@ -485,13 +485,22 @@ details.think summary{cursor:pointer;font-size:12px;color:var(--muted);font-weig
     const efforts = Array.isArray(stats.reasoning_efforts) ? stats.reasoning_efforts : [];
     const style = stats.thinking_style;
     if (efforts.length) {
-      const opts = efforts.map(e => `<option value="${esc(e)}">effort: ${esc(e)}</option>`).join("");
-      effSel.innerHTML = `<option value="">effort: default</option>` + opts;
+      const key = JSON.stringify(efforts);
+      if (effSel.dataset.effortsKey !== key) {
+        const opts = efforts.map(e => `<option value="${esc(e)}">effort: ${esc(e)}</option>`).join("");
+        effSel.innerHTML = `<option value="">effort: default</option>` + opts;
+        effSel.dataset.effortsKey = key;
+      }
       effSel.style.display = "inline-block";
       effSel.disabled = !$("thinkChk").checked;
-      effSel.value = prefs.effort || "";
+      const want = prefs.effort || "";
+      if (effSel.value !== want) effSel.value = want;
     } else if (style && style !== "none" && style !== "switch") {
-      effSel.innerHTML = `<option value="">mode: ${esc(style)}</option>`;
+      const key = "mode:" + style;
+      if (effSel.dataset.effortsKey !== key) {
+        effSel.innerHTML = `<option value="">mode: ${esc(style)}</option>`;
+        effSel.dataset.effortsKey = key;
+      }
       effSel.style.display = "none";
     } else {
       effSel.style.display = "none";

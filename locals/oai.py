@@ -853,4 +853,4 @@ def engine_of(model: str, default: str = "locals") -> str:
 
 
 def thinking_of(model: str, default: bool = False) -> bool:
-    return "think" in (model or "").lower() or default
+    return bool(re.search(r"(?:^|[-_/:])think(?:ing)?(?:$|[-_/:])", (model or "").lower())) or default

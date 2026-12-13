@@ -175,7 +175,7 @@ def _load_qwen4_tokenizer(folder: Path, tcfg: dict, eos_token_ids=None):
         sys.modules["encoding_qwen4"] = enc_mod
         spec.loader.exec_module(enc_mod)
         hf.tokenize_segment = tokenize_segment
-        hf.chat_template = "<|im_start|><tool_call></tool_call><think></think>enable_thinking preserve_thinking reasoning_effort not in ('xhigh', 'high', 'low', 'off')"
+        hf.chat_template = "<|im_start|><tool_call><function=><parameter=></tool_call><think></think>enable_thinking preserve_thinking reasoning_effort not in ('xhigh', 'high', 'low', 'off')"
 
         def apply_chat_template(conversation, tools=None, add_generation_prompt=True, tokenize=False,
                                 enable_thinking=None, reasoning_effort=None, preserve_thinking=True, **kw):

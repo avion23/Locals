@@ -26,6 +26,7 @@ always parses), the parser back to OpenAI ``tool_calls``, where a call starts
 from __future__ import annotations
 
 import json
+import math
 import re
 import uuid
 from functools import lru_cache
@@ -1390,7 +1391,12 @@ def reasoning_efforts(template: str) -> Optional[List[str]]:
     if "reasoning_effort" not in (template or ""):
         return None
     m = re.search(r"reasoning_effort\w*\s+not\s+in\s+[(\[]([^)\]]*)[)\]]", template)
-    return [a or b for a, b in re.findall(r"'([^']*)'|\"([^\"]*)\"", m.group(1))] if m else []
+    if m:
+        return [a or b for a, b in re.findall(r"'([^']*)'|\"([^\"]*)\"", m.group(1))]
+    mm = re.search(r"effort_map\s*=\s*\{([^}]*)\}", template)
+    if mm:
+        return re.findall(r"['\"]([^'\"]+)['\"]\s*:", mm.group(1))
+    return []
 
 
 def effort_for(asked: str, allowed: List[str]) -> str:
@@ -1403,10 +1409,37 @@ def effort_for(asked: str, allowed: List[str]) -> str:
             if off in allowed:
                 return off
     known = [x for x in allowed if x in _EFFORT_RANK]
-    if a not in _EFFORT_RANK or not known:
+    if a not in _EFFORT_RANK:
+        for mid in ("medium", "high"):
+            if mid in known:
+                return mid
+        return allowed[0]
+    if not known:
         return allowed[0]
     i = _EFFORT_RANK[a]
     return min(known, key=lambda x: (abs(_EFFORT_RANK[x] - i), -_EFFORT_RANK[x]))
+
+
+def effort_from_float(val: float, allowed: List[str]) -> str:
+    """Map a finite float in [0.0, 1.0] to the nearest allowed effort level."""
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError("reasoning_effort must be a number in [0.0, 1.0]")
+    v = float(val)
+    if not math.isfinite(v) or v < 0.0 or v > 1.0:
+        raise ValueError("reasoning_effort must be between 0.0 and 1.0")
+    if v <= 0.0:
+        label = "none"
+    elif v <= 0.15:
+        label = "minimal"
+    elif v <= 0.35:
+        label = "low"
+    elif v <= 0.75:
+        label = "medium"
+    elif v <= 0.94:
+        label = "high"
+    else:
+        label = "xhigh"
+    return effort_for(label, allowed)
 
 
 def detect(tokenizer) -> ToolFormat:
