@@ -261,15 +261,25 @@ def _only_row(c):
     """A batch-of-one cache layer as a single-stream one, sharing its buffers."""
     if isinstance(c, SharedBatchSplitKVCache):
         return c.extract(0)
-    if isinstance(c, BatchKVCache) and c.keys is not None:
-        pad = _host_pad_at(c, 0)
+    if isinstance(c, BatchKVCache):
         mp = getattr(c, "_mp", None)
-        if mp is not None:
+        mp_rows = getattr(c, "_mp_rows", None)
+        if c.keys is None:
+            if mp is not None or mp_rows is not None:
+                from .multipole_kv import MultipoleKVCache
+
+                cls = getattr(c, "_mp_cls", MultipoleKVCache)
+                k = cls(getattr(c, "pinned_prefix", 0))
+                k._mp = mp_rows[0] if (mp_rows is not None and len(mp_rows) > 0) else mp
+                return k
+            return KVCache()
+        pad = _host_pad_at(c, 0)
+        if mp is not None or mp_rows is not None:
             from .multipole_kv import MultipoleKVCache
 
             cls = getattr(c, "_mp_cls", MultipoleKVCache)
             k = cls(getattr(c, "pinned_prefix", 0))
-            k._mp = mp
+            k._mp = mp_rows[0] if (mp_rows is not None and len(mp_rows) > 0) else mp
         else:
             k = KVCache()
         k.keys, k.values = c.keys[..., pad:c._idx, :], c.values[..., pad:c._idx, :]
@@ -2212,10 +2222,14 @@ class HybridBatchEngine(BatchEngine):
     def _solo_rewind(self, cache, drop: int) -> None:
         """Drop the last ``drop`` fed tokens of a batch-of-one cache (recurrent layers: the state the fused
         kernel recorded after the last kept token)."""
+        if drop <= 0:
+            return
         if self._inkling():
             from . import inkling
 
             return inkling.rewind(cache, drop)
+        from .multipole_kv import trim_multipole
+
         for c in cache:
             if isinstance(c, ArraysCache):
                 ts = getattr(c, "token_states", None)
@@ -2223,10 +2237,14 @@ class HybridBatchEngine(BatchEngine):
                     raise RuntimeError("a recurrent layer recorded no per-token states to rewind to")
                 old, qkv = c.token_conv
                 keep = qkv.shape[1] - drop
+                if keep <= 0:
+                    raise ValueError(f"cannot rewind {drop} tokens from {qkv.shape[1]}-token recurrent record")
                 n_keep = old.shape[1]
                 s_keep = ts[keep - 1]
                 c.cache[1] = s_keep.astype(mx.float32) if s_keep.dtype != mx.float32 else s_keep
                 c.cache[0] = mx.contiguous(mx.concatenate([old, qkv[:, :keep]], axis=1)[:, -n_keep:])
+            elif getattr(c, "_mp", None) is not None or getattr(c, "_mp_rows", None) is not None:
+                trim_multipole(c, drop)
             else:
                 c.trim(drop)
 

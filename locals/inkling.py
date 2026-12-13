@@ -34,6 +34,7 @@ from mlx_lm.models.switch_layers import _gather_sort, _scatter_unsort
 from . import inkling_experts as once
 from .models import inkling2_loop as ink
 from .multipole_kv import trim_multipole
+from .split_kv import SharedBatchSplitKVCache, SplitKVCache
 
 _F32 = mx.float32
 _KV = (KVCache, RotatingKVCache, BatchKVCache, BatchRotatingKVCache)
@@ -652,6 +653,174 @@ _ATTEND_SRC = """
     }
 """
 
+_ATTEND_2SEG_SRC = """
+    constexpr int NS = 4;
+    constexpr int G = HQ / HKV;
+    constexpr int P4 = (HD + 127) / 128;
+    constexpr bool FULL = (HD == P4 * 128);
+    const uint block_id = threadgroup_position_in_grid.x;
+    const uint kvh = block_id / NSPLIT;
+    const uint sp = block_id % NSPLIT;
+    const uint row = threadgroup_position_in_grid.y;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const int M = q_shape[0];
+    const int P_LEN = pkeys_shape[2];
+    const int tail_len = meta[1];
+    const int brow = SEQ ? 0 : int(row);
+    const int pad_b = SEQ ? 0 : pads[brow];
+    const int count = counts[brow];
+    const float scale = prm[0];
+    const device T* pkp = pkeys + size_t(kvh) * pkeys_strides[1];
+    const device T* pvp = pvalues + size_t(kvh) * pvalues_strides[1];
+    const size_t p_ks2 = pkeys_strides[2], p_vs2 = pvalues_strides[2];
+    const size_t p_ks3 = pkeys_strides[3], p_vs3 = pvalues_strides[3];
+    const device T* tkp = tkeys + size_t(brow) * tkeys_strides[0] + size_t(kvh) * tkeys_strides[1];
+    const device T* tvp = tvalues + size_t(brow) * tvalues_strides[0] + size_t(kvh) * tvalues_strides[1];
+    const size_t t_ks2 = tkeys_strides[2], t_vs2 = tvalues_strides[2];
+    const size_t t_ks3 = tkeys_strides[3], t_vs3 = tvalues_strides[3];
+    const size_t qb = (size_t(row) * HQ + kvh * G) * HD;
+
+    const int s_tot = P_LEN + tail_len;
+    const int last = SEQ ? (s_tot - M + int(row)) : (count - 1);
+    const int first = SEQ ? max(0, s_tot - count) : 0;
+    const int total = max(0, last - first + 1);
+    const int chunk = (total + NSPLIT - 1) / NSPLIT;
+    const int k_beg = first + int(sp) * chunk;
+    const int k_end = min(last + 1, k_beg + chunk);
+
+    float4 qv[G][P4];
+    float4 oc[G][P4];
+    float mc[G], lc[G];
+    UNROLL for (int g = 0; g < G; g++) {
+        mc[g] = -INFINITY;
+        lc[g] = 0.0f;
+        UNROLL for (int c = 0; c < P4; c++) {
+            const int d = c * 128 + int(lane) * 4;
+            qv[g][c] = (FULL || d < HD) ? (load_f4_(q + qb + size_t(g) * HD + d) * scale) : float4(0.0f);
+            oc[g][c] = float4(0.0f);
+        }
+    }
+
+    for (int place = k_beg + int(sg); place < k_end; place += NS) {
+        const bool in_pfx = (place < P_LEN);
+        const device T* ks = in_pfx
+            ? (pkp + size_t(place) * p_ks2)
+            : (tkp + size_t(pad_b + place - P_LEN) * t_ks2);
+        const device T* vs = in_pfx
+            ? (pvp + size_t(place) * p_vs2)
+            : (tvp + size_t(pad_b + place - P_LEN) * t_vs2);
+        const size_t ks3 = in_pfx ? p_ks3 : t_ks3;
+        const size_t vs3 = in_pfx ? p_vs3 : t_vs3;
+        float4 kk[P4], vv[P4];
+        UNROLL for (int c = 0; c < P4; c++) {
+            const int d = c * 128 + int(lane) * 4;
+            if (FULL || d < HD) {
+                kk[c] = (ks3 == 1) ? load_f4_(ks + d) : float4(float(ks[size_t(d) * ks3]), float(ks[size_t(d + 1) * ks3]), float(ks[size_t(d + 2) * ks3]), float(ks[size_t(d + 3) * ks3]));
+                vv[c] = (vs3 == 1) ? load_f4_(vs + d) : float4(float(vs[size_t(d) * vs3]), float(vs[size_t(d + 1) * vs3]), float(vs[size_t(d + 2) * vs3]), float(vs[size_t(d + 3) * vs3]));
+            } else {
+                kk[c] = float4(0.0f);
+                vv[c] = float4(0.0f);
+            }
+        }
+        const int dist = last - place;
+        UNROLL for (int g = 0; g < G; g++) {
+            float dq = 0.0f;
+            UNROLL for (int c = 0; c < P4; c++) dq += dot(qv[g][c], kk[c]);
+            const float b_rel = dist < R ? float(bias[(size_t(row) * HQ + kvh * G + g) * R + dist]) : 0.0f;
+            const float s = simd_sum(dq) + b_rel;
+            if (s == -INFINITY) continue;
+            if (s > mc[g]) {
+                const float alpha = (mc[g] == -INFINITY) ? 0.0f : metal::precise::exp(mc[g] - s);
+                lc[g] = fma(lc[g], alpha, 1.0f);
+                UNROLL for (int c = 0; c < P4; c++) oc[g][c] = fma(oc[g][c], alpha, vv[c]);
+                mc[g] = s;
+            } else {
+                const float e = (s == mc[g]) ? 1.0f : metal::precise::exp(s - mc[g]);
+                lc[g] += e;
+                UNROLL for (int c = 0; c < P4; c++) oc[g][c] = fma(vv[c], e, oc[g][c]);
+            }
+        }
+    }
+
+    threadgroup float sm[G][NS];
+    threadgroup float sl[G][NS];
+    threadgroup float4 so[G][NS][P4 * 32];
+    UNROLL for (int g = 0; g < G; g++) {
+        if (lane == 0) {
+            sm[g][sg] = mc[g];
+            sl[g][sg] = lc[g];
+        }
+        UNROLL for (int c = 0; c < P4; c++) {
+            so[g][sg][c * 32 + lane] = oc[g][c];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int g = int(sg); g < G; g += NS) {
+        const size_t h = kvh * G + size_t(g);
+        if constexpr (NSPLIT == 1) {
+            const float sink = float(sinks[size_t(row) * HQ + h]);
+            float m = sink;
+            UNROLL for (int s_i = 0; s_i < NS; s_i++) m = max(m, sm[g][s_i]);
+            float z = (sink > -INFINITY && m > -INFINITY) ? metal::precise::exp(sink - m) : 0.0f;
+            float4 acc[P4];
+            UNROLL for (int c = 0; c < P4; c++) acc[c] = float4(0.0f);
+            if (m > -INFINITY) {
+                UNROLL for (int s_i = 0; s_i < NS; s_i++) {
+                    const float l_i = sl[g][s_i];
+                    if (l_i > 0.0f) {
+                        const float w = metal::precise::exp(sm[g][s_i] - m);
+                        z += l_i * w;
+                        UNROLL for (int c = 0; c < P4; c++) acc[c] = fma(so[g][s_i][c * 32 + lane], w, acc[c]);
+                    }
+                }
+            }
+            const float inv_z = z > 0.0f ? (1.0f / z) : 0.0f;
+            UNROLL for (int c = 0; c < P4; c++) {
+                const int d = c * 128 + int(lane) * 4;
+                if (FULL || d < HD) {
+                    const size_t at = h * HD + size_t(d);
+                    const float4 gv = load_f4_(gate + size_t(row) * GW + GOFF + at);
+                    const size_t oo = size_t(row) * HQ * HD + at;
+                    out[oo + 0] = T(float(T(acc[c].x * inv_z)) * sigmoid_(gv.x));
+                    out[oo + 1] = T(float(T(acc[c].y * inv_z)) * sigmoid_(gv.y));
+                    out[oo + 2] = T(float(T(acc[c].z * inv_z)) * sigmoid_(gv.z));
+                    out[oo + 3] = T(float(T(acc[c].w * inv_z)) * sigmoid_(gv.w));
+                }
+            }
+        } else {
+            float m = -INFINITY;
+            UNROLL for (int s_i = 0; s_i < NS; s_i++) m = max(m, sm[g][s_i]);
+            float l = 0.0f;
+            float4 acc[P4];
+            UNROLL for (int c = 0; c < P4; c++) acc[c] = float4(0.0f);
+            if (m > -INFINITY) {
+                UNROLL for (int s_i = 0; s_i < NS; s_i++) {
+                    const float l_i = sl[g][s_i];
+                    if (l_i > 0.0f) {
+                        const float w = metal::precise::exp(sm[g][s_i] - m);
+                        l += l_i * w;
+                        UNROLL for (int c = 0; c < P4; c++) acc[c] = fma(so[g][s_i][c * 32 + lane], w, acc[c]);
+                    }
+                }
+            }
+            const size_t ml_idx = size_t(sp * M + row) * HQ + h;
+            if (lane == 0) {
+                part_m[ml_idx] = m;
+                part_l[ml_idx] = l;
+            }
+            const size_t po = ml_idx * HD;
+            UNROLL for (int c = 0; c < P4; c++) {
+                const int d = c * 128 + int(lane) * 4;
+                if (FULL || d < HD) {
+                    *((device packed_float4*)(part_o + po + d)) = acc[c];
+                }
+            }
+        }
+    }
+"""
+
 _ROUTE_DOTS_SRC = """
     constexpr int D4 = D / 4, NSG = 4;
     const uint sg = simdgroup_index_in_threadgroup;
@@ -1102,9 +1271,10 @@ _ATTEND_TILED_S1_SRC = """
     const uint g = sg % G_BLK;
     const size_t h_abs = (size_t(kvh) * GTILES + gtile) * G_BLK + g;
 
-    const int S = keys_shape[2];
+    const int S = SPLIT_KV ? meta[1] : keys_shape[2];
+    const int P_LEN = SPLIT_KV ? pkeys_shape[2] : 0;
     const int M = Q_BHLD ? q_shape[2] : q_shape[1];
-    const int idx = ((meta[0] % S) + S) % S;
+    const int idx = SPLIT_KV ? 0 : (((meta[0] % S) + S) % S);
     const int q0_b = q0_arr[b];
     const int k0_b = k0_arr[b];
     const int delta = q0_b - k0_b;
@@ -1156,6 +1326,11 @@ _ATTEND_TILED_S1_SRC = """
     const device T* vp = values + size_t(b) * values_strides[0] + size_t(kvh) * values_strides[1];
     const size_t ks2 = keys_strides[2], vs2 = values_strides[2];
     const size_t ks3 = keys_strides[3], vs3 = values_strides[3];
+    const device T* pkp = SPLIT_KV ? (pkeys + size_t(kvh) * pkeys_strides[1]) : kp;
+    const device T* pvp = SPLIT_KV ? (pvalues + size_t(kvh) * pvalues_strides[1]) : vp;
+    const size_t p_ks2 = SPLIT_KV ? pkeys_strides[2] : ks2, p_vs2 = SPLIT_KV ? pvalues_strides[2] : vs2;
+    const size_t p_ks3 = SPLIT_KV ? pkeys_strides[3] : ks3, p_vs3 = SPLIT_KV ? pvalues_strides[3] : vs3;
+    const int tail_pad = SPLIT_KV ? meta[2] : 0;
     const device T* b_row = valid_q ? (bias + size_t(b) * bias_strides[0] + size_t(q_row) * bias_strides[1] + h_abs * bias_strides[2]) : bias;
     const size_t bs3 = bias_strides[3];
 
@@ -1163,18 +1338,30 @@ _ATTEND_TILED_S1_SRC = """
         const int nt = min(BK, k_end_sp - t0);
         for (int i = int(tid) * 4; i < nt * HD; i += TG * 4) {
             const int r = i / HD, d = i % HD;
-            const int p = t0 + r + idx;
-            const size_t slot = size_t(p >= S ? p - S : p);
-            const device T* krow = kp + slot * ks2;
-            const device T* vrow = vp + slot * vs2;
+            const int p_raw = t0 + r;
+            const bool in_pfx = SPLIT_KV && (p_raw < P_LEN);
+            const device T* krow;
+            const device T* vrow;
+            size_t rks3, rvs3;
+            if (in_pfx) {
+                krow = pkp + size_t(p_raw) * p_ks2;
+                vrow = pvp + size_t(p_raw) * p_vs2;
+                rks3 = p_ks3; rvs3 = p_vs3;
+            } else {
+                const int p = SPLIT_KV ? (tail_pad + p_raw - P_LEN) : (p_raw + idx);
+                const size_t slot = SPLIT_KV ? size_t(p) : size_t(p >= S ? p - S : p);
+                krow = kp + slot * ks2;
+                vrow = vp + slot * vs2;
+                rks3 = ks3; rvs3 = vs3;
+            }
             if constexpr (sizeof(MT) == 2) {
-                const half4 k4 = (ks3 == 1) ? load_h4_(krow + d) : load_h4_s_(krow + size_t(d) * ks3, ks3);
-                const half4 v4 = (vs3 == 1) ? load_h4_(vrow + d) : load_h4_s_(vrow + size_t(d) * vs3, vs3);
+                const half4 k4 = (rks3 == 1) ? load_h4_(krow + d) : load_h4_s_(krow + size_t(d) * rks3, rks3);
+                const half4 v4 = (rvs3 == 1) ? load_h4_(vrow + d) : load_h4_s_(vrow + size_t(d) * rvs3, rvs3);
                 kt[d + 0][r] = k4.x; kt[d + 1][r] = k4.y; kt[d + 2][r] = k4.z; kt[d + 3][r] = k4.w;
                 vt[r][d + 0] = v4.x; vt[r][d + 1] = v4.y; vt[r][d + 2] = v4.z; vt[r][d + 3] = v4.w;
             } else {
-                const float4 k4 = (ks3 == 1) ? load_f4_(krow + d) : load_f4_s_(krow + size_t(d) * ks3, ks3);
-                const float4 v4 = (vs3 == 1) ? load_f4_(vrow + d) : load_f4_s_(vrow + size_t(d) * vs3, vs3);
+                const float4 k4 = (rks3 == 1) ? load_f4_(krow + d) : load_f4_s_(krow + size_t(d) * rks3, rks3);
+                const float4 v4 = (rvs3 == 1) ? load_f4_(vrow + d) : load_f4_s_(vrow + size_t(d) * rvs3, rvs3);
                 kt[d + 0][r] = k4.x; kt[d + 1][r] = k4.y; kt[d + 2][r] = k4.z; kt[d + 3][r] = k4.w;
                 vt[r][d + 0] = v4.x; vt[r][d + 1] = v4.y; vt[r][d + 2] = v4.z; vt[r][d + 3] = v4.w;
             }
@@ -1537,6 +1724,39 @@ def attend(q, keys, values, bias, sinks, gate, idx: int, counts, scale: float, g
     return _attend_s2(po, pm, pl, sinks, gate, heads, hd, gate_at, nsplit)
 
 
+def attend_2seg(q, pkeys, pvalues, tkeys, tvalues, bias, sinks, gate, pads, tail_len: int, counts, scale: float,
+                gate_at: int = 0, seq: bool = False):
+    """Two-segment online-softmax Flash-Decode over immutable shared ``pkeys``/``pvalues`` (1, HKV, P, HD)
+    and mutable private tail ``tkeys``/``tvalues`` (B, HKV, T_tail, HD) with 0 B prefix CoW."""
+    M, heads, hd = q.shape
+    kv_heads = pkeys.shape[1]
+    P_len = pkeys.shape[2]
+    S = P_len + tail_len
+    assert hd % 4 == 0 and heads % kv_heads == 0, (hd, heads, kv_heads)
+    T = q.dtype
+    q, bias, sinks, gate = mx.contiguous(q), mx.contiguous(bias), mx.contiguous(sinks), mx.contiguous(gate)
+    nsplit = 1 if S <= 64 else (32 if (not seq and S >= 1536) else (8 if (seq and M == 2) else 16))
+    s1_shapes = (
+        [(M, heads * hd), (1,), (1,), (1,)]
+        if nsplit == 1
+        else [(1,), (nsplit * M, heads * hd), (nsplit * M, heads), (nsplit * M, heads)]
+    )
+    tk_in = tkeys if tkeys is not None else pkeys
+    tv_in = tvalues if tvalues is not None else pvalues
+    out, po, pm, pl = _kernel(
+        "attend_2seg", ["q", "pkeys", "pvalues", "tkeys", "tvalues", "bias", "sinks", "gate", "meta", "pads", "counts", "prm"],
+        ["out", "part_o", "part_m", "part_l"], _ATTEND_2SEG_SRC, False)(
+        inputs=[q, pkeys, pvalues, tk_in, tv_in, bias, sinks, gate, _small(mx.int32, (0, tail_len)),
+                mx.contiguous(pads), mx.contiguous(counts), _f(scale)],
+        template=[("T", T), ("HQ", heads), ("HKV", kv_heads), ("HD", hd), ("R", bias.shape[-1]),
+                  ("GW", gate.shape[-1]), ("GOFF", gate_at), ("SEQ", seq), ("NSPLIT", nsplit)],
+        grid=(kv_heads * nsplit * 128, M, 1), threadgroup=(128, 1, 1),
+        output_shapes=s1_shapes, output_dtypes=[T, _F32, _F32, _F32])
+    if nsplit == 1:
+        return out
+    return _attend_s2(po, pm, pl, sinks, gate, heads, hd, gate_at, nsplit)
+
+
 def _attend_s2(po, pm, pl, sinks, gate, heads: int, hd: int, gate_at: int, nsplit: int) -> mx.array:
     M, T = gate.shape[0], sinks.dtype
     sinks, gate = mx.contiguous(sinks), mx.contiguous(gate)
@@ -1598,6 +1818,39 @@ def attend_seq_mma(q, keys, values, bias, sinks, gate, idx: int, counts, scale: 
     return _attend_s2(po, pm, pl, sinks, gate, heads, hd, gate_at, nsplit)
 
 
+def attend_2seg(q, pkeys, pvalues, tkeys, tvalues, bias, sinks, gate, pads, tail_len: int, counts, scale: float,
+                gate_at: int = 0, seq: bool = False):
+    """Two-segment online-softmax Flash-Decode over immutable shared ``pkeys``/``pvalues`` (1, HKV, P, HD)
+    and mutable private tail ``tkeys``/``tvalues`` (B, HKV, T_tail, HD) with 0 B prefix CoW."""
+    M, heads, hd = q.shape
+    kv_heads = pkeys.shape[1]
+    P_len = pkeys.shape[2]
+    S = P_len + tail_len
+    assert hd % 4 == 0 and heads % kv_heads == 0, (hd, heads, kv_heads)
+    T = q.dtype
+    q, bias, sinks, gate = mx.contiguous(q), mx.contiguous(bias), mx.contiguous(sinks), mx.contiguous(gate)
+    nsplit = 1 if S <= 64 else (32 if (not seq and S >= 1536) else (8 if (seq and M == 2) else 16))
+    s1_shapes = (
+        [(M, heads * hd), (1,), (1,), (1,)]
+        if nsplit == 1
+        else [(1,), (nsplit * M, heads * hd), (nsplit * M, heads), (nsplit * M, heads)]
+    )
+    tk_in = tkeys if tkeys is not None else pkeys
+    tv_in = tvalues if tvalues is not None else pvalues
+    out, po, pm, pl = _kernel(
+        "attend_2seg", ["q", "pkeys", "pvalues", "tkeys", "tvalues", "bias", "sinks", "gate", "meta", "pads", "counts", "prm"],
+        ["out", "part_o", "part_m", "part_l"], _ATTEND_2SEG_SRC, False)(
+        inputs=[q, pkeys, pvalues, tk_in, tv_in, bias, sinks, gate, _small(mx.int32, (0, tail_len)),
+                mx.contiguous(pads), mx.contiguous(counts), _f(scale)],
+        template=[("T", T), ("HQ", heads), ("HKV", kv_heads), ("HD", hd), ("R", bias.shape[-1]),
+                  ("GW", gate.shape[-1]), ("GOFF", gate_at), ("SEQ", seq), ("NSPLIT", nsplit)],
+        grid=(kv_heads * nsplit * 128, M, 1), threadgroup=(128, 1, 1),
+        output_shapes=s1_shapes, output_dtypes=[T, _F32, _F32, _F32])
+    if nsplit == 1:
+        return out
+    return _attend_s2(po, pm, pl, sinks, gate, heads, hd, gate_at, nsplit)
+
+
 _SOFT_SRC = """
     const uint lane = thread_index_in_simdgroup;  // (a threadgroup is one of them: a query of a head, 32 keys apart)
     const uint id = thread_position_in_grid.y;
@@ -1655,11 +1908,16 @@ def attend_tiled(
     gate: Optional[mx.array] = None,
     gate_at: int = 0,
     q_bhld: bool = False,
+    pkeys: Optional[mx.array] = None,
+    pvalues: Optional[mx.array] = None,
+    tail_len: int = 0,
+    tail_pad: int = 0,
 ) -> mx.array:
     """GQA-shared, split-K tiled online-softmax FlashAttention via simdgroup_matrix MMA.
 
     Supports ``q`` in ``(B, HQ, M, HD)`` (``q_bhld=True``) or ``(B, M, HQ, HD)`` (``q_bhld=False``),
-    ``keys``/``values`` in ``(B, HKV, S, HD)``, ``bias`` in ``(B, M, HQ, R)``, ``sinks`` in ``(B, M, HQ)``,
+    ``keys``/``values`` in ``(B, HKV, S, HD)``, optional immutable shared ``pkeys``/``pvalues`` (1, HKV, P, HD),
+    ``bias`` in ``(B, M, HQ, R)``, ``sinks`` in ``(B, M, HQ)``,
     optional ``gate`` in ``(B, M, GW)`` (or ``(M, GW)`` when ``B == 1``), and per-batch integer ``q0``/``k0``.
     Returns ``(B, M, HQ, HD)`` in ``q.dtype`` without materializing dense FP32 score tensors.
     """
@@ -1667,12 +1925,17 @@ def attend_tiled(
         B, heads, M, hd = q.shape
     else:
         B, M, heads, hd = q.shape
-    kv_heads, S = keys.shape[1], keys.shape[2]
+    split_kv = pkeys is not None and pvalues is not None
+    kv_heads = pkeys.shape[1] if split_kv else keys.shape[1]
+    S = (pkeys.shape[2] + tail_len) if split_kv else keys.shape[2]
     assert M >= 1 and S >= 1 and hd % 8 == 0 and 16 <= hd <= 256 and heads % kv_heads == 0, (
         f"attend_tiled unsupported shape q={q.shape}, keys={keys.shape}"
     )
     assert q.dtype in (mx.bfloat16, mx.float16, mx.float32), f"attend_tiled unsupported dtype {q.dtype}"
-    assert keys.shape[0] == B and values.shape[0] == B, (B, keys.shape, values.shape)
+    if not split_kv:
+        assert keys.shape[0] == B and values.shape[0] == B, (B, keys.shape, values.shape)
+    else:
+        assert pkeys.shape[0] == 1 and pvalues.shape[0] == 1
     assert _mma_layout_ok(), "attend_tiled requires Metal simdgroup_matrix layout"
 
     T = q.dtype
@@ -1697,7 +1960,7 @@ def attend_tiled(
     else:
         nsplit = max(1, min(32, max_split_mem, eff // 64, max(1, target_tgs // max(1, base_tgs))))
 
-    idx = idx % S
+    idx = 0 if split_kv else (idx % S)
     q0_arr = mx.broadcast_to(mx.array(q0, dtype=mx.int32).reshape(-1), (B,)) if isinstance(q0, mx.array) else _small(mx.int32, (int(q0),) * B)
     k0_arr = mx.broadcast_to(mx.array(k0, dtype=mx.int32).reshape(-1), (B,)) if isinstance(k0, mx.array) else _small(mx.int32, (int(k0),) * B)
     has_gate = gate is not None
@@ -1714,20 +1977,24 @@ def attend_tiled(
         if nsplit == 1
         else [(1,), (B, nsplit, M, heads, hd), (B, nsplit, M, heads), (B, nsplit, M, heads)]
     )
+    pk_in = pkeys if split_kv else keys
+    pv_in = pvalues if split_kv else values
+    meta_a = _small(mx.int32, (idx, S, tail_pad))
     out, po, pm, pl = _kernel(
         "attend_tiled_s1",
-        ["q", "keys", "values", "bias", "sinks", "gate", "meta", "q0_arr", "k0_arr", "prm"],
+        ["q", "keys", "values", "pkeys", "pvalues", "bias", "sinks", "gate", "meta", "q0_arr", "k0_arr", "prm"],
         ["out", "part_o", "part_m", "part_l"],
         _ATTEND_TILED_S1_SRC,
         False,
         _MMA_HEADER,
     )(
-        inputs=[q, keys, values, bias, sinks, g_in, _small(mx.int32, (idx,)), mx.contiguous(q0_arr), mx.contiguous(k0_arr), _f(scale)],
+        inputs=[q, keys, values, pk_in, pv_in, bias, sinks, g_in, meta_a, mx.contiguous(q0_arr), mx.contiguous(k0_arr), _f(scale)],
         template=[
             ("T", T), ("MT", MT), ("HQ", heads), ("HKV", kv_heads), ("HD", hd), ("R", bias.shape[-1]),
             ("WINDOW", window_size), ("NSPLIT", nsplit), ("QM", QM), ("BK", BK),
             ("G_BLK", G_BLK), ("GTILES", GTILES), ("Q_BHLD", q_bhld),
             ("HAS_GATE", has_gate and nsplit == 1), ("GW", gw), ("GOFF", gate_at),
+            ("SPLIT_KV", split_kv),
         ],
         grid=(NQ * tg, kv_heads * nsplit * GTILES, B),
         threadgroup=(tg, 1, 1),
@@ -2164,23 +2431,57 @@ class FusedText(ink.TextModel):
             q, r, k, v, at, xq, xk, xv, c.sink_w, c.kdyn_w, c.vdyn_w, st[0], st[1], c.k_taps, c.v_taps, A.q_l2_clip.scale,
             A.rel_l2_clip.scale, A.rel_logits_proj.proj, tau, heads=A.n_heads, kv_heads=A.n_kv_heads, hd=ko_hd(A),
             qk_threshold=A.qk_threshold, rel_threshold=A.rel_l2_clip.threshold, eps=A.eps, seq=seq, kv_seq_layout=seq)
-        if seq and layer.sliding and _can_ring_update(kv, A.window, M):
-            keys, values = _kv_update_ring(kv, ko, vo)
+        is_split = isinstance(kv, (SplitKVCache, SharedBatchSplitKVCache)) and kv.prefix is not None and not layer.sliding
+        if is_split:
+            kv.update_tail(ko, vo)
+            P_len = kv.prefix.length
+            tail_len = kv._tail_len if isinstance(kv, SplitKVCache) else kv._tail_idx
+            S = P_len + tail_len
+            pk, pv = kv.prefix.keys, kv.prefix.values
+            tk = kv._tail_k if kv._tail_k is not None else pk
+            tv = kv._tail_v if kv._tail_v is not None else pv
+            pads_arr = kv.left_padding if batch else _small(mx.int32, (0,))
+            counts = mx.minimum(kv.offset, S) if batch else _small(mx.int32, (S,) * (1 if seq else M))
+            use_tiled_split = (_tiled_enabled() and seq and 2 <= M <= SEQ_MAX and qo.shape[-1] >= 32
+                               and qo.shape[-1] % 8 == 0 and qo.shape[-1] <= 256
+                               and qo.dtype in (mx.bfloat16, mx.float16, mx.float32)
+                               and A.n_heads % A.n_kv_heads == 0 and _mma_layout_ok())
+            if use_tiled_split and PAST:
+                a = attend_tiled(
+                    qo[None], tk, tv, bias[None], sinks[None], scale=A.scale, window_size=0,
+                    q0=counts - M, k0=0, idx=0, gate=gate[None], gate_at=gate_at, q_bhld=False,
+                    pkeys=pk, pvalues=pv, tail_len=tail_len, tail_pad=0,
+                ).reshape(M, -1)
+            elif (not seq or PAST) and qo.shape[-1] % 4 == 0:
+                a = attend_2seg(qo, pk, pv, tk, tv, bias, sinks, gate, pads_arr, tail_len, counts, A.scale, gate_at, seq)
+            else:
+                keys, values = kv.keys_and_values()
+                g = gate[:, gate_at : gate_at + qo.shape[1] * qo.shape[2]]
+                a = A._attend(qo.transpose(1, 0, 2)[None] if seq else qo[:, :, None, :],
+                              keys, values, bias[None] if seq else bias[:, None],
+                              sinks[None] if seq else sinks[:, None], kv)
+                a = (a.reshape(M, -1).astype(_F32) * mx.sigmoid(g.astype(_F32))).astype(g.dtype)
+            keys = values = None
         else:
-            keys, values = kv.update_and_fetch(ko, vo)
-        S = keys.shape[2]
+            if seq and layer.sliding and _can_ring_update(kv, A.window, M):
+                keys, values = _kv_update_ring(kv, ko, vo)
+            else:
+                keys, values = kv.update_and_fetch(ko, vo)
+            S = keys.shape[2]
         mma_hd, mma_max_m, mma_max_g = 128, 8, 4
-        use_seq_mma = (ATTEND_MMA and seq and 2 <= M <= mma_max_m and S >= M and qo.shape[-1] == mma_hd
+        use_seq_mma = (not is_split and ATTEND_MMA and seq and 2 <= M <= mma_max_m and S >= M and qo.shape[-1] == mma_hd
                        and qo.dtype in (mx.bfloat16, mx.float16)
                        and A.n_heads % A.n_kv_heads == 0 and 1 <= A.n_heads // A.n_kv_heads <= mma_max_g
                        and _mma_layout_ok())
-        use_tiled_mma = (_tiled_enabled() and seq and 2 <= M <= SEQ_MAX and qo.shape[-1] >= 32
+        use_tiled_mma = (not is_split and _tiled_enabled() and seq and 2 <= M <= SEQ_MAX and qo.shape[-1] >= 32
                          and qo.shape[-1] % 8 == 0 and qo.shape[-1] <= 256
                          and qo.dtype in (mx.bfloat16, mx.float16, mx.float32)
                          and A.n_heads % A.n_kv_heads == 0 and _mma_layout_ok())
         max_win = window(qo.shape[-1])
         full_coalesced = qo.shape[-1] >= 128
-        if not seq or max_win >= S or layer.sliding:
+        if is_split:
+            pass
+        elif not seq or max_win >= S or layer.sliding:
             idx = (kv._idx % S) if isinstance(kv, (RotatingKVCache, BatchRotatingKVCache)) else 0
             counts = mx.minimum(kv.offset, S) if batch else _small(mx.int32, (S,) * (1 if seq else M))
             if use_seq_mma:

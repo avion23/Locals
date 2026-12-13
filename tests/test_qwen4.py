@@ -718,6 +718,9 @@ def test_fused_qwen4_solo_mtp_unroll_zero_cow_and_walk_controller(monkeypatch):
     head.min_p = 0.0
     object.__setattr__(m, "draft_min_p", 0.0)
     object.__setattr__(m, "draft_min_cum", 0.0)
+    object.__setattr__(m, "draft_verify_p0", 0.0)
+    object.__setattr__(m, "draft_token_cost", 0.0)
+    object.__setattr__(m, "draft_model_cost", 0.0)
 
     c = m.make_cache()
     prompt = [int(t) for t in mx.random.randint(1, 90, (20,), key=mx.random.key(41)).tolist()]

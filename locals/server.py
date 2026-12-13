@@ -347,11 +347,23 @@ class Server:
         mem = {"gpu_active_mb": mx.get_active_memory() / 1e6, "gpu_peak_mb": peak_memory() / 1e6,
                "gpu_cache_mb": mx.get_cache_memory() / 1e6, "rss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6}
         try:
-            wired = mx.device_info().get("max_recommended_working_set_size")
-            if isinstance(wired, (int, float)) and wired > 0:
-                mem["gpu_wired_limit_mb"] = round(wired / 1e6, 1)
+            import sys as _sys
+
+            os_mem = _sys.modules.get(f"{__package__}.os_mem")
+            if os_mem is None:
+                from . import os_mem  # type: ignore[no-redef]
+            eff_fn = getattr(os_mem, "effective_wired_limit", None)
+            if callable(eff_fn):
+                mem["gpu_wired_limit_mb"] = round(eff_fn() / 1e6, 1)
+            else:
+                raise AttributeError("effective_wired_limit")
         except Exception:  # noqa: BLE001
-            pass
+            try:
+                wired = mx.device_info().get("max_recommended_working_set_size")
+                if isinstance(wired, (int, float)) and wired > 0:
+                    mem["gpu_wired_limit_mb"] = round(wired / 1e6, 1)
+            except Exception:  # noqa: BLE001
+                pass
         mem.update(_os_memory_info())
         style = efforts = tool_fmt = None
         for e, svc in self._svc.items():
@@ -2612,24 +2624,37 @@ def _os_memory_info() -> dict:
     else macOS ``host_statistics64`` and ``hw.memsize``."""
     info: Dict[str, float] = {}
     try:
-        from . import os_mem  # type: ignore[attr-defined]  # optional post-merge helper
+        import sys as _sys
 
-        for fn in ("snapshot", "stats", "memory_info", "mem_info"):
-            probe = getattr(os_mem, fn, None)
-            if callable(probe):
-                res = probe()
-                if isinstance(res, dict):
-                    info.update(res)
-                    break
-        for attr, key in (("free_bytes", "os_free_mb"), ("available_bytes", "os_available_mb"),
-                          ("total_bytes", "os_total_mb"), ("wired_bytes", "os_wired_mb")):
-            if key not in info:
-                src = getattr(os_mem, attr, None)
-                val = src() if callable(src) else src
-                if isinstance(val, (int, float)) and val >= 0:
-                    info[key] = round(val / 1e6, 1)
-    except ImportError:
-        pass
+        os_mem = _sys.modules.get(f"{__package__}.os_mem")
+        if os_mem is None:
+            from . import os_mem  # type: ignore[no-redef]
+
+        read_snap = getattr(os_mem, "read_mem_snapshot", None)
+        if callable(read_snap):
+            snap = read_snap()
+            info["os_total_mb"] = round(snap.phys_bytes / 1e6, 1)
+            info["os_available_mb"] = round(snap.available_headroom_bytes / 1e6, 1)
+            info["os_free_mb"] = round(max(0, snap.phys_bytes - snap.used_sys_bytes) / 1e6, 1)
+            info["os_used_mb"] = round(snap.used_sys_bytes / 1e6, 1)
+            info["os_self_footprint_mb"] = round(snap.self_footprint_bytes / 1e6, 1)
+            info["os_pressure_level"] = snap.pressure_level
+            info["os_effective_wired_limit_mb"] = round(snap.effective_limit_bytes / 1e6, 1)
+        else:
+            for fn in ("snapshot", "stats", "memory_info", "mem_info"):
+                probe = getattr(os_mem, fn, None)
+                if callable(probe):
+                    res = probe()
+                    if isinstance(res, dict):
+                        info.update(res)
+                        break
+            for attr, key in (("free_bytes", "os_free_mb"), ("available_bytes", "os_available_mb"),
+                              ("total_bytes", "os_total_mb"), ("wired_bytes", "os_wired_mb")):
+                if key not in info:
+                    src = getattr(os_mem, attr, None)
+                    val = src() if callable(src) else src
+                    if isinstance(val, (int, float)) and val >= 0:
+                        info[key] = round(val / 1e6, 1)
     except Exception:  # noqa: BLE001
         pass
     if "os_free_mb" not in info or "os_total_mb" not in info:

@@ -75,6 +75,8 @@ def _batch_rows(cache, rows: int | None = None) -> int:
     off = getattr(cache, "offset", None)
     if isinstance(off, mx.array) and off.ndim >= 1:
         return int(off.shape[0])
+    if hasattr(cache, "_tail_len"):
+        return 1
     keys = getattr(cache, "keys", None)
     if keys is not None and keys.ndim >= 1:
         return int(keys.shape[0])
@@ -82,11 +84,14 @@ def _batch_rows(cache, rows: int | None = None) -> int:
 
 
 def multipole_row_states(cache, rows: int | None = None) -> tuple[MultipoleState | None, ...]:
-    b = _batch_rows(cache, rows)
     row_states = getattr(cache, "_mp_rows", None)
+    mp = getattr(cache, "_mp", None)
+    if mp is None and row_states is None:
+        b = int(rows) if rows is not None else _batch_rows(cache, None)
+        return (None,) * b
+    b = _batch_rows(cache, rows)
     if row_states is not None and len(row_states) == b:
         return row_states
-    mp = getattr(cache, "_mp", None)
     return (mp,) if b == 1 else (None,) * b
 
 
@@ -117,6 +122,8 @@ def set_batch_multipole(cache, states, pins=None, cls=None) -> None:
 
 
 def multipole_deltas(cache, rows: int) -> list[int]:
+    if getattr(cache, "_mp", None) is None and getattr(cache, "_mp_rows", None) is None:
+        return [0] * int(rows)
     return [0 if m is None else m.delta for m in multipole_row_states(cache, rows)]
 
 
@@ -280,10 +287,14 @@ def multipole_bias(cache) -> mx.array | None:
 
 
 def has_multipole_bias(cache) -> bool:
+    if getattr(cache, "_mp", None) is None and getattr(cache, "_mp_rows", None) is None:
+        return False
     return any(m is not None and m.bias is not None for m in multipole_row_states(cache))
 
 
 def all_multipole_bias(cache, rows: int | None = None) -> bool:
+    if getattr(cache, "_mp", None) is None and getattr(cache, "_mp_rows", None) is None:
+        return False
     states = multipole_row_states(cache, rows)
     return bool(states) and all(m is not None and m.bias is not None for m in states)
 
@@ -334,6 +345,8 @@ def trim_multipole(cache, n: int) -> int:
 
 def multipole_mask(cache, total_len: int, num_q_heads: int, dtype) -> mx.array | None:
     """Additive SDPA log-mass bias (B, H, 1, total_len) for a compacted or mixed batch cache, or None when uncompacted."""
+    if getattr(cache, "_mp", None) is None and getattr(cache, "_mp_rows", None) is None:
+        return None
     states = multipole_row_states(cache)
     if not any(m is not None and m.bias is not None for m in states):
         return None

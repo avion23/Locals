@@ -36,6 +36,7 @@ from mlx_lm.models.cache import ArraysCache, BatchKVCache
 
 from .fuse import FusedGatedDeltaNet, _concat_quantized, _fusable
 from .multipole_kv import has_multipole_bias
+from .split_kv import SharedBatchSplitKVCache, SplitIndexerCache, SplitKVCache
 
 _HEADER = """
 #pragma clang fp reassociate(off)
@@ -537,6 +538,61 @@ _SCORE = """
     }
 """
 
+_SCORE_2SEG = """
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg_global = thread_position_in_grid.x / 32, row = threadgroup_position_in_grid.y;
+    const uint G = uint(sizes[2]);
+    const uint j0 = sg_global * uint(BG);
+    if (j0 >= G) return;
+    const int fin = meta[row * 4], pad = meta[row * 4 + 1], text = meta[row * 4 + 3];
+    const int p_ix = sizes[4], g_p = sizes[5];
+    const float inv_sqrt = metal::rsqrt(float(IK));
+    if constexpr (IK == 128) {
+        float4 qreg[IH];
+        for (int h = 0; h < IH; h++)
+            qreg[h] = load_f4_<T>(iq + (size_t(row) * IH + h) * 128 + lane * 4);
+        for (uint u = 0; u < uint(BG); ++u) {
+            const uint j = j0 + u;
+            if (j >= G) break;
+            float total = -INFINITY;
+            if (int(j) < fin) {
+                const bool use_lg = HAS_LAST_G && (int(j) == fin - 1);
+                const float4 k4 = use_lg
+                    ? load_f4_<T>(last_g + size_t(row) * 128 + lane * 4)
+                    : (int(j) < g_p
+                        ? load_f4_<T>(pgvals + size_t(j) * 128 + lane * 4)
+                        : load_f4_<T>(tgvals + (size_t(text) * size_t(sizes[1]) + size_t(pad + int(j) * R + (R - 1) - p_ix)) * 128 + lane * 4));
+                total = 0.0f;
+                for (int h = 0; h < IH; h++) total += max(simd_sum(dot(qreg[h], k4)), 0.0f);
+                total *= inv_sqrt;
+            }
+            if (lane == 0) scores[size_t(row) * G + j] = total;
+        }
+    } else {
+        for (uint u = 0; u < uint(BG); ++u) {
+            const uint j = j0 + u;
+            if (j >= G) break;
+            float total = -INFINITY;
+            if (int(j) < fin) {
+                const bool use_lg = HAS_LAST_G && (int(j) == fin - 1);
+                auto key = use_lg
+                    ? (last_g + size_t(row) * IK)
+                    : (int(j) < g_p
+                        ? (pgvals + size_t(j) * IK)
+                        : (tgvals + (size_t(text) * size_t(sizes[1]) + size_t(pad + int(j) * R + (R - 1) - p_ix)) * IK));
+                total = 0.0f;
+                for (int h = 0; h < IH; h++) {
+                    float acc = 0.0f;
+                    for (int d = int(lane); d < IK; d += 32) acc += float(iq[(size_t(row) * IH + h) * IK + d]) * float(key[d]);
+                    total += max(simd_sum(acc), 0.0f);
+                }
+                total *= inv_sqrt;
+            }
+            if (lane == 0) scores[size_t(row) * G + j] = total;
+        }
+    }
+"""
+
 # O(G) IEEE-754 11-bit MSD radix top-TAKE selector (ported from Splash block_indexer.metal). Non-negative float32
 # scores map monotonically under as_type<uint>(x + 0.0f); emits selected group indices in strictly increasing
 # chronological order so _SPARSE_PASS1 sweeps KV memory sequentially.
@@ -712,6 +768,114 @@ _SPARSE_PASS1 = """
         auto v_ptr = use_self
             ? (self_v + (size_t(row) * HK + kvh) * DH + lane * DPT)
             : (values + ((size_t(text) * HK + kvh) * sizes[0] + col) * DH + lane * DPT);
+        float kk[DPT], vv[DPT];
+        if constexpr (DPT % 4 == 0) {
+            for (int c = 0; c < DPT; c += 4) {
+                const float4 k4 = load_f4_<T>(k_ptr + c);
+                const float4 v4 = load_f4_<T>(v_ptr + c);
+                kk[c] = k4.x; kk[c + 1] = k4.y; kk[c + 2] = k4.z; kk[c + 3] = k4.w;
+                vv[c] = v4.x; vv[c + 1] = v4.y; vv[c + 2] = v4.z; vv[c + 3] = v4.w;
+            }
+        } else {
+            for (int i = 0; i < DPT; i++) { kk[i] = float(k_ptr[i]); vv[i] = float(v_ptr[i]); }
+        }
+        for (int g = 0; g < GH; g++) {
+            float dotp = 0.0f;
+            for (int i = 0; i < DPT; i++) dotp = fma(qv[g][i], kk[i], dotp);
+            const float score = simd_sum(dotp);
+            const float m2 = max(mx_[g], score);
+            const float corr = mx_[g] == -INFINITY ? 0.0f : metal::precise::exp(mx_[g] - m2);
+            const float e = metal::precise::exp(score - m2);
+            mx_[g] = m2;
+            se[g] = fma(se[g], corr, e);
+            for (int i = 0; i < DPT; i++) o[g][i] = fma(o[g][i], corr, e * vv[i]);
+        }
+    }
+
+    threadgroup float tm[NSG], tl[NSG], to[NSG][DPT][32];
+    for (int g = 0; g < GH; g++) {
+        if (lane == 0) { tm[sg] = mx_[g]; tl[sg] = se[g]; }
+        for (int i = 0; i < DPT; i++) to[sg][i][lane] = o[g][i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(sg) == g % NSG) {
+            float M = tm[0];
+            for (int u = 1; u < NSG; u++) M = max(M, tm[u]);
+            float Lsum = 0.0f, O[DPT];
+            for (int i = 0; i < DPT; i++) O[i] = 0.0f;
+            for (int u = 0; u < NSG; u++) {
+                const float w = tm[u] == -INFINITY ? 0.0f : metal::precise::exp(tm[u] - M);
+                Lsum += tl[u] * w;
+                for (int i = 0; i < DPT; i++) O[i] = fma(to[u][i][lane], w, O[i]);
+            }
+            const uint qh = q0 + uint(g);
+            if constexpr (SPLIT == 1) {
+                const float inv = Lsum > 0.0f ? (1.0f / Lsum) : 0.0f;
+                for (int i = 0; i < DPT; i++) {
+                    const int d = int(lane) * DPT + i;
+                    const float att_v = float(T(O[i] * inv));
+                    const float gv = float(qkv[size_t(row) * W + qh * 2 * DH + DH + d]);
+                    out[(size_t(row) * H + qh) * DH + d] = T(att_v / (1.0f + metal::precise::exp(-gv)));
+                }
+            } else {
+                const size_t part = (size_t(row) * H + qh) * SPLIT + split_id;
+                if (lane == 0) { pm[part] = M; pl[part] = Lsum; }
+                for (int i = 0; i < DPT; i++) po[part * DH + lane * DPT + i] = O[i];
+            }
+        }
+        if (g + 1 < GH) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+"""
+
+_SPARSE_PASS1_2SEG = """
+    constexpr int DPT = DH / 32;
+    constexpr int G_ALL = H / HK;
+    constexpr int G_SUB = G_ALL / GH;
+    constexpr int N_SEL = TAKE * R + R;
+    constexpr int W = QKVW;
+    const uint split_id = threadgroup_position_in_grid.x;
+    const uint yg = threadgroup_position_in_grid.y;
+    const uint row = threadgroup_position_in_grid.z;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint kvh = yg / G_SUB;
+    const uint q0 = kvh * G_ALL + (yg % G_SUB) * GH;
+    const int fin = meta[row * 4], pad = meta[row * 4 + 1], own = meta[row * 4 + 2], text = meta[row * 4 + 3];
+    const int p_kv = sizes[3];
+    const float sc = prm[0];
+
+    float qv[GH][DPT], o[GH][DPT], mx_[GH], se[GH];
+    for (int g = 0; g < GH; g++) {
+        const device T* qp = queries + (size_t(row) * H + q0 + g) * DH + lane * DPT;
+        for (int i = 0; i < DPT; i++) { qv[g][i] = float(qp[i]) * sc; o[g][i] = 0.0f; }
+        mx_[g] = -INFINITY;
+        se[g] = 0.0f;
+    }
+
+    for (int n = int(split_id * NSG + sg); n < N_SEL; n += SPLIT * NSG) {
+        int col;
+        bool ok;
+        if (n < TAKE * R) {
+            const uint grp = gid[size_t(row) * TAKE + n / R];
+            ok = scores[size_t(row) * sizes[2] + grp] > -INFINITY;
+            col = pad + int(grp) * R + (n % R);
+        } else {
+            col = pad + fin * R + (n - TAKE * R);
+            ok = col <= own;
+        }
+        if (!ok) continue;
+        const bool use_self = SELF_KV && (col == own);
+        const int log_col = col - pad;
+        const bool in_pfx = !use_self && (log_col < p_kv);
+        auto k_ptr = use_self
+            ? (self_k + (size_t(row) * HK + kvh) * DH + lane * DPT)
+            : (in_pfx
+                ? (pkeys + (size_t(kvh) * p_kv + log_col) * DH + lane * DPT)
+                : (tkeys + ((size_t(text) * HK + kvh) * sizes[0] + pad + log_col - p_kv) * DH + lane * DPT));
+        auto v_ptr = use_self
+            ? (self_v + (size_t(row) * HK + kvh) * DH + lane * DPT)
+            : (in_pfx
+                ? (pvals + (size_t(kvh) * p_kv + log_col) * DH + lane * DPT)
+                : (tvals + ((size_t(text) * HK + kvh) * sizes[0] + pad + log_col - p_kv) * DH + lane * DPT));
         float kk[DPT], vv[DPT];
         if constexpr (DPT % 4 == 0) {
             for (int c = 0; c < DPT; c += 4) {
@@ -1235,6 +1399,9 @@ class FusedAttention:
             output_dtypes=[T, T, T, T])
         values = p[:, (2 * H + HK) * DH : w0]
         q_flat = queries
+        is_split_kv = isinstance(cache, (SplitKVCache, SharedBatchSplitKVCache)) and cache.prefix is not None and not cache.prefix.is_indexer
+        is_split_ix = isinstance(state, (SplitIndexerCache, SharedBatchSplitKVCache)) and state.prefix is not None and state.prefix.is_indexer
+        use_split_fast = picked and not has_mp and (is_split_kv or is_split_ix)
         readonly = getattr(cache, "_readonly_step", False) and B == 1 and L == 1
         if readonly:
             self_k, self_v = keys.reshape(1, HK, DH), values.reshape(1, HK, DH)
@@ -1243,10 +1410,13 @@ class FusedAttention:
                 at = first[0]
                 has_lg = ((at + 1) % r == 0) and not skip_ix
                 if has_lg:
-                    idx = int(state._idx) if getattr(state, "_idx", None) is not None else int(state.offset)
-                    has_hist = state.keys is not None and idx > 0
-                    hist = state.keys if has_hist else self._eps
-                    cap = state.keys.shape[2] if has_hist else 1
+                    if is_split_ix:
+                        has_hist, hist, idx, cap = self._split_hist_window(state, B, [0], r, ix.dims, T)
+                    else:
+                        idx = int(state._idx) if getattr(state, "_idx", None) is not None else int(state.offset)
+                        has_hist = state.keys is not None and idx > 0
+                        hist = state.keys if has_hist else self._eps
+                        cap = state.keys.shape[2] if has_hist else 1
                     last_g = _kernel("gvals", ["raw", "hist", "ikw", "inv", "prm", "first_a", "meta"], ["out"], _GVALS)(
                         inputs=[raw.reshape(1, 1, -1), hist, self._ikw, self._inv, self._ik_eps,
                                 mx.array(first, dtype=mx.int32), mx.array([idx, cap], dtype=mx.int32)],
@@ -1267,9 +1437,16 @@ class FusedAttention:
                 queries, keys, values = queries.reshape(B, H, 1, DH), keys.reshape(B, HK, 1, DH), values.reshape(B, HK, 1, DH)
             else:
                 queries, keys, values = (a.reshape(B, L, -1, DH).swapaxes(1, 2) for a in (queries, keys, values))
-            keys, values = cache.update_and_fetch(keys, values)
+            if use_split_fast and is_split_kv:
+                cache.update_tail(keys, values)
+            else:
+                keys, values = cache.update_and_fetch(keys, values)
             if skip_ix:
                 gvals = None
+            elif use_split_fast and is_split_ix:
+                gvals = self._fast_store_split(raw.reshape(B, L, -1), state, first, pads)
+                if not scratch and state._tail_k is not None:
+                    mx.async_eval(state._tail_k, state._tail_v)
             else:
                 gvals = self._fast_store(raw.reshape(B, L, -1), state, first)
                 if not scratch:
@@ -1312,25 +1489,115 @@ class FusedAttention:
         tri = mx.tril(mx.ones((L, L), dtype=mx.bool_))
         return (mx.concatenate([mx.ones((L, T - L), dtype=mx.bool_), tri], axis=1) if T > L else tri)[None, None]
 
+    def _split_hist_window(self, state, B: int, pads, r: int, D: int, dtype):
+        """Return ``(has_hist, hist, idx, cap)`` reading at most ``r - 1`` raw boundary keys from ``state.prefix.raw_tail``."""
+        tidx = state._tail_len if isinstance(state, SplitIndexerCache) else int(state._tail_idx)
+        tk = state._tail_k
+        need = max(0, r - 1)
+        if need == 0:
+            return False, self._eps, 0, 1
+        if tk is not None and tidx >= need and all((tidx - p) >= need for p in pads):
+            return True, tk, tidx, tk.shape[2]
+        rt = None if state.prefix is None else state.prefix.raw_tail
+        rt_len = 0 if rt is None else int(rt.shape[2])
+        rows = []
+        for b, pad in enumerate(pads):
+            lb = max(0, tidx - int(pad))
+            if tk is not None and lb >= need:
+                rows.append(tk[b : b + 1, :, tidx - need : tidx, :])
+            else:
+                parts = []
+                lack = need - lb
+                if rt is not None and rt_len > 0:
+                    take_rt = min(rt_len, lack)
+                    if take_rt < lack:
+                        parts.append(mx.zeros((1, 1, lack - take_rt, D), dtype=dtype))
+                    parts.append(rt[:, :, rt_len - take_rt : rt_len, :])
+                elif lack > 0:
+                    parts.append(mx.zeros((1, 1, lack, D), dtype=dtype))
+                if tk is not None and lb > 0:
+                    parts.append(tk[b : b + 1, :, int(pad) : tidx, :])
+                rows.append(parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=2))
+        hist = rows[0] if len(rows) == 1 else mx.concatenate(rows, axis=0)
+        return True, hist, need, need
+
+    def _fast_store_split(self, raw: mx.array, state, first, pads) -> None:
+        """Append indexer keys/gvals to ``SplitIndexerCache`` or ``SharedBatchSplitKVCache`` with 0 B prefix CoW."""
+        B, seq_len, D = raw.shape
+        r = self.ratio
+        if seq_len < r and all((f + i + 1) % r for f in first for i in range(seq_len)):
+            vals = mx.zeros((B, 1, seq_len, D), dtype=raw.dtype)
+            state.update_tail(raw[:, None], vals)
+            return None
+        tidx = state._tail_len if isinstance(state, SplitIndexerCache) else int(state._tail_idx)
+        has_buf = state._tail_k is not None
+        need = max(0, r - 1)
+        in_place = (
+            has_buf
+            and tidx + seq_len <= state._tail_k.shape[2]
+            and getattr(state, "_right_padding", None) is None
+            and all((tidx - p) >= need for p in pads)
+        )
+        if in_place:
+            state._tail_k[..., tidx : tidx + seq_len, :] = raw[:, None]
+            has_hist, hist, idx, cap = True, state._tail_k, tidx, state._tail_k.shape[2]
+        else:
+            has_hist, hist, idx, cap = self._split_hist_window(state, B, pads, r, D, raw.dtype)
+        vals = _kernel("gvals", ["raw", "hist", "ikw", "inv", "prm", "first_a", "meta"], ["out"], _GVALS)(
+            inputs=[raw, hist, self._ikw, self._inv, self._ik_eps, mx.array(first, dtype=mx.int32),
+                    mx.array([idx, cap], dtype=mx.int32)],
+            template=[("T", raw.dtype), ("IK", D), ("ROT", self.rope_dims), ("R", r), ("L", seq_len), ("HAS_HIST", has_hist)],
+            grid=(32, B, seq_len), threadgroup=(32, 1, 1),
+            output_shapes=[(B, 1, seq_len, D)], output_dtypes=[raw.dtype])[0]
+        if in_place:
+            state._tail_v[..., tidx : tidx + seq_len, :] = vals
+            state.offset = state.offset + seq_len
+            if isinstance(state, SplitIndexerCache):
+                state._tail_len += seq_len
+            else:
+                state._tail_idx += seq_len
+                state._idx = state.prefix.length + state._tail_idx
+            return None
+        state.update_tail(raw[:, None], vals)
+        return None
+
     def _picked(self, queries, qkv, cache, state, iq, meta, *, self_kv=None, last_g=None) -> mx.array:
-        """Zero-copy indirect sparse GQA Flash-Decode + fused sigmoid gate for ``R`` query rows (1 <= R <= 16) past
-        the budget: scores groups in ``_SCORE``, partitions top ``take`` group IDs, and reads ``cache.keys``/``values``
-        in-place across split-K threadgroups without materializing gathered KV copies."""
+        """Zero-copy indirect sparse GQA Flash-Decode + fused output gate for ``R`` query rows (1 <= R <= 16) past
+        the budget: scores groups in ``_SCORE``/``_SCORE_2SEG``, partitions top ``take`` group IDs, and reads
+        KV segments in-place across split-K threadgroups without materializing gathered KV copies or prefixes."""
         ix, H, HK, DH, T, R = self.indexer, self.num_attention_heads, self.num_key_value_heads, self.head_dim, queries.dtype, len(meta)
         qkvw = qkv.shape[-1]
         r, take = self.ratio, self.budget // self.ratio
         G, N = max(max(m[0] for m in meta), take), take * r + r
+        is_split_kv = isinstance(cache, (SplitKVCache, SharedBatchSplitKVCache)) and cache.prefix is not None and not cache.prefix.is_indexer
+        is_split_ix = isinstance(state, (SplitIndexerCache, SharedBatchSplitKVCache)) and state.prefix is not None and state.prefix.is_indexer
+        p_kv_len = cache.prefix.length if is_split_kv else 0
+        p_ix_len = state.prefix.length if is_split_ix else 0
+        g_p = p_ix_len // r if is_split_ix else 0
+        k_cap = (1 if cache._tail_k is None else cache._tail_k.shape[2]) if is_split_kv else cache.keys.shape[2]
+        ix_cap = (1 if state._tail_v is None else state._tail_v.shape[2]) if is_split_ix else state.values.shape[2]
         meta_a = mx.array(meta, dtype=mx.int32)
-        sizes = mx.array([cache.keys.shape[2], state.values.shape[2], G], dtype=mx.int32)
+        sizes = mx.array([k_cap, ix_cap, G, p_kv_len, p_ix_len, g_p], dtype=mx.int32)
         bg = 16 if (ix.dims == 128 and R <= 2 and G >= 512) else (8 if ix.dims == 128 else 1)
         nsg_score = (G + bg - 1) // bg
         has_lg = last_g is not None
         lg_in = last_g if has_lg else queries
-        scores = _kernel("score", ["iq", "gvals", "last_g", "meta", "sizes"], ["scores"], _SCORE)(
-            inputs=[iq, state.values, lg_in, meta_a, sizes],
-            template=[("T", T), ("IH", ix.heads), ("IK", ix.dims), ("R", r), ("BG", bg), ("HAS_LAST_G", has_lg)],
-            grid=(((nsg_score + 3) // 4) * 128, R, 1), threadgroup=(128, 1, 1),
-            output_shapes=[(R, G)], output_dtypes=[mx.float32])[0]
+        if is_split_ix:
+            pgvals = state.prefix.values
+            if pgvals is None or pgvals.shape[2] == 0:
+                pgvals = mx.zeros((1, 1, 1, ix.dims), dtype=T)
+            tgvals = state._tail_v if state._tail_v is not None else mx.zeros((1, 1, 1, ix.dims), dtype=T)
+            scores = _kernel("score_2seg", ["iq", "pgvals", "tgvals", "last_g", "meta", "sizes"], ["scores"], _SCORE_2SEG)(
+                inputs=[iq, pgvals, tgvals, lg_in, meta_a, sizes],
+                template=[("T", T), ("IH", ix.heads), ("IK", ix.dims), ("R", r), ("BG", bg), ("HAS_LAST_G", has_lg)],
+                grid=(((nsg_score + 3) // 4) * 128, R, 1), threadgroup=(128, 1, 1),
+                output_shapes=[(R, G)], output_dtypes=[mx.float32])[0]
+        else:
+            scores = _kernel("score", ["iq", "gvals", "last_g", "meta", "sizes"], ["scores"], _SCORE)(
+                inputs=[iq, state.values, lg_in, meta_a, sizes],
+                template=[("T", T), ("IH", ix.heads), ("IK", ix.dims), ("R", r), ("BG", bg), ("HAS_LAST_G", has_lg)],
+                grid=(((nsg_score + 3) // 4) * 128, R, 1), threadgroup=(128, 1, 1),
+                output_shapes=[(R, G)], output_dtypes=[mx.float32])[0]
         if os.environ.get("LOCALS_QWEN4_RADIX_SELECT", "1") != "0":
             gid = _kernel("select_topk", ["scores", "meta", "sizes"], ["gid"], _SELECT_TOPK)(
                 inputs=[scores, meta_a, sizes], template=[("TAKE", take)],
@@ -1349,13 +1616,25 @@ class FusedAttention:
         has_self = self_kv is not None
         sk, sv = self_kv if has_self else (queries, queries)
         p1_shapes = [(1,), (1,), (1,), (R, H * DH)] if split == 1 else [(R * H * split,), (R * H * split,), (R * H * split * DH,), (1,)]
-        pm, pl, po, out = _kernel("sparse_p1",
-                                  ["queries", "keys", "values", "self_k", "self_v", "gid", "scores", "meta", "sizes", "prm", "qkv"],
-                                  ["pm", "pl", "po", "out"], _SPARSE_PASS1)(
-            inputs=[queries, cache.keys, cache.values, sk, sv, gid, scores, meta_a, sizes, scale_a, qkv],
-            template=[("T", T), ("H", H), ("HK", HK), ("DH", DH), ("QKVW", qkvw), ("R", r), ("TAKE", take), ("GH", gh), ("SPLIT", split), ("NSG", nsg), ("SELF_KV", has_self)],
-            grid=(split * nsg * 32, HK * g_sub, R), threadgroup=(nsg * 32, 1, 1),
-            output_shapes=p1_shapes, output_dtypes=[mx.float32, mx.float32, mx.float32, T])
+        if is_split_kv:
+            pk, pv = cache.prefix.keys, cache.prefix.values
+            tk = cache._tail_k if cache._tail_k is not None else mx.zeros((1, HK, 1, DH), dtype=T)
+            tv = cache._tail_v if cache._tail_v is not None else mx.zeros((1, HK, 1, DH), dtype=T)
+            pm, pl, po, out = _kernel("sparse_p1_2seg",
+                                      ["queries", "pkeys", "pvals", "tkeys", "tvals", "self_k", "self_v", "gid", "scores", "meta", "sizes", "prm", "qkv"],
+                                      ["pm", "pl", "po", "out"], _SPARSE_PASS1_2SEG)(
+                inputs=[queries, pk, pv, tk, tv, sk, sv, gid, scores, meta_a, sizes, scale_a, qkv],
+                template=[("T", T), ("H", H), ("HK", HK), ("DH", DH), ("QKVW", qkvw), ("R", r), ("TAKE", take), ("GH", gh), ("SPLIT", split), ("NSG", nsg), ("SELF_KV", has_self)],
+                grid=(split * nsg * 32, HK * g_sub, R), threadgroup=(nsg * 32, 1, 1),
+                output_shapes=p1_shapes, output_dtypes=[mx.float32, mx.float32, mx.float32, T])
+        else:
+            pm, pl, po, out = _kernel("sparse_p1",
+                                      ["queries", "keys", "values", "self_k", "self_v", "gid", "scores", "meta", "sizes", "prm", "qkv"],
+                                      ["pm", "pl", "po", "out"], _SPARSE_PASS1)(
+                inputs=[queries, cache.keys, cache.values, sk, sv, gid, scores, meta_a, sizes, scale_a, qkv],
+                template=[("T", T), ("H", H), ("HK", HK), ("DH", DH), ("QKVW", qkvw), ("R", r), ("TAKE", take), ("GH", gh), ("SPLIT", split), ("NSG", nsg), ("SELF_KV", has_self)],
+                grid=(split * nsg * 32, HK * g_sub, R), threadgroup=(nsg * 32, 1, 1),
+                output_shapes=p1_shapes, output_dtypes=[mx.float32, mx.float32, mx.float32, T])
         if split == 1:
             return out
         tg2 = min(H, 8) * 32

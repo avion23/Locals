@@ -266,7 +266,7 @@ def _scripted_server(monkeypatch, fmt, replies, thinking):
             self.regexes.append(regex)
             return Job(self.replies.pop(0), on_token)
 
-    srv = S.Server("local/none", engines=("locals",), preload=(), log=lambda s: None)
+    srv = S.Server("local/none", engines=("locals",), preload=(), repeat_guard=1, log=lambda s: None)
     svc = Svc()
     tools = [{"type": "function", "function": {"name": n, "parameters": {"type": "object", "properties": {k: {"type": "string"}},
                                                                              "required": [k]}}} for n, k in (("bash", "command"), ("read", "filePath"))]
