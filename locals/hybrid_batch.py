@@ -1784,15 +1784,15 @@ class HybridBatchEngine(BatchEngine):
             return False
         family = _model_family(self.lm)
         name = type(r.controller).__name__
-        if getattr(self, "_walk", None) is not None or name == "WalkController":
+        if name == "WalkController":
             # (Inkling 2's and Qwen4's grammars are walked, and their forced spans and drafts still go in one pass)
             if family not in ("inkling2_loop", "qwen4_moe") or getattr(self, "_walk", None) is None:
                 return False
-            return name == "WalkController" and all(type(c) in (BatchKVCache, ArraysCache, BatchRotatingKVCache) for c in cache)
+            return all(type(c) in (BatchKVCache, SharedBatchSplitKVCache, ArraysCache, BatchRotatingKVCache) for c in cache)
         if family == "inkling2_loop":  # (its windows are rewound: locals/inkling.py)
-            if any(type(c) not in (BatchKVCache, ArraysCache, BatchRotatingKVCache) for c in cache):
+            if any(type(c) not in (BatchKVCache, SharedBatchSplitKVCache, ArraysCache, BatchRotatingKVCache) for c in cache):
                 return False
-        elif any(type(c) not in (BatchKVCache, ArraysCache) for c in cache):
+        elif any(type(c) not in (BatchKVCache, SharedBatchSplitKVCache, ArraysCache) for c in cache):
             # sliding-window layers (Gemma, Flint) and 8-bit ones (locals/qkv.py) are not rewound, which a draft needs
             # and a forced span does not: those get their spans in one pass, and no drafts (_solo_drafts_ok)
             from .qkv import BatchQuantizedKVCache
@@ -1946,9 +1946,10 @@ class HybridBatchEngine(BatchEngine):
 
     def _drafts_allowed(self, r, cache):
         """(whether the row may get drafts at all, whether a grammar holds it)"""
+        name = type(r.controller).__name__
         walked = getattr(self, "_walk", None) is not None and _model_family(self.lm) in ("inkling2_loop", "qwen4_moe")
-        constrained = isinstance(r.controller, LocalsController) or (walked and type(r.controller).__name__ == "WalkController")
-        if walked and not constrained:
+        constrained = isinstance(r.controller, LocalsController) or (walked and name == "WalkController")
+        if name == "WalkController" and not walked:
             return False, constrained
         if (hasattr(r.controller, "step_config") and not constrained) or not self._solo_drafts_ok(cache):
             return False, constrained
@@ -2322,7 +2323,14 @@ class HybridBatchEngine(BatchEngine):
                 if mtp_mod is not None:
                     n_dc = getattr(mtp_mod, "cache_entries", len(getattr(mtp_mod, "layers", ())))
                     if n_dc and len(cache) >= n_dc:
-                        dkeys = [c.keys for c in cache[len(cache) - n_dc:] if getattr(c, "keys", None) is not None]
+                        dkeys = []
+                        for c in cache[len(cache) - n_dc:]:
+                            if hasattr(c, "tail_keys") and getattr(c, "prefix", None) is not None:
+                                tk = getattr(c, "_tail_k", None)
+                                if tk is not None:
+                                    dkeys.append(tk)
+                            elif getattr(c, "keys", None) is not None:
+                                dkeys.append(c.keys)
                         if dkeys:
                             mx.async_eval(*dkeys)
                 preds = preds_arr.tolist()
@@ -2351,6 +2359,8 @@ class HybridBatchEngine(BatchEngine):
                 if self._commit_drip(r, tok):
                     r.text = self.tokenizer.decode(r.out)
                     dead.add(id(r))
+                    if not getattr(r, "t_decode_done", 0.0):
+                        r.t_decode_done = time.perf_counter()
                     kept = min(kept, j)  # the draft tokens after the last one committed stay out of the cache
                     break
                 if j < a and r.pend:  # the grammar forces a span after this draft token: the rest of the draft goes
@@ -2958,6 +2968,8 @@ class HybridBatchEngine(BatchEngine):
             return got
 
         def retire(i, r):
+            if not getattr(r, "t_decode_done", 0.0):
+                r.t_decode_done = time.perf_counter()
             if lru is not None:
                 if len(rows) == 1:
                     # the only row: the batch cache is dropped next, so its buffers move to the
@@ -3084,6 +3096,8 @@ class HybridBatchEngine(BatchEngine):
                         if self._commit_drip(r, yv):
                             r.text = self.tokenizer.decode(r.out)
                             dead.add(id(r))
+                            if not getattr(r, "t_decode_done", 0.0):
+                                r.t_decode_done = time.perf_counter()
                         self.tokens_out += len(r.out) - n0
                         self._after_commit(r, n0, dead)
                         if self.parks and getattr(r.controller, "parked", False):
@@ -3430,6 +3444,8 @@ class HybridBatchEngine(BatchEngine):
                     if self._commit_drip(r, yv):
                         r.text = self.tokenizer.decode(r.out)
                         dead.add(id(r))
+                        if not getattr(r, "t_decode_done", 0.0):
+                            r.t_decode_done = time.perf_counter()
                     self.tokens_out += len(r.out) - n0
                     self._after_commit(r, n0, dead)
             cur, g = nxt, g2

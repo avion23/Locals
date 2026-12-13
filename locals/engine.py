@@ -49,7 +49,7 @@ def _filtered(logits: mx.array, top_p: float = 0.0, top_k: int = 0) -> mx.array:
     if (0.0 < top_p_f < 1.0) or (top_k_i and top_k_i < lp.shape[-1]):  # (in one sort: _keep)
         flat = lp.reshape(-1, lp.shape[-1])
         n = flat.shape[0]
-        keep = _keep(flat, mx.full((n,), top_p_f), mx.full((n,), top_k_i))
+        keep = _keep(flat, mx.full((n,), top_p_f), mx.full((n,), top_k_i), k_max=top_k_i)
         lp = mx.where(keep, flat, -mx.inf).reshape(lp.shape)
         lp = mx.where(valid, lp, -mx.inf)
     return lp
@@ -163,17 +163,21 @@ def row_key(seed: int, n: int) -> mx.array:
     return mx.random.key((int(seed) * 0x9E3779B97F4A7C15 + n) & 0x7FFFFFFFFFFFFFFF)
 
 
-def _keep(lp: mx.array, top_p: mx.array, top_k: mx.array) -> mx.array:
+def _keep(lp: mx.array, top_p: mx.array, top_k: mx.array, k_max: int = 0) -> mx.array:
     """(B, V): the tokens mlx-lm's filters keep in each row (top-p on the untempered distribution, then top-k), with
     the row's own ``top_p`` and ``top_k`` ((B,) arrays; top_p 0 or 1 and top_k 0: no filter). One sort for every row
-    (mlx-lm's filters sorted twice, and a batch of rows with other settings took one pass per setting)."""
+    (mlx-lm's filters sorted twice, and a batch of rows with other settings took one pass per setting).
+    When ``0 < k_max < V // 4`` and callers guarantee ``all(top_k > 0)`` with ``max(top_k) <= k_max``, narrows via
+    ``mx.topk(lp, k_max)`` to avoid sorting full ``V`` logits."""
     V = lp.shape[-1]
-    s = -mx.sort(-lp, axis=-1)  # descending
+    use_topk = 0 < k_max < V // 4
+    s = -mx.sort(-mx.topk(lp, k_max, axis=-1), axis=-1) if use_topk else -mx.sort(-lp, axis=-1)  # descending
     pr = mx.exp(s)
     above = mx.cumsum(pr, axis=-1) - pr  # the mass of the tokens more likely than each
     p = mx.where((top_p > 0) & (top_p < 1), top_p, 2.0)[:, None]
     n = mx.sum(above < p, axis=-1)  # top-p's count: tokens until the ones above hold top_p
-    n = mx.minimum(n, mx.where(top_k > 0, mx.minimum(top_k, V), V))
+    lim = k_max if use_topk else V
+    n = mx.minimum(n, mx.where(top_k > 0, mx.minimum(top_k, lim), lim))
     thr = mx.take_along_axis(s, (mx.maximum(n, 1) - 1)[:, None].astype(mx.int32), axis=-1)
     return lp >= thr
 
@@ -198,7 +202,8 @@ def sample_each(logits: mx.array, specs) -> mx.array:
     valid = valid & mx.isfinite(lse)
     lp = mx.where(valid, f - mx.where(valid, lse, 0.0), -mx.inf)
     if any((0.0 < p < 1.0) or k for p, k in zip(top_ps, top_ks)):
-        lp = mx.where(_keep(lp, mx.array(top_ps), mx.array(top_ks)), lp, -mx.inf)
+        k_max = max(top_ks) if all(k > 0 for k in top_ks) else 0
+        lp = mx.where(_keep(lp, mx.array(top_ps), mx.array(top_ks), k_max=k_max), lp, -mx.inf)
         lp = mx.where(valid, lp, -mx.inf)
     valid_row = valid.squeeze(-1) & mx.isfinite(mx.max(lp, axis=-1))
     greedy = mx.argmax(mx.where(valid_row[..., None], lp, 0.0), axis=-1).astype(mx.int32)

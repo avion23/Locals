@@ -167,3 +167,229 @@ def test_inkling_attend_2seg_and_tiled_split_match_single_buffer():
     out_b_2s = inkling.attend_2seg(qb, pk, pv, tk_batch, tv_batch, bias_b, sinks_b, gate_b, pads_b, T_tail, counts_b, 0.125, gate_at=0, seq=False)
     mx.eval(out_b_ref, out_b_2s)
     assert float(mx.max(mx.abs(out_b_2s.astype(mx.float32) - out_b_ref.astype(mx.float32))).item()) < 5e-3
+
+
+def _dummy_split_cache(is_indexer: bool = False):
+    from locals.split_kv import FrozenPrefix, SharedBatchSplitKVCache
+
+    pfx = FrozenPrefix(
+        keys=None if is_indexer else mx.zeros((1, 1, 8, 4), dtype=mx.bfloat16),
+        values=mx.zeros((1, 1, 2 if is_indexer else 8, 4), dtype=mx.bfloat16),
+        length=8,
+        raw_tail=mx.zeros((1, 1, 0, 4), dtype=mx.bfloat16) if is_indexer else None,
+        is_indexer=is_indexer,
+    )
+    tk = mx.zeros((1, 1, 4, 4), dtype=mx.bfloat16)
+    tv = mx.zeros((1, 1, 4, 4), dtype=mx.bfloat16)
+    return SharedBatchSplitKVCache(pfx, [0], tail_k=tk, tail_v=tv, tail_idx=2)
+
+
+def test_solo_ok_and_drafts_allowed_with_split_kv_and_walk(monkeypatch):
+    """_solo_ok and _drafts_allowed permit SharedBatchSplitKVCache and never block unconstrained rows when _walk is set."""
+    from types import SimpleNamespace
+
+    from mlx_lm.models.cache import ArraysCache, BatchKVCache, BatchRotatingKVCache
+
+    from locals import inkling, qwen4_fast
+    from locals.engine import Controller
+    from locals.hybrid_batch import HybridBatchEngine
+    from locals.packed import Request
+    from locals.qkv import BatchQuantizedKVCache
+    from locals.walk import WalkController
+
+    class FreeCtl(Controller):
+        eos_ids = (0,)
+
+    class FakeInkBody:
+        __module__ = "locals.models.inkling2_loop"
+
+    class FakeQwenBody:
+        __module__ = "locals.models.qwen4_moe"
+
+    tok = SimpleNamespace(eos_token_ids=[0])
+    eng_q = HybridBatchEngine(SimpleNamespace(model=FakeQwenBody()), tok, n_slots=2)
+    eng_i = HybridBatchEngine(SimpleNamespace(model=FakeInkBody()), tok, n_slots=2)
+
+    monkeypatch.setattr(qwen4_fast, "drafts_ok", lambda lm, cache: True)
+    monkeypatch.setattr(inkling, "drafts_ok", lambda cache: True)
+
+    arr = ArraysCache(2)
+    arr.cache = [mx.zeros((1, 3, 4), dtype=mx.bfloat16), mx.zeros((1, 2, 4, 4), dtype=mx.float32)]
+    q_split_cache = [_dummy_split_cache(False), _dummy_split_cache(True), arr]
+    i_split_cache = [_dummy_split_cache(False), BatchRotatingKVCache(max_size=16, left_padding=[0]), arr]
+
+    r_free = Request([1, 2], FreeCtl(), 16)
+    r_walk = Request([1, 2], WalkController.__new__(WalkController), 16)
+
+    # Without _walk: FreeCtl allowed on SharedBatchSplitKVCache; WalkController disallowed; BatchQuantizedKVCache disallowed.
+    assert eng_q._solo_ok(r_free, q_split_cache) is True
+    assert eng_i._solo_ok(r_free, i_split_cache) is True
+    assert eng_q._solo_ok(r_walk, q_split_cache) is False
+    assert eng_q._drafts_allowed(r_walk, q_split_cache) == (False, False)
+
+    bq = BatchQuantizedKVCache([0])
+    assert eng_q._solo_ok(r_free, [bq, arr]) is False
+
+    # With _walk populated by another request: FreeCtl must STILL be unlocked for both _solo_ok and _drafts_allowed.
+    eng_q._walk = ("dummy",)
+    eng_i._walk = ("dummy",)
+    assert eng_q._solo_ok(r_free, q_split_cache) is True
+    assert eng_i._solo_ok(r_free, i_split_cache) is True
+    assert eng_q._drafts_allowed(r_free, q_split_cache) == (True, False)
+    assert eng_i._drafts_allowed(r_free, i_split_cache) == (True, False)
+    assert eng_q._solo_ok(r_walk, q_split_cache) is True
+    assert eng_i._solo_ok(r_walk, i_split_cache) is True
+    assert eng_q._drafts_allowed(r_walk, q_split_cache) == (True, True)
+    assert eng_i._drafts_allowed(r_walk, i_split_cache) == (True, True)
+
+
+def test_solo_greedy_verify_avoids_to_concat_on_split_kv(monkeypatch):
+    """_solo greedy unconstrained verify evals _tail_k on SharedBatchSplitKVCache without calling .keys / to_concat()."""
+    from types import SimpleNamespace
+
+    from mlx_lm.models.cache import ArraysCache
+
+    from locals.engine import Controller
+    from locals.hybrid_batch import HybridBatchEngine
+    from locals.packed import Request
+    from locals.split_kv import SharedBatchSplitKVCache
+
+    def _forbid(*_a, **_kw):
+        raise AssertionError("to_concat() must not be called in _solo greedy verify")
+
+    monkeypatch.setattr(SharedBatchSplitKVCache, "to_concat", _forbid)
+
+    class FreeCtl(Controller):
+        eos_ids = (9,)
+
+    class FakeBody:
+        __module__ = "locals.models.qwen4_moe"
+        embed_tokens = None
+
+        def __call__(self, x, cache):
+            return mx.zeros((1, x.shape[1], 4), dtype=mx.float32)
+
+    class FakeMtp:
+        cache_entries = 3
+        single_forward = False
+        _fold = True
+
+    class FakeModel:
+        def __init__(self):
+            self.model = FakeBody()
+            self.mtp = FakeMtp()
+
+        def lm_head(self, h):
+            # Predict token 5 at draft pos 0, token 9 (EOS) at pos 1 so _solo commits [5, 9] and finishes.
+            out = mx.zeros((h.shape[0], h.shape[1], 12), dtype=mx.float32)
+            out[:, 0, 5] = 10.0
+            if h.shape[1] > 1:
+                out[:, 1, 9] = 10.0
+            return out
+
+    tok = SimpleNamespace(eos_token_ids=[9], decode=lambda ids: "ok")
+    eng = HybridBatchEngine(FakeModel(), tok, n_slots=2)
+    eng.counters = {"steps": 0, "rows": 0}
+    eng.tokens_out = 0
+    monkeypatch.setattr(eng, "_solo_draft", lambda r, cache: [5])
+    monkeypatch.setattr(eng, "_solo_rewind", lambda cache, drop: None)
+
+    own = _dummy_split_cache(False)
+    extra = _dummy_split_cache(True)
+    state = ArraysCache(2)
+    cache = [own, extra, state]
+
+    req = Request([1, 2, 3], FreeCtl(), 16)
+    req.pend, req.fed = [], []
+    dead = set()
+    got, x1, _ = eng._solo(req, cache, 4, None, 0.0, lambda _b: [], dead)
+    assert got == [] and x1 is None
+    assert id(req) in dead
+    assert req.out == [5] and req.finish == "stop"
+    assert getattr(req, "t_decode_done", 0.0) > 0.0
+
+
+def test_qwen4_draft_unroll_long_context_and_split_kv_restore(monkeypatch):
+    """Draft.draft() unrolls at own_phys > budget via fused_readonly_ok without mutating SharedBatchSplitKVCache indices."""
+    import mlx.nn as nn
+
+    from locals import qwen4_fast
+    from locals.models import qwen4_moe as q
+    from locals.split_kv import SharedBatchSplitKVCache, SplitIndexerCache, SplitKVCache
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal kernels")
+
+    mx.random.seed(31)
+    args = q.TextArgs(
+        hidden_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=64,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        num_experts=32,
+        num_experts_per_tok=4,
+        moe_intermediate_size=64,
+        shared_expert_intermediate_size=64,
+        hc_lowrank=64,
+        ple_layer_ids=[],
+        vocab_size=128,
+        eos_token_id=127,
+        indexer_n_heads=4,
+        indexer_kv_heads=1,
+        indexer_head_dim=128,
+        indexer_budget=16,
+        indexer_compress_ratio=4,
+        layer_types=["full_attention"],
+    )
+    m = q.TextModel(args)
+    d = q.Draft(args).bind(m)
+    m.set_dtype(mx.bfloat16)
+    d.set_dtype(mx.bfloat16)
+    pred = lambda p, mod: (
+        False
+        if (not hasattr(mod, "to_quantized") or p.endswith(".mlp.gate"))
+        else ({"group_size": 64, "bits": 4, "mode": "affine"} if "switch_mlp" in p else {"group_size": 64, "bits": 8, "mode": "affine"})
+    )
+    nn.quantize(m, class_predicate=pred)
+    nn.quantize(d, class_predicate=pred)
+    mx.eval(m.parameters(), d.parameters())
+    qwen4_fast.fuse(m)
+    assert qwen4_fast.bind_draft(m, head=d)
+
+    # Prefill 28 tokens (> budget=16) so own_phys > budget and promote Draft caches to SharedBatchSplitKVCache.
+    c = m.make_cache()
+    prompt = mx.array([list(range(1, 29))], dtype=mx.int32)
+    mx.eval(m.model(prompt, c))
+
+    own_sp = SplitKVCache.from_kv_cache(c[-3], prefix_len=24)
+    extra_sp = SplitIndexerCache.from_kv_cache(c[-2], prefix_len=24, ratio=4)
+    own_sp.reserve(40)
+    extra_sp.reserve(40)
+    # Run 3 tokens through body to populate tail buffers past prefix seam (own_phys=30 > budget=16).
+    mx.eval(m.model(mx.array([[29, 30, 31]], dtype=mx.int32), [c[0], c[1], own_sp, extra_sp, c[-1]]))
+
+    own_b = SharedBatchSplitKVCache.from_single(own_sp)
+    extra_b = SharedBatchSplitKVCache.from_single(extra_sp)
+    own_b.reserve(48)
+    extra_b.reserve(48)
+
+    def _forbid(*_a, **_kw):
+        raise AssertionError("to_concat() must not be called during fused Draft.draft() unroll")
+
+    monkeypatch.setattr(SharedBatchSplitKVCache, "to_concat", _forbid)
+
+    before = [(c_i.offset.tolist(), c_i._idx, c_i._tail_idx) for c_i in (own_b, extra_b)]
+    toks_u, probs_u = d.draft(32, [own_b, extra_b, c[-1]], count=2, min_p1=0.05, min_cum=0.05, unroll=True, return_lists=True)
+    after = [(c_i.offset.tolist(), c_i._idx, c_i._tail_idx) for c_i in (own_b, extra_b)]
+    assert after == before
+    assert own_b._readonly_step is False
+    assert len(toks_u) >= 1 and len(toks_u) == len(probs_u)
+
+    toks_s, probs_s = d.draft(32, [own_b, extra_b, c[-1]], count=2, min_p1=0.05, min_cum=0.05, unroll=False, return_lists=True)
+    assert toks_u == toks_s
+    assert all(abs(a - b) < 1e-4 for a, b in zip(probs_u, probs_s))

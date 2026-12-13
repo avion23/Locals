@@ -417,3 +417,113 @@ def test_pyproject_includes_locals_spec_packages():
     pkgs = set(data["tool"]["setuptools"]["packages"])
     for req in ("locals", "locals.models", "locals.presets", "locals.spec", "locals.spec.barrier", "locals.spec.codec", "locals.spec.policy"):
         assert req in pkgs
+
+
+# ---------------------------------------------------------------------------
+# 7. Fast top-k _keep(k_max) exactness & decode t_done timing isolation
+# ---------------------------------------------------------------------------
+def test_keep_topk_fast_path_matches_full_sort():
+    from locals.engine import _keep
+
+    mx.random.seed(13)
+    for V in (3000, 12000):
+        logits = mx.random.normal((4, V)) * 2.5
+        # Ties at threshold boundary and -inf masked suffix
+        logits[1, 5:30] = logits[1, 5]
+        logits[2, 12:] = NEG_INF
+        logits[3, :] = NEG_INF
+        lp = logits - mx.logsumexp(mx.where(mx.isfinite(logits), logits, 0.0), axis=-1, keepdims=True)
+        lp = mx.where(mx.isfinite(logits), lp, -mx.inf)
+        for p_vec in ([0.0, 0.95, 0.5, 1.0], [0.95, 0.95, 0.95, 0.95]):
+            for k_vec in ([20, 20, 20, 20], [1, 20, 5, 12]):
+                full = _keep(lp, mx.array(p_vec), mx.array(k_vec), k_max=0)
+                fast = _keep(lp, mx.array(p_vec), mx.array(k_vec), k_max=max(k_vec))
+                mx.eval(full, fast)
+                assert mx.array_equal(full, fast).item()
+
+    # End-to-end _filtered and sample_each match greedy/seeded behavior with k_max path
+    logits = mx.random.normal((2, 4000))
+    lp_k = _filtered(logits, top_p=0.95, top_k=20)
+    lp_ref = _filtered(logits, top_p=0.95, top_k=0)
+    mx.eval(lp_k, lp_ref)
+    assert mx.sum(mx.isfinite(lp_k[0])).item() <= 20
+    assert mx.sum(mx.isfinite(lp_ref[0])).item() >= mx.sum(mx.isfinite(lp_k[0])).item()
+
+
+def test_service_finish_preserves_t_decode_done_and_retire_stamps_before_lru(monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    from locals.hybrid_batch import HybridBatchEngine
+    from locals.packed import Request
+    from locals.service import BatchService, Job
+
+    # 1. BatchService._finish preserves explicit t_done instead of overwriting with post-retire perf_counter().
+    srv = BatchService.__new__(BatchService)
+    srv.tokenizer = SimpleNamespace(decode=lambda toks: "hi")
+    srv._inflight = {}
+    job = Job(prompt=[1, 2], max_tokens=8)
+    srv._inflight[id(job)] = job
+    srv._finish(job, [3, 4], "stop", t_done=123.456)
+    assert job.t_done == 123.456
+    assert job.finish == "stop"
+
+    # 2. HybridBatchEngine.serve stamps r.t_decode_done BEFORE lru.insert_cache runs in retire().
+    class DummyBody:
+        __module__ = "locals.models.qwen4_moe"
+        layers = []
+        embed_tokens = SimpleNamespace(weight=mx.zeros((8, 4), dtype=mx.float32))
+
+        def __call__(self, x, cache=None):
+            for c in cache:
+                c.update_and_fetch(
+                    mx.zeros((x.shape[0], 1, x.shape[1], 4), dtype=mx.float32),
+                    mx.zeros((x.shape[0], 1, x.shape[1], 4), dtype=mx.float32),
+                )
+            return mx.zeros((x.shape[0], x.shape[1], 4), dtype=mx.float32)
+
+    class DummyModel:
+        def __init__(self):
+            self.model = DummyBody()
+            self.layers = []
+            self.args = SimpleNamespace(
+                num_key_value_heads=1,
+                head_dim=4,
+                indexer_kv_heads=1,
+                indexer_head_dim=4,
+            )
+
+        def make_cache(self):
+            return [KVCache()]
+
+        def lm_head(self, h):
+            out = mx.zeros((h.shape[0], h.shape[1], 8), dtype=mx.float32)
+            out[:, :, 5] = 10.0
+            return out
+
+        def __call__(self, x, cache=None):
+            return self.lm_head(self.model(x, cache))
+
+    class FreeCtl(Controller):
+        eos_ids = (5,)
+
+    tok = SimpleNamespace(eos_token_ids=[5], decode=lambda ids: "done")
+    eng = HybridBatchEngine(DummyModel(), tok, n_slots=2)
+
+    stamps: dict[str, float] = {}
+
+    class FakeLRU:
+        nbytes = 0
+
+        def fetch_nearest_cache(self, _k, p):
+            return None, list(p)
+
+        def insert_cache(self, _k, _toks, _row, **_kw):
+            time.sleep(0.02)
+            stamps["lru_after_sleep"] = time.perf_counter()
+
+    req = Request([1, 2], FreeCtl(), 8)
+    reqs = [[req], []]
+    eng.serve(lambda _b: reqs.pop(0) if reqs else [], lru=FakeLRU(), on_done=lambda r: stamps.setdefault("on_done", time.perf_counter()))
+    assert 0.0 < req.t_decode_done < stamps["lru_after_sleep"]
+    assert stamps["lru_after_sleep"] - req.t_decode_done >= 0.015
