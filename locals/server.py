@@ -146,7 +146,8 @@ class Server:
     def __init__(self, model: str = DEFAULT_MODEL, engines=("locals", "mlx"), preload=("locals",), slots: int = 16,
                  temp: float = 0.2, max_tokens: int = 4096, thinking: bool = False, cache_gb: Optional[float] = None, seed: int = 0,
                  max_calls: int = 6, walk: bool = False, typed_tools: bool = False, log=None, top_p: float = 0.0, top_k: int = 0,
-                 max_context: Optional[int] = None):
+                 max_context: Optional[int] = None, repeat_guard: Optional[int] = None,
+                 thinking_budget: Optional[int] = None):
         self.model_id = model_id(model)  # a short name (qwen, gemma) or any model id
         self._recent_systems: List[str] = []  # the system messages of recent sessions (see _session_start)
         # Prompt + reply tokens per request; longer prompts get a context_length_exceeded error (past
@@ -167,6 +168,14 @@ class Server:
         preload = ("locals",) if self.qwenputer and preload else preload
         self.slots, self.temp, self.max_tokens, self.thinking, self.cache_gb, self.seed = slots, temp, max_tokens, thinking, cache_gb, seed
         self.max_calls = max_calls
+        rg = os.environ.get("LOCALS_REPEAT_GUARD", "3") if repeat_guard is None else repeat_guard
+        self.repeat_guard = max(0, int(rg))
+        tb = os.environ.get("LOCALS_MAX_THINKING_TOKENS") if thinking_budget is None else thinking_budget
+        if isinstance(tb, str):
+            tb = int(tb.strip()) if tb.strip() else None
+        self.thinking_budget = _whole(tb, "thinking_budget")
+        if self.thinking_budget is not None and self.thinking_budget <= 0:
+            raise ValueError("thinking_budget must be a positive whole number")
         self.top_p, self.top_k = top_p, top_k  # sampling filters at temp > 0 (Qwen3.5 thinking: temp 0.6, top_p 0.95, top_k 20)
         self.walk = walk  # constraints by the walk kernel: no token tables, any grammar size
         self.typed_tools = typed_tools  # tool calls with parameter names and types fixed (needs walk for large tool sets)
@@ -180,7 +189,7 @@ class Server:
         self.requests = 0
         self.errors = 0
         self.per_engine = {e: {"requests": 0, "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0, "forced_tokens": 0,
-                               "passes": 0, "decode_s": 0.0, "tool_calls": 0} for e in self.engines}
+                               "passes": 0, "decode_s": 0.0, "decode_tokens": 0, "tool_calls": 0} for e in self.engines}
         self._active: Dict[str, dict] = {}
         # Exact token streams of recent replies, so a conversation that comes
         # back re-rendered continues on the tokens the model actually saw and
@@ -337,6 +346,13 @@ class Server:
 
         mem = {"gpu_active_mb": mx.get_active_memory() / 1e6, "gpu_peak_mb": peak_memory() / 1e6,
                "gpu_cache_mb": mx.get_cache_memory() / 1e6, "rss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6}
+        try:
+            wired = mx.device_info().get("max_recommended_working_set_size")
+            if isinstance(wired, (int, float)) and wired > 0:
+                mem["gpu_wired_limit_mb"] = round(wired / 1e6, 1)
+        except Exception:  # noqa: BLE001
+            pass
+        mem.update(_os_memory_info())
         style = efforts = tool_fmt = None
         for e, svc in self._svc.items():
             from . import formats
@@ -356,14 +372,48 @@ class Server:
         out = {"model": self.model_id, "short": self.short, "uptime_s": time.time() - self.t_start,
                "requests": self.requests, "errors": self.errors,
                "thinking_default": self.thinking, "thinking_style": style, "reasoning_efforts": efforts,
-               "tool_call_format": tool_fmt, "active": list(self._active.values()), "memory": mem, "engines": {}}
+               "tool_call_format": tool_fmt, "active": list(self._active.values()), "active_requests": len(self._active),
+               "defaults": {"temp": getattr(self, "temp", None), "top_p": getattr(self, "top_p", None),
+                            "top_k": getattr(self, "top_k", None), "max_tokens": getattr(self, "max_tokens", None),
+                            "max_context": getattr(self, "max_context", None), "slots": getattr(self, "slots", None),
+                            "thinking_budget": getattr(self, "thinking_budget", None),
+                            "repeat_guard": getattr(self, "repeat_guard", None)},
+               "memory": mem, "engines": {}}
         for e in self.engines:
             d = dict(self.per_engine[e])
             svc = self._svc.get(e)
             d["loaded"] = svc is not None
+            dec_toks = d.get("decode_tokens", d["completion_tokens"])
+            d["decode_tok_s"] = round(dec_toks / d["decode_s"], 1) if d.get("decode_s") else 0.0
             if svc is not None:
-                d.update({k: v for k, v in svc.stats().items() if k != "engine"})
+                s_stats = svc.stats()
+                for k, v in s_stats.items():
+                    if k == "engine":
+                        continue
+                    if k in ("prompt_tokens", "cached_tokens") and d["requests"] > 0:
+                        continue
+                    d[k] = v
+                q = getattr(svc, "_q", None)
+                inflight = getattr(svc, "_inflight", None)
+                active_rows = d.get("active") or 0
+                d["queued"] = q.qsize() if q is not None and hasattr(q, "qsize") else 0
+                d["waiting_admission"] = max(0, len(inflight) - active_rows) if isinstance(inflight, dict) else 0
+                lru = getattr(svc, "_lru", None)
+                if lru is not None:
+                    if getattr(lru, "max_bytes", None):
+                        d.setdefault("prompt_cache_max_mb", round(lru.max_bytes / 1e6, 1))
+                    if getattr(lru, "evictions", None) is not None:
+                        d.setdefault("cache_evictions", lru.evictions)
+                eng = getattr(svc, "_eng", None)
+                if getattr(svc, "weights_bytes", None):
+                    d.setdefault("weights_mb", round(svc.weights_bytes / 1e6, 1))
+                if getattr(eng, "memory_limit", None):
+                    d.setdefault("memory_limit_mb", round(eng.memory_limit / 1e6, 1))
+            else:
+                d["queued"] = 0
+                d["waiting_admission"] = 0
             out["engines"][e] = d
+        out["queue_depth"] = sum(d.get("queued", 0) + d.get("waiting_admission", 0) for d in out["engines"].values())
         return out
 
     # -- one chat completion ------------------------------------------------------------------
@@ -379,13 +429,20 @@ class Server:
         # reasoned in its answers, and did 10 of 18 agent tasks where it did 15 with thinking on
         thinking = oai.thinking_of(model, self.thinking or self._seals_thinking(engine))
         kw = req.get("chat_template_kwargs") or {}
-        if isinstance(kw, dict) and isinstance(kw.get("enable_thinking"), bool):  # vLLM / SGLang style switch
+        has_enable = isinstance(kw, dict) and isinstance(kw.get("enable_thinking"), bool)
+        if has_enable:  # vLLM / SGLang style switch
             thinking = kw["enable_thinking"]
         effort = req.get("reasoning_effort")
         if effort is None and isinstance(req.get("reasoning"), dict):  # the Responses API's shape
             effort = req["reasoning"].get("effort")
-        if effort == "none":
-            thinking = False
+        if effort is None and isinstance(kw, dict) and isinstance(kw.get("reasoning_effort"), str):
+            effort = kw["reasoning_effort"]
+        effort = effort.strip().lower() if isinstance(effort, str) else None
+        if effort:
+            if effort in ("none", "off"):
+                thinking = False
+            elif not has_enable:
+                thinking = True
         svc = self.service(engine)
         tok = svc.tokenizer
         if self._continues_text(engine):
@@ -408,14 +465,42 @@ class Server:
         prefill = req.get("_prefill") if isinstance(req.get("_prefill"), str) else ""  # (an Anthropic prefill)
         if prefill:
             thinking = False
-        msgs = oai.convert_messages(req.get("messages") or [], raw=self._raw if fmt.replay_raw else None)
-        if getattr(fmt, "restores", False):
-            # (a template that writes a turn's calls itself: the turn's reasoning and text back from the reply)
-            for i, m in enumerate(msgs):
-                if m["role"] == "assistant" and m.get("tool_calls"):
+        req_msgs = req.get("messages") or []
+        base_msgs = oai.convert_messages(req_msgs)
+        base_turns = _turn_digests(base_msgs)
+        msgs = oai.convert_messages(req_msgs, raw=self._raw if fmt.replay_raw else None)
+        restores = getattr(fmt, "restores", False)
+        for i, m in enumerate(msgs):
+            if m["role"] != "assistant":
+                continue
+            if m.get("tool_calls"):
+                if restores:
+                    # (a template that writes a turn's calls itself: the turn's reasoning and text back from the reply)
                     was = self._raw.get(oai.id_key(m["tool_calls"][0].get("id")))
                     if was is not None:
                         msgs[i] = fmt.restore(m, was)
+                continue
+            if i < len(base_turns):
+                tk = "turn:" + _turn_key(base_turns[i], m.get("content") or "").hex()
+                with self._lock:
+                    was = self._raw.get(tk)
+                if was is not None:
+                    if restores:
+                        msgs[i] = fmt.restore(m, was)
+                    elif was.strip() == (m.get("content") or "").strip() and "<think>" not in was and not getattr(fmt, "opens_thinking", False):
+                        msgs[i] = {"role": "assistant", "content": was}
+                    else:
+                        r_was, _ = oai.split_reasoning(was, fmt, None)
+                        given_rc = m.get("reasoning_content")
+                        if not (isinstance(given_rc, str) and given_rc.strip() and given_rc.strip() != r_was):
+                            if fmt.replay_raw and "</think>" in was:
+                                msgs[i] = {"role": "assistant",
+                                           "reasoning_content": was.split("</think>")[0].rstrip("\n").split("<think>")[-1].lstrip("\n"),
+                                           "content": was.split("</think>")[-1].lstrip("\n")}
+                            elif fmt.replay_raw and not r_was:
+                                msgs[i] = {"role": "assistant", "content": was}
+                            elif r_was:
+                                msgs[i] = {**m, "reasoning_content": r_was}
         turns = notes = None
         if self.qwenputer:
             # the conversation before each message (Server._notes's keys, with a reply), and its notes so far
@@ -467,12 +552,17 @@ class Server:
             # 30,000 tokens cached, a 10 s wait a step)
             think_kw["preserve_thinking"] = True
         think_kw.update(_template_switches(req.get("chat_template_kwargs")))  # vLLM-style template switches
+        if not thinking and style == "effort":
+            # enable_thinking=False / response_format / prefill keep effort off even if kw carried reasoning_effort
+            think_kw["reasoning_effort"] = "none"
         if thinking and isinstance(effort, str) and effort and "reasoning_effort" not in think_kw:
             think_kw["reasoning_effort"] = effort
-        if isinstance(think_kw.get("reasoning_effort"), str):
-            # the template's own values (Qwen3.8 raises on any but xhigh, medium, low): the nearest one
+        if style != "none":
             allowed = formats.reasoning_efforts(formats.chat_template(tok))
-            if allowed:
+            if not thinking and allowed and ("none" in allowed or "off" in allowed):
+                think_kw["reasoning_effort"] = formats.effort_for(effort if effort in ("none", "off") else "none", allowed)
+            elif isinstance(think_kw.get("reasoning_effort"), str) and allowed:
+                # the template's own values (Qwen3.8 raises on any but xhigh, medium, low): the nearest one
                 think_kw["reasoning_effort"] = formats.effort_for(think_kw["reasoning_effort"], allowed)
         text = _render(tok, msgs, tpl_tools, add_generation_prompt=True, **think_kw)
         if style == "always" and not thinking:
@@ -532,15 +622,29 @@ class Server:
                 output_regex = out if tc == "auto" else None
         if sealed and regex is None and schema is None:  # (no tools: free text, without the tags)
             regex = oai.not_containing(*oai.THINK_TAGS)
-        cps = self._checkpoints(tok, msgs, tpl_tools, think_kw, text, prompt) if engine == "locals" and self._needs_checkpoints(engine) else []
+        cps = self._checkpoints(tok, msgs, tpl_tools, think_kw, text, prompt, style=style) if engine == "locals" and self._needs_checkpoints(engine) else []
         if self.qwenputer and not thinking:
             import copy
 
             fmt = copy.copy(fmt)
             fmt.opens_thinking = True  # (a reply may open with a think block: the calc exchanges the model ran first)
+        budget_raw = req.get("thinking_budget")
+        if budget_raw is None:
+            budget_raw = req.get("max_thinking_tokens")
+        if budget_raw is None and isinstance(req.get("reasoning"), dict):
+            budget_raw = req["reasoning"].get("max_tokens")
+        if budget_raw is None and isinstance(req.get("thinking"), dict):
+            budget_raw = req["thinking"].get("budget_tokens")
+        budget = _whole(budget_raw, "thinking_budget")
+        if budget is not None and budget <= 0:
+            raise ValueError("thinking_budget must be a positive whole number")
+        if budget is None:
+            budget = getattr(self, "thinking_budget", None)
         return {"engine": engine, "thinking": thinking, "svc": svc, "prompt": prompt, "checkpoints": cps, "text": text,
                 "tools": tools, "schema": schema, "regex": regex, "output_regex": output_regex, "max_tokens": max_tokens,
                 "model": model, "fmt": fmt, "sealed": sealed, "seps": seps, "turn": turns[-1] if turns else None,
+                "plain_turn": base_turns[-1] if base_turns else None,
+                "thinking_budget": budget if thinking or style == "effort" else None,
                 "tool_choice": req.get("tool_choice", "auto"), "stop": _stops(req), "temp": _temperature(req),
                 "sampling": _sampling(req), "ignore_eos": bool(req.get("ignore_eos")), "include_usage": _include_usage(req),
                 "internal": internal, "computer": computer}
@@ -832,7 +936,8 @@ class Server:
             return -1
         return sys_text.rfind("\n", 0, i) + 1 if i > 0 else 0
 
-    def _checkpoints(self, tok, msgs: List[dict], tools, think_kw: dict, text: str, prompt: List[int]) -> List[tuple]:
+    def _checkpoints(self, tok, msgs: List[dict], tools, think_kw: dict, text: str, prompt: List[int],
+                     style: Optional[str] = None) -> List[tuple]:
         """Where to snapshot the prompt's cache on the way (a recurrent GDN
         cache cannot be cut back afterwards, so only stored prefixes are reused):
 
@@ -902,7 +1007,10 @@ class Server:
             # thinking on, the reply has thoughts, which the template drops from an earlier turn: the stand-in reply
             # has some too (one without them keeps its empty think block, _stable_template, and the position fell
             # past the prompt's end: Claude Code, thinking on, read every earlier step of the conversation again)
-            thought = {"reasoning_content": "\x04R"} if think_kw.get("enable_thinking") else {}
+            has_thought = bool(think_kw.get("enable_thinking")) or (
+                (style or formats.thinking_style(tok)) == "effort" and think_kw.get("reasoning_effort") not in ("none", "off")
+            )
+            thought = {"reasoning_content": "\x04R"} if has_thought else {}
             a = _render(tok, msgs + [{"role": "assistant", "content": "\x01A", **thought}] + follow, tools, add_generation_prompt=False, **think_kw)
             b = _render(tok, msgs + [{"role": "assistant", "content": "\x02B", **thought}] + follow, tools, add_generation_prompt=False, **think_kw)
             n = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
@@ -962,7 +1070,7 @@ class Server:
         return list(best["ids"]) + list(hf.encode(text[len(best["text"]):], add_special_tokens=False))
 
     def _remember(self, engine: str, p: dict, job, calls: List[dict], prefix: str = "", raw: Optional[str] = None,
-                  exact: bool = True) -> None:
+                  exact: bool = True, turn_key: Optional[str] = None) -> None:
         raw = prefix + job.text if raw is None else raw
         exact = exact and raw == prefix + job.text
         ids = list(p["prompt"])
@@ -971,6 +1079,8 @@ class Server:
         with self._lock:
             for c in calls:
                 self._raw[oai.id_key(c["id"])] = raw
+            if not calls and turn_key is not None and raw:
+                self._raw[turn_key] = raw
             if len(self._raw) > 4096:
                 for k in list(self._raw)[:1024]:
                     del self._raw[k]
@@ -998,9 +1108,28 @@ class Server:
         t_first = getattr(job, "t_first", 0.0) or 0.0
         has_ttft = t_first > 0.0 and t_first >= job.t_submit
         ttft = (t_first - job.t_submit) if has_ttft else 0.0
-        dec_dt = max(1e-9, job.t_done - t_first) if (has_ttft and out_tokens > 1) else wall_dt
-        dec_tps = ((out_tokens - 1) / dec_dt) if (has_ttft and out_tokens > 1) else (out_tokens / wall_dt)
-        d["decode_s"] += dec_dt
+        dec_span = (job.t_done - t_first) if has_ttft else 0.0
+        if has_ttft and out_tokens > 1 and dec_span >= 1e-4:
+            dec_dt = dec_span
+            dec_toks = out_tokens - 1
+            dec_tps = dec_toks / dec_dt
+            d["decode_s"] += dec_dt
+            d["decode_tokens"] = d.get("decode_tokens", 0) + dec_toks
+        elif not has_ttft and out_tokens > 0:
+            dec_dt = wall_dt
+            dec_tps = out_tokens / dec_dt
+            if dec_dt >= 1e-4:
+                d["decode_s"] += dec_dt
+                d["decode_tokens"] = d.get("decode_tokens", 0) + out_tokens
+        elif out_tokens > 1:
+            # all tokens committed in the first-token step (forced span / draft): use wall time, avoid sub-ms spike
+            dec_dt = wall_dt
+            dec_tps = out_tokens / dec_dt
+            if dec_dt >= 1e-4:
+                d["decode_s"] += dec_dt
+                d["decode_tokens"] = d.get("decode_tokens", 0) + out_tokens
+        else:
+            dec_tps = (out_tokens / wall_dt) if out_tokens > 0 else 0.0
         d["tool_calls"] += calls
         usage = {"prompt_tokens": len(p["prompt"]), "completion_tokens": out_tokens, "total_tokens": len(p["prompt"]) + out_tokens,
                  "prompt_tokens_details": {"cached_tokens": job.cached},
@@ -1023,9 +1152,12 @@ class Server:
                  + (f"  drafts {drafted[0]}/{drafted[1]} in {drafted[2]} passes" if drafted else ""))
         return usage
 
-    def _guard(self, toks: List[int], text: str, fmt=None, tools: bool = True, state=None) -> Optional[str]:
-        """Why to stop a reply early: enough tool calls, a repeated call, or a
-        token loop (a small model can repeat forever; the grammar cannot see it).
+    def _guard(self, toks: List[int], text: str, fmt=None, tools: bool = True, state=None,
+               reasoning: str = "", in_thinking: bool = False,
+               thinking_budget: Optional[int] = None) -> Optional[str]:
+        """Why to stop a reply early: enough tool calls, a repeated call, a
+        thinking loop or budget, or a token loop (a small model can repeat
+        forever; the grammar cannot see it).
         A reply may also repeat on purpose: without tools ("write it ten times")
         and inside a call's arguments (a file of identical lines), so there it
         takes many more repeats to count as a loop, and then LOOP_GRACE tokens
@@ -1033,6 +1165,12 @@ class Server:
         limit, a repetition asked for ends. Cut at once, "the line 50 times" had
         13 lines, and a write call of 40 identical lines streamed arguments that
         never closed."""
+        if in_thinking:
+            if thinking_budget and thinking_budget > 0 and len(toks) >= thinking_budget:
+                return "thinking_budget"
+            if reasoning and _thinking_looping(reasoning, toks):
+                return "loop_in_thinking"
+            return None  # drafts in thoughts do not count as calls or trigger 24-tok / content grace early
         in_call = False
         if text:
             if fmt is None or fmt.name == "qwen_xml":
@@ -1136,8 +1274,9 @@ class Server:
                     text, calls = p["fmt"].cut_after(text, n), calls[:n]
                 if calls and self._repeats(calls, prev):
                     # steering writes text before the calls, which formats whose calls
-                    # are the whole reply (Llama's JSON, Mistral 7B's) cannot hold
-                    steerable = p["fmt"].name not in ("llama3_json", "mistral", "mistral_legacy")
+                    # are the whole reply (Llama's JSON, Mistral 7B's) or framed text
+                    # (Inkling's text_open) cannot hold
+                    steerable = p["fmt"].name not in ("llama3_json", "mistral", "mistral_legacy") and not getattr(p["fmt"], "text_open", "")
                     named = isinstance(req.get("tool_choice"), dict)
                     if p.get("output_regex") and attempt == 0:
                         # with a response format, the answer once a call's result is in is the output itself (steering
@@ -1180,7 +1319,8 @@ class Server:
             ends = cs.finish(calls) if cs is not None else [  # (the ids of calls sent while written become the calls')
                 {"index": i, "id": c["id"], "type": "function",
                  "function": {"name": c["function"]["name"], "arguments": c["function"]["arguments"]}} for i, c in enumerate(calls)]
-            self._remember(p["engine"], p, job, calls, prefix, raw=text, exact=stopped is None)
+            turn_key = ("turn:" + _turn_key(p["plain_turn"], content).hex()) if not calls and text and p.get("plain_turn") is not None else None
+            self._remember(p["engine"], p, job, calls, prefix, raw=text, exact=stopped is None, turn_key=turn_key)
             if self.qwenputer and reasoning and "<tool_response>" in reasoning and content.strip():
                 with self._lock:
                     dk = _digest(content)  # (not `key`: the request's, which `finally` takes out of _active)
@@ -1202,7 +1342,10 @@ class Server:
             # a reply cut by the loop guard inside a call (the call is dropped), or without tools (a JSON answer, text
             # that went on repeating past LOOP_GRACE), is cut short: "length" says so (with "stop" an agent took the
             # reply without its call as the end of its task, and a client the cut text as the whole answer)
-            cut = stopped == "loop_in_call" or (stopped == "loop" and not p["tools"])
+            mid_thinking = stopped != "stop" and oai.in_thinking(text, p.get("fmt"), _in_think(p))
+            cut = (stopped in ("loop_in_call", "loop_in_thinking", "thinking_budget")
+                   or (stopped == "loop" and (not p["tools"] or not calls))
+                   or mid_thinking)
             finish = "tool_calls" if calls else ("length" if job.finish in ("length", "exhausted") or cut else "stop")
             stop_seq = getattr(job, "stop_sequence", None) if finish == "stop" else None
             chunk({}, finish=finish, usage=None if p.get("include_usage") else usage, stop_seq=stop_seq)
@@ -1247,8 +1390,14 @@ class Server:
                 text = tok.decode(toks)
                 if stopped is None:
                     if not p.get("ignore_eos"):  # a benchmark's reply runs to its length, loops too
-                        seen = oai.split_reasoning(text, p.get("fmt"), _in_think(p))[1] if p["tools"] else ""  # drafts in thoughts are not calls
-                        stopped = self._guard(toks, seen, p.get("fmt"), bool(p["tools"]), state=job)
+                        in_t = _in_think(p)
+                        reasoning, seen = oai.split_reasoning(text, p.get("fmt"), in_t)  # drafts in thoughts are not calls
+                        stopped = self._guard(
+                            toks, seen if p["tools"] else "", p.get("fmt"), bool(p["tools"]),
+                            state=job, reasoning=reasoning,
+                            in_thinking=oai.in_thinking(text, p.get("fmt"), in_t),
+                            thinking_budget=p.get("thinking_budget"),
+                        )
                     cut = _stop_cut(text, stops)
                     if cut is not None:
                         stopped, text = "stop", text[:cut]
@@ -1340,32 +1489,52 @@ class Server:
         job.stream = rs
         return job, prefix + text, stopped
 
-    def _previous_calls(self, req: dict) -> dict:
-        """(name, arguments) of the tool calls in the last assistant turn -> the
-        text of their results."""
+    def _previous_calls(self, req: dict, min_repeats: Optional[int] = None) -> dict:
+        """(name, canonical_args) -> tool result text if at least ``min_repeats``
+        immediately preceding consecutive assistant turns all made identical tool
+        call(s) and received identical tool result(s), with no intervening user turn."""
+        need = getattr(self, "repeat_guard", 3) if min_repeats is None else min_repeats
+        if need <= 0:
+            return {}
         msgs = req.get("messages") or []
-        results = {}
-        out = {}
+        results: Dict[Optional[str], str] = {}
+        first = None
+        streak = 0
         for m in reversed(msgs):
-            if m.get("role") == "tool":
-                results[m.get("tool_call_id")] = oai.text_of(m.get("content"))
-            elif m.get("role") == "assistant":
-                for tc in m.get("tool_calls") or []:
-                    fn = tc.get("function") or {}
-                    key = (fn.get("name"), json.dumps(oai._args_dict(fn.get("arguments")), sort_keys=True))
-                    out[key] = results.get(tc.get("id"), "")
-                return out
-            elif m.get("role") == "user":
-                return out
-        return out
+            role = m.get("role")
+            if role == "tool":
+                results[m.get("tool_call_id")] = oai.text_of(m.get("content")).strip()
+            elif role == "assistant":
+                tcs = m.get("tool_calls") or []
+                if not tcs:
+                    break
+                turn = tuple(sorted(
+                    ((fn.get("name"), json.dumps(oai._args_dict(fn.get("arguments")), sort_keys=True)),
+                     results.get(tc.get("id"), ""))
+                    for tc in tcs
+                    for fn in [tc.get("function") or {}]
+                ))
+                results.clear()
+                if first is None:
+                    first, streak = turn, 1
+                elif turn == first:
+                    streak += 1
+                else:
+                    break
+                if streak >= need:
+                    return {k: res for k, res in first}
+            else:
+                break
+        return {}
 
     @staticmethod
     def _steer_text(calls: List[dict], prev: dict) -> str:
         for c in calls:
-            key = (c["function"]["name"], json.dumps(json.loads(c["function"]["arguments"]), sort_keys=True))
+            fn = c["function"]
+            key = (fn["name"], json.dumps(oai._args_dict(fn.get("arguments")), sort_keys=True))
             if key in prev:
                 res = " ".join(prev[key].split())[:160]
-                return (f"The {c['function']['name']} call above was already made and returned: {res!r}. "
+                return (f"The {fn['name']} call above was already made and returned: {res!r}. "
                         "Repeating it would give the same result, so I will do something different now:\n\n")
         return ""
 
@@ -1393,7 +1562,9 @@ class Server:
                 "above. Please tell me how to proceed (for example, which command or file to use).")
 
     def _repeats(self, calls: List[dict], prev: dict) -> bool:
-        return any((c["function"]["name"], json.dumps(json.loads(c["function"]["arguments"]), sort_keys=True)) in prev for c in calls)
+        return bool(prev) and any(
+            (c["function"]["name"], json.dumps(oai._args_dict(c["function"].get("arguments")), sort_keys=True)) in prev
+            for c in calls)
 
     def complete(self, req: dict, p: Optional[dict] = None) -> dict:
         return self._run(req, p=p)
@@ -1471,13 +1642,21 @@ def _cwd_hint(msgs: List[dict]) -> None:
 # --- HTTP -----------------------------------------------------------------------------------
 
 STATUS_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>locals serve</title>
-<style>body{font:14px -apple-system,Helvetica,sans-serif;margin:2em;color:#222}table{border-collapse:collapse}
+<style>body{font:14px -apple-system,Helvetica,sans-serif;margin:2em;color:#222}table{border-collapse:collapse;margin:8px 0}
 td,th{padding:4px 12px;border-bottom:1px solid #ddd;text-align:right}th:first-child,td:first-child{text-align:left}
-code{background:#f3f3f3;padding:1px 4px}</style></head><body><h2>locals serve</h2><div id=s>loading…</div>
-<script>async function r(){const s=await (await fetch('/stats')).json();let h='<p>model <code>'+s.model+'</code> · uptime '+Math.round(s.uptime_s)+' s · requests '+s.requests+' · active rows '+s.active.length+'</p>';
-h+='<table><tr><th>engine</th><th>loaded</th><th>requests</th><th>prompt tok</th><th>cached</th><th>output tok</th><th>forced</th><th>passes</th><th>tool calls</th><th>tok/s (decode)</th></tr>';
-for(const [e,d] of Object.entries(s.engines)){h+='<tr><td>'+e+'</td><td>'+(d.loaded?'yes':'no')+'</td><td>'+d.requests+'</td><td>'+d.prompt_tokens+'</td><td>'+(d.prompt_tokens?Math.round(100*d.cached_tokens/d.prompt_tokens)+'%':'-')+'</td><td>'+d.completion_tokens+'</td><td>'+d.forced_tokens+'</td><td>'+d.passes+'</td><td>'+d.tool_calls+'</td><td>'+(d.decode_s?(d.completion_tokens/d.decode_s).toFixed(0):'-')+'</td></tr>'}
-h+='</table>';if(s.active.length){h+='<h3>active</h3><table><tr><th>engine</th><th>prompt</th><th>tokens</th><th>seconds</th></tr>';for(const a of s.active){h+='<tr><td>'+a.engine+'</td><td>'+a.prompt_tokens+'</td><td>'+a.tokens+'</td><td>'+Math.round(Date.now()/1000-a.started)+'</td></tr>'}h+='</table>'}
+code{background:#f3f3f3;padding:1px 4px}.muted{color:#666;font-size:13px}</style></head><body><h2>locals serve</h2><div id=s>loading…</div>
+<script>function E(x){return String(x==null?'':x).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+function G(mb){return mb!=null?(mb>=1000?(mb/1000).toFixed(1)+' GB':Math.round(mb)+' MB'):'-'}
+async function r(){const s=await (await fetch('/stats')).json();const m=s.memory||{};const d0=s.defaults||{};
+let h='<p>model <code>'+E(s.model)+'</code> · uptime '+Math.round(s.uptime_s)+' s · requests '+s.requests+' · errors '+(s.errors||0)+' · active '+s.active.length+' · queue '+(s.queue_depth||0)+'</p>';
+h+='<p class=muted>GPU active '+G(m.gpu_active_mb)+' · peak '+G(m.gpu_peak_mb)+' · cache '+G(m.gpu_cache_mb)+' · wired limit '+G(m.gpu_wired_limit_mb)+' · OS free '+G(m.os_free_mb)+' / avail '+G(m.os_available_mb)+' / '+G(m.os_total_mb)+' · RSS '+G(m.rss_mb)+'</p>';
+h+='<p class=muted>thinking '+E(s.thinking_style||'none')+' (default '+(s.thinking_default?'on':'off')+') · format <code>'+E(s.tool_call_format||'-')+'</code> · temp '+E(d0.temp)+' · max_tokens '+E(d0.max_tokens)+' · max_context '+E(d0.max_context)+'</p>';
+h+='<table><tr><th>engine</th><th>loaded</th><th>requests</th><th>prompt tok</th><th>cached</th><th>output tok</th><th>forced</th><th>passes</th><th>tool calls</th><th>queue</th><th>cache</th><th>tok/s (decode)</th></tr>';
+for(const [e,d] of Object.entries(s.engines)){const dtps=d.decode_tok_s!=null&&d.decode_tok_s>0?d.decode_tok_s.toFixed(0):(d.decode_s?((d.decode_tokens!=null?d.decode_tokens:d.completion_tokens)/d.decode_s).toFixed(0):'-');
+const pc=d.prompt_cache_mb!=null?(G(d.prompt_cache_mb)+(d.prompt_cache_max_mb?'/'+G(d.prompt_cache_max_mb):'')+' ('+(d.prompt_cache_entries||0)+' entries, trims '+(d.cache_trims||0)+', def '+(d.deferred||0)+')'):'-';
+const q=(d.queued||0)+(d.waiting_admission||0);
+h+='<tr><td>'+E(e)+'</td><td>'+(d.loaded?'yes':'no')+'</td><td>'+d.requests+'</td><td>'+d.prompt_tokens+'</td><td>'+(d.prompt_tokens?Math.round(100*d.cached_tokens/d.prompt_tokens)+'%':'-')+'</td><td>'+d.completion_tokens+'</td><td>'+d.forced_tokens+'</td><td>'+d.passes+'</td><td>'+d.tool_calls+'</td><td>'+q+'</td><td>'+pc+'</td><td>'+dtps+'</td></tr>'}
+h+='</table>';if(s.active.length){h+='<h3>active</h3><table><tr><th>engine</th><th>prompt</th><th>tokens</th><th>seconds</th></tr>';for(const a of s.active){h+='<tr><td>'+E(a.engine)+'</td><td>'+a.prompt_tokens+'</td><td>'+a.tokens+'</td><td>'+Math.round(Date.now()/1000-a.started)+'</td></tr>'}h+='</table>'}
 document.getElementById('s').innerHTML=h}r();setInterval(r,1000)</script></body></html>"""
 
 
@@ -2390,6 +2569,104 @@ def _line_looping(text: str, window: int = 30, distinct: int = 6, min_len: int =
     repeat check cannot see because the order of the lines changes."""
     lines = [ln.strip() for ln in text.splitlines() if len(ln.strip()) >= min_len]
     return len(lines) >= window and len(set(lines[-window:])) <= distinct
+
+
+_CLAUSE_SPLIT = re.compile(r"(?:\n+|(?<=[.!?])\s+)")
+_WORD_RE = re.compile(r"\w+(?:'\w+)?")
+
+
+def _thinking_looping(reasoning: str, toks: List[int]) -> bool:
+    """True when active thinking inside a think block (<|content_thinking|>, <think>,
+    <|channel>thought) is stuck in repetition, prose clause cycling, or 4-gram
+    paraphrase oscillation; spares legitimate recaps, numbered lists, and 2x comparisons."""
+    from collections import Counter
+
+    if _looping(toks, reps=3, max_period=512, min_span=48, short_span=128):
+        return True
+    if len(reasoning) < 600:
+        return False
+    tail = reasoning[-16000:]
+    parts = _CLAUSE_SPLIT.split(tail)
+    if parts and not tail.endswith(("\n", ".", "!", "?")):
+        parts = parts[:-1]
+    clauses = [" ".join(ws) for cl in parts if len(ws := _WORD_RE.findall(cl.lower())) >= 3 and len(" ".join(ws)) >= 12]
+    if len(clauses) >= 30 and len(set(clauses[-30:])) <= 6:
+        return True
+    words = _WORD_RE.findall(tail.lower())
+    if len(words) >= 600:
+        win = 240
+        curr, hist = words[-win:], words[-min(len(words), 2000):-win]
+        hc = Counter(tuple(hist[i:i + 4]) for i in range(len(hist) - 3))
+        cg = [tuple(curr[i:i + 4]) for i in range(len(curr) - 3)]
+        cc = Counter(cg)
+        nov = sum(1 for g in cg if g not in hc) / len(cg)
+        rep3 = sum(1 for g in cg if hc[g] + cc[g] >= 3) / len(cg)
+        uniq = len(cc) / len(cg)
+        if (rep3 >= 0.70 and nov <= 0.25) or uniq <= 0.25:
+            return True
+    return False
+
+
+def _os_memory_info() -> dict:
+    """OS free/available/total/wired RAM in MB. Uses ``locals.os_mem`` if present,
+    else macOS ``host_statistics64`` and ``hw.memsize``."""
+    info: Dict[str, float] = {}
+    try:
+        from . import os_mem  # type: ignore[attr-defined]  # optional post-merge helper
+
+        for fn in ("snapshot", "stats", "memory_info", "mem_info"):
+            probe = getattr(os_mem, fn, None)
+            if callable(probe):
+                res = probe()
+                if isinstance(res, dict):
+                    info.update(res)
+                    break
+        for attr, key in (("free_bytes", "os_free_mb"), ("available_bytes", "os_available_mb"),
+                          ("total_bytes", "os_total_mb"), ("wired_bytes", "os_wired_mb")):
+            if key not in info:
+                src = getattr(os_mem, attr, None)
+                val = src() if callable(src) else src
+                if isinstance(val, (int, float)) and val >= 0:
+                    info[key] = round(val / 1e6, 1)
+    except ImportError:
+        pass
+    except Exception:  # noqa: BLE001
+        pass
+    if "os_free_mb" not in info or "os_total_mb" not in info:
+        try:
+            import ctypes
+
+            class _VMStats64(ctypes.Structure):
+                _fields_ = [
+                    ("free_count", ctypes.c_uint32), ("active_count", ctypes.c_uint32),
+                    ("inactive_count", ctypes.c_uint32), ("wire_count", ctypes.c_uint32),
+                    ("zero_fill_count", ctypes.c_uint64), ("reactivations", ctypes.c_uint64),
+                    ("pageins", ctypes.c_uint64), ("pageouts", ctypes.c_uint64),
+                    ("faults", ctypes.c_uint64), ("cow_faults", ctypes.c_uint64),
+                    ("lookups", ctypes.c_uint64), ("hits", ctypes.c_uint64),
+                    ("purges", ctypes.c_uint64), ("purgeable_count", ctypes.c_uint32),
+                    ("speculative_count", ctypes.c_uint32), ("decompressions", ctypes.c_uint64),
+                    ("compressions", ctypes.c_uint64), ("swapins", ctypes.c_uint64),
+                    ("swapouts", ctypes.c_uint64), ("compressor_page_count", ctypes.c_uint32),
+                    ("throttled_count", ctypes.c_uint32), ("external_page_count", ctypes.c_uint32),
+                    ("internal_page_count", ctypes.c_uint32), ("total_uncompressed_pages_in_compressor", ctypes.c_uint64),
+                ]
+
+            libc = ctypes.CDLL(None)
+            st = _VMStats64()
+            cnt = ctypes.c_uint32(ctypes.sizeof(st) // 4)
+            if libc.host_statistics64(libc.mach_host_self(), 4, ctypes.byref(st), ctypes.byref(cnt)) == 0:
+                ps = os.sysconf("SC_PAGE_SIZE")
+                info.setdefault("os_free_mb", round(st.free_count * ps / 1e6, 1))
+                info.setdefault("os_available_mb", round((st.free_count + st.inactive_count + st.purgeable_count) * ps / 1e6, 1))
+                info.setdefault("os_wired_mb", round(st.wire_count * ps / 1e6, 1))
+            total = ctypes.c_uint64()
+            sz = ctypes.c_size_t(ctypes.sizeof(total))
+            if libc.sysctlbyname(b"hw.memsize", ctypes.byref(total), ctypes.byref(sz), None, 0) == 0 and total.value > 0:
+                info.setdefault("os_total_mb", round(total.value / 1e6, 1))
+        except Exception:  # noqa: BLE001
+            pass
+    return info
 
 
 # Qwen3.5's template writes an assistant turn's think block only while the turn is the current one: once the
