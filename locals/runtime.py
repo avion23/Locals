@@ -274,7 +274,9 @@ class Runtime:
                 from .kernels import tune_model
 
                 tune_model(model, mode=tune or os.environ.get("LOCALS_TUNE", "auto"), log=log)
-        mx.set_wired_limit(mx.device_info()["max_recommended_working_set_size"])
+        from .os_mem import set_clamped_wired_limit
+
+        set_clamped_wired_limit()
         hf = tokenizer._tokenizer
         body = getattr(text_model(model), "model", None)
         if getattr(body, "embed_tokens", None) is None:

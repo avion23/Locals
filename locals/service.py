@@ -371,6 +371,10 @@ class BatchService:
             self._thread.join(timeout=30)
             if self._compile_thread is not None:
                 self._compile_thread.join(timeout=5)
+            eng = getattr(self, "_eng", None)
+            disk = getattr(eng, "disk", None) if eng is not None else None
+            if disk is not None and hasattr(disk, "close"):
+                disk.close(timeout=5.0)
         finally:
             _SERVICES.discard(self)
 
@@ -552,11 +556,49 @@ class BatchService:
         # Qwenputer: a reply at a calc call stays in the batch, reading nothing, while its run is made (hybrid_batch's
         # parked rows); else (LOCALS_QWENPUTER_PARK=0, or layers that cannot be held) it leaves and comes back
         eng.parks = bool(calc) and os.environ.get("LOCALS_QWENPUTER_PARK", "1") != "0" and eng.can_park()
-        try:
-            disk_gb = float(os.environ.get("LOCALS_DISK_CACHE_GB") or 4)
-        except ValueError:
-            print(f"locals: LOCALS_DISK_CACHE_GB={os.environ['LOCALS_DISK_CACHE_GB']!r} is not a number; 4 GB", file=sys.stderr)
-            disk_gb = 4.0
+        from .os_mem import read_mem_snapshot, set_clamped_wired_limit
+
+        gpu_limit = int(mx.device_info()["max_recommended_working_set_size"])
+        snap = read_mem_snapshot(gpu_limit, mlx_self_bytes=mx.get_active_memory() + mx.get_cache_memory())
+        set_clamped_wired_limit(gpu_limit)
+        limit = snap.effective_limit_bytes
+        pool, margin = memory_plan(limit, self.weights_bytes)
+        global _POOL_PLANNED
+        _POOL_PLANNED = True
+        mx.set_cache_limit(pool)
+        eng._gpu_memory_limit = max(0, gpu_limit - margin)
+        eng._base_memory_limit = max(0, limit - margin)
+        eng._memory_margin = margin
+        eng.memory_limit = eng._base_memory_limit
+        env_disk = os.environ.get("LOCALS_DISK_CACHE_GB")
+        if env_disk:
+            try:
+                disk_gb = float(env_disk)
+            except ValueError:
+                print(f"locals: LOCALS_DISK_CACHE_GB={env_disk!r} is not a number; 16 GB", file=sys.stderr)
+                disk_gb = 16.0
+        else:
+            import shutil
+            from pathlib import Path
+
+            root_probe = Path(os.environ.get("LOCALS_DISK_CACHE_DIR") or Path.home() / ".cache" / "locals" / "prompts")
+            probe = root_probe
+            while not probe.exists() and probe != probe.parent:
+                probe = probe.parent
+            try:
+                disk_free = shutil.disk_usage(probe).free
+            except OSError:
+                disk_free = 100 << 30
+            a = getattr(eng.lm, "args", None)
+            a = getattr(a, "text_config", None) or a
+            max_pos = (
+                a.get("max_position_embeddings") if isinstance(a, dict) else getattr(a, "max_position_embeddings", None)
+            ) or 147456
+            fit = self.context_fit() or max_pos
+            ctx_est = min(int(max_pos), max(int(fit), 32768), 147456)
+            s_max = ctx_est * eng._kv_bytes_per_token() + eng._row_state()
+            target_disk = min(max(16 << 30, 4 * s_max), max(1 << 30, disk_free // 10), 20 << 30)
+            disk_gb = target_disk / (1 << 30)
         if os.environ.get("LOCALS_DISK_CACHE", "1") != "0" and disk_gb > 0:  # system prompts kept across restarts (0 GB: off)
             from pathlib import Path
 
@@ -583,23 +625,17 @@ class BatchService:
                 eng.disk = None
         eng.top_p, eng.top_k = self.top_p, self.top_k
         self._eng = eng
-        limit = int(mx.device_info()["max_recommended_working_set_size"])
-        pool, margin = memory_plan(limit, self.weights_bytes)
-        global _POOL_PLANNED
-        _POOL_PLANNED = True
-        mx.set_cache_limit(pool)
-        eng.memory_limit = limit - margin
-        if self.cache_bytes is None:  # what is left after the weights and 5 GB for running rows and prefill,
-            free = limit - mx.get_active_memory() - (5 << 30)  # and at least one conversation as long as fits
-            # (its follow-up question then continues from it: 1.5 s instead of 137 s at 60k tokens). The memory
-            # guard empties the prompt cache for running rows as they need it.
-            longest = (self.context_fit() or 0) * eng._kv_bytes_per_token()
-            self.cache_bytes = int(min(max(free, longest, 1.5 * (1 << 30)), 16 << 30))
-            # A model may ask for less where its weights leave no such room (Inkling 2's build on a 24 GB Mac: with
-            # the 2.4 GB above, a 7k-token conversation's states filled the cache, 6% of the Mac's memory was free
-            # and 3 GB of it in swap; with 1.25 GB, the request's prefix and its last reply are kept).
+        if self.cache_bytes is None:  # what is left after the weights and active working reserve
+            headroom = max(0, limit - mx.get_active_memory())
+            work_reserve = max(3 << 30, min(5 << 30, headroom // 2))
             own = getattr(eng.lm, "prompt_cache_bytes", None)
-            if own and free <= 0:
+            floor = min(int(own) if own else int(1.5 * (1 << 30)), max(256 << 20, headroom // 4))
+            cap = min(16 << 30, int(headroom * 0.65))
+            if cap < floor:
+                self.cache_bytes = int(floor)
+            else:
+                self.cache_bytes = int(max(floor, min(max(0, headroom - work_reserve), cap)))
+            if own and headroom <= (5 << 30):
                 self.cache_bytes = min(self.cache_bytes, int(own))
         codec_env = os.environ.get("LOCALS_STATE_CODEC_RAM")
         compress_ram = (codec_env != "0") if codec_env is not None else ((limit - self.weights_bytes) < (12 << 30))
@@ -1038,7 +1074,9 @@ class BatchService:
 
         register()  # architectures this mlx-lm lacks (Flint)
         model, tok = load(self.model_id)
-        mx.set_wired_limit(mx.device_info()["max_recommended_working_set_size"])
+        from .os_mem import set_clamped_wired_limit
+
+        set_clamped_wired_limit()
         self.tokenizer = tok
         lm = getattr(model, "language_model", model)
         n_vocab = lm.model.embed_tokens.weight.shape[0]
