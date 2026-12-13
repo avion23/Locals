@@ -527,3 +527,60 @@ def test_service_finish_preserves_t_decode_done_and_retire_stamps_before_lru(mon
     eng.serve(lambda _b: reqs.pop(0) if reqs else [], lru=FakeLRU(), on_done=lambda r: stamps.setdefault("on_done", time.perf_counter()))
     assert 0.0 < req.t_decode_done < stamps["lru_after_sleep"]
     assert stamps["lru_after_sleep"] - req.t_decode_done >= 0.015
+
+
+def test_solo_verify_one_shot_exactness_and_async_dkeys():
+    from types import SimpleNamespace
+
+    from locals.hybrid_batch import HybridBatchEngine
+    from locals.split_kv import FrozenPrefix, SplitKVCache
+
+    eng = HybridBatchEngine.__new__(HybridBatchEngine)
+    eng.top_p = 0.0
+    eng.top_k = 0
+
+    # 1. p_d == 1.0 deterministic acceptance (residual row is all -inf after masking draft[j])
+    draft = [2, 4, 1]
+    logits_det = mx.full((4, 6), NEG_INF, dtype=mx.float32)
+    for j, d in enumerate(draft):
+        logits_det[j, d] = 10.0
+    logits_det[3, 5] = 10.0
+    for s in range(10):
+        r = SimpleNamespace(seed=s, draws=0, top_p=0.0, top_k=0)
+        picked = eng._solo_verify(logits_det, draft, temp=1.0, r=r)
+        assert picked == [2, 4, 1, 5]
+        assert r.draws == 1
+
+    # 2. Rejected draft token d is never re-drawn from residual distribution
+    logits_rej = mx.array([[-8.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 10.0]], dtype=mx.float32)
+    rejects = 0
+    for s in range(100):
+        r = SimpleNamespace(seed=s, draws=0, top_p=0.0, top_k=0)
+        picked = eng._solo_verify(logits_rej, [0], temp=1.0, r=r)
+        if len(picked) == 1:
+            rejects += 1
+            assert picked[0] in (1, 2, 3)
+        else:
+            assert picked[0] == 0 and len(picked) == 2
+    assert rejects >= 90
+
+    # 3. Deterministic seeded replay produces identical tokens across repeated runs
+    logits_rand = mx.random.normal((4, 8), key=mx.random.key(77))
+    r_a = SimpleNamespace(seed=42, draws=7, top_p=0.95, top_k=4)
+    r_b = SimpleNamespace(seed=42, draws=7, top_p=0.95, top_k=4)
+    out_a = eng._solo_verify(logits_rand, [1, 3, 5], temp=0.8, r=r_a)
+    out_b = eng._solo_verify(logits_rand, [1, 3, 5], temp=0.8, r=r_b)
+    assert out_a == out_b
+    assert r_a.draws == 8 and r_b.draws == 8
+
+    # 4. _async_eval_draft_keys handles SplitKVCache (_tail_k) and KVCache (keys) safely
+    eng.lm = SimpleNamespace(mtp=SimpleNamespace(cache_entries=2))
+    main_kv = KVCache()
+    skv = SplitKVCache(FrozenPrefix(mx.zeros((1, 1, 2, 4)), mx.zeros((1, 1, 2, 4)), 2))
+    skv._tail_k = mx.ones((1, 1, 2, 4)) + mx.ones((1, 1, 2, 4))
+    tail_kv = KVCache()
+    tail_kv.keys = mx.ones((1, 1, 2, 4)) * 3.0
+    eng._async_eval_draft_keys([main_kv, skv, tail_kv])
+    mx.synchronize()
+    assert float(skv._tail_k[0, 0, 0, 0].item()) == 2.0
+    assert float(tail_kv.keys[0, 0, 0, 0].item()) == 3.0
