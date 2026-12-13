@@ -45,19 +45,24 @@ def _mean_gain(vals: Tuple[float, ...]) -> float:
     return (sum(vals) / len(vals)) if len(vals) >= 2 else 1.0
 
 
-def _on_prompt(state: SpecState, ev: PromptSeeded, subset: Optional[VocabSubsetSpec]) -> Tuple[SpecState, SpecEffect]:
+def _on_prompt(
+    state: SpecState,
+    ev: PromptSeeded,
+    subset: Optional[VocabSubsetSpec],
+    *,
+    next_phase: SpecPhase,
+) -> Tuple[SpecState, SpecEffect]:
     win = subset.history_window if subset is not None else 64
     tail = ev.tail_tokens[-win:] if len(ev.tail_tokens) > win else ev.tail_tokens
     cd = _advance_cooldown(0, tail, subset)
-    next_phase = SpecPhase.ACTIVE if state.phase == SpecPhase.IDLE else state.phase
     return replace(state, phase=next_phase, outside_cooldown=cd, out_cursor=0), SpecEffect()
 
 
-def _on_round(
+def _advance_round_cursor(
     state: SpecState,
     ev: RoundRequested,
     subset: Optional[VocabSubsetSpec],
-) -> Tuple[SpecState, SpecEffect]:
+) -> Tuple[int, int]:
     n_out = len(ev.out_tokens)
     prior_end = max(0, n_out - 1)
     if prior_end < state.out_cursor:
@@ -69,14 +74,18 @@ def _on_round(
         cd = state.outside_cooldown
     if n_out > state.out_cursor:
         cd = _advance_cooldown(cd, (ev.anchor,), subset)
-    cursor = max(state.out_cursor, n_out)
+    return cd, max(state.out_cursor, n_out)
 
-    phase = state.phase
-    if phase == SpecPhase.IDLE:
-        phase = SpecPhase.ACTIVE
-    if phase == SpecPhase.PAUSED and n_out >= state.pause_until:
-        phase = SpecPhase.ACTIVE
 
+def _on_round(
+    state: SpecState,
+    ev: RoundRequested,
+    subset: Optional[VocabSubsetSpec],
+    *,
+    phase: SpecPhase,
+) -> Tuple[SpecState, SpecEffect]:
+    cd, cursor = _advance_round_cursor(state, ev, subset)
+    n_out = len(ev.out_tokens)
     can_try = (
         ev.has_model_drafter
         and n_out > 0
@@ -95,6 +104,16 @@ def _on_round(
     unroll = phase == SpecPhase.BURST_UNROLL
     plan = DraftPlan(try_model=True, prefer_model=prefer_model, use_subset=use_subset, unroll=unroll)
     return replace(state, phase=phase, outside_cooldown=cd, out_cursor=cursor, round_seq=seq), SpecEffect(plan=plan)
+
+
+def _on_round_paused(
+    state: SpecState,
+    ev: RoundRequested,
+    subset: Optional[VocabSubsetSpec],
+) -> Tuple[SpecState, SpecEffect]:
+    if len(ev.out_tokens) >= state.pause_until:
+        return _on_round(state, ev, subset, phase=SpecPhase.ACTIVE)
+    return _on_round(state, ev, subset, phase=SpecPhase.PAUSED)
 
 
 def _on_model_record(
@@ -154,7 +173,7 @@ def _on_lookup_record(
     ev: LookupRecord,
     costs: StepCosts,
 ) -> Tuple[SpecState, SpecEffect]:
-    gain = float(ev.kept) - costs.verify_overhead - costs.verify_row * ev.verified
+    gain = costs.round_gain(steps_run=0, verified=ev.verified, kept=ev.kept)
     src_l = (*state.src_lookup_gains[-5:], gain)
     return replace(state, src_lookup_gains=src_l), SpecEffect(recorded_gain=gain)
 
@@ -167,30 +186,29 @@ def step(
 ) -> Tuple[SpecState, SpecEffect]:
     """Exhaustive deterministic transition table over ``(SpecPhase, SpecEvent)``."""
     match (state.phase, event):
-        case (
-            SpecPhase.IDLE | SpecPhase.ACTIVE | SpecPhase.BURST_UNROLL | SpecPhase.PAUSED,
-            ResetSpec(mode=m),
-        ):
+        case (SpecPhase.IDLE | SpecPhase.ACTIVE | SpecPhase.BURST_UNROLL | SpecPhase.PAUSED, ResetSpec(mode=m)):
             return SpecState(phase=SpecPhase.IDLE, mode=m), SpecEffect()
-        case (
-            SpecPhase.IDLE | SpecPhase.ACTIVE | SpecPhase.BURST_UNROLL | SpecPhase.PAUSED,
-            PromptSeeded() as ev,
-        ):
-            return _on_prompt(state, ev, subset)
-        case (
-            SpecPhase.IDLE | SpecPhase.ACTIVE | SpecPhase.BURST_UNROLL | SpecPhase.PAUSED,
-            RoundRequested() as ev,
-        ):
-            return _on_round(state, ev, subset)
-        case (
-            SpecPhase.IDLE | SpecPhase.ACTIVE | SpecPhase.BURST_UNROLL | SpecPhase.PAUSED,
-            ModelRecord() as ev,
-        ):
+
+        case (SpecPhase.IDLE, PromptSeeded() as ev):
+            return _on_prompt(state, ev, subset, next_phase=SpecPhase.ACTIVE)
+        case (SpecPhase.ACTIVE | SpecPhase.BURST_UNROLL | SpecPhase.PAUSED, PromptSeeded() as ev):
+            return _on_prompt(state, ev, subset, next_phase=state.phase)
+
+        case (SpecPhase.IDLE, RoundRequested() as ev):
+            return _on_round(state, ev, subset, phase=SpecPhase.ACTIVE)
+        case (SpecPhase.ACTIVE | SpecPhase.BURST_UNROLL, RoundRequested() as ev):
+            return _on_round(state, ev, subset, phase=state.phase)
+        case (SpecPhase.PAUSED, RoundRequested() as ev):
+            return _on_round_paused(state, ev, subset)
+
+        case (SpecPhase.IDLE | SpecPhase.PAUSED, ModelRecord()):
+            return state, SpecEffect()
+        case (SpecPhase.ACTIVE | SpecPhase.BURST_UNROLL, ModelRecord() as ev):
             return _on_model_record(state, ev, costs)
-        case (
-            SpecPhase.IDLE | SpecPhase.ACTIVE | SpecPhase.BURST_UNROLL | SpecPhase.PAUSED,
-            LookupRecord() as ev,
-        ):
+
+        case (SpecPhase.IDLE, LookupRecord()):
+            return state, SpecEffect()
+        case (SpecPhase.ACTIVE | SpecPhase.BURST_UNROLL | SpecPhase.PAUSED, LookupRecord() as ev):
             return _on_lookup_record(state, ev, costs)
     raise AssertionError(f"unreachable (phase={state.phase!r}, event={event!r})")
 

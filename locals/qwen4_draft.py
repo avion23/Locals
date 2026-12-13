@@ -67,7 +67,8 @@ def write(text_model, draft, prompt: Sequence[int], max_tokens: int = 256, draft
             ).plan
             ids = []
             steps_run, p0 = 0, 0.0
-            if n:
+            try_model = True if plan is None else plan.try_model
+            if n and try_model:
                 use_sub = True if plan is None else plan.use_subset
                 unr = (floor <= 0.0) or (plan is not None and plan.unroll)
                 toks, probs = draft.draft(
@@ -77,6 +78,8 @@ def write(text_model, draft, prompt: Sequence[int], max_tokens: int = 256, draft
                 p0 = probs[0] if probs else 0.0
                 ids = [t for t, p in zip(toks, probs) if p > floor or floor <= 0.0]
                 n = len(ids)
+            else:
+                n = 0
             hidden = body(mx.array([[token] + ids]), cache)
             own = [int(x) for x in mx.argmax(head(hidden), axis=-1)[0].tolist()]
             a = 0
