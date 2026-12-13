@@ -70,10 +70,12 @@ _SOURCE = r"""
         if (tid == 0) {
             //BA// const float bb = float(ba[(b * S + t) * (2 * Hv) + hv]), aa = float(ba[(b * S + t) * (2 * Hv) + Hv + hv]);
             //NOBA// const float bb = float(pr[C + Hv * Dv + hv]), aa = float(pr[C + Hv * Dv + Hv + hv]);
-            const float beta = float(static_cast<T>(1.0f / (1.0f + metal::exp(-bb))));
-            const float x = float(static_cast<T>(aa + float(dt_bias[hv])));
-            const float sp = float(static_cast<T>(x > 20.0f ? x : metal::log(1.0f + metal::exp(x))));
-            gate_s[0] = metal::exp(-metal::exp(float(A_log[hv])) * sp);
+            const float beta = float(static_cast<T>(1.0f / (1.0f + metal::precise::exp(-bb))));
+            const float x_raw = aa + float(dt_bias[hv]);
+            const float x = DT_F32 ? x_raw : float(static_cast<T>(x_raw));
+            const float sp_f = x > 20.0f ? x : (x < -16.0f ? metal::precise::exp(x) : metal::log(1.0f + metal::precise::exp(x)));
+            const float sp = DT_F32 ? sp_f : float(static_cast<T>(sp_f));
+            gate_s[0] = (sp == 0.0f) ? 1.0f : metal::precise::exp(-metal::precise::exp(float(A_log[hv])) * sp);
             gate_s[1] = beta;
         }
         for (uint i = tid; i < 2 * Dk + Dv; i += NSG * 32) {
@@ -91,7 +93,7 @@ _SOURCE = r"""
                 acc += float(conv_w[ch * KC + j]) * xin;
             }
             const float cv = float(static_cast<T>(acc));
-            const float sv = float(static_cast<T>(cv / (1.0f + metal::exp(-cv))));
+            const float sv = float(static_cast<T>(cv < -88.0f ? 0.0f : cv / (1.0f + metal::precise::exp(-cv))));
             switch (seg) {
                 case 0: q_s[i] = sv; break;
                 case 1: k_s[i - Dk] = sv; break;
@@ -113,8 +115,8 @@ _SOURCE = r"""
             threadgroup float* src = sgi == 0 ? q_s : k_s;
             const float4 v4 = *((const threadgroup packed_float4*)(src + lane * 4));
             const float ss = simd_sum(dot(v4, v4));
-            const float r = metal::rsqrt((ss + 1e-6f) / float(Dk));  // reference l2norm eps on sum(x^2)
-            const float sc_t = static_cast<float>(static_cast<T>(sgi == 0 ? (1.0f / float(Dk)) : metal::rsqrt(float(Dk))));
+            const float r = metal::precise::rsqrt((ss + 1e-6f) / float(Dk));  // reference l2norm eps on sum(x^2)
+            const float sc_t = static_cast<float>(static_cast<T>(sgi == 0 ? (1.0f / float(Dk)) : metal::precise::rsqrt(float(Dk))));
             const float4 nv = float4(float(static_cast<T>(v4.x * r)), float(static_cast<T>(v4.y * r)),
                                      float(static_cast<T>(v4.z * r)), float(static_cast<T>(v4.w * r)));
             *((threadgroup packed_float4*)(src + lane * 4)) = float4(
@@ -153,14 +155,15 @@ _SOURCE = r"""
         if (sgi == 0) {
             const float4 o4 = *((const threadgroup packed_float4*)(o_s + lane * 4));
             const float ss = simd_sum(dot(o4, o4));
-            const float r = metal::rsqrt(ss / float(Dv) + 1e-6f);
+            const float r = metal::precise::rsqrt(ss / float(Dv) + 1e-6f);
             device T* yo = y + size_t(b * S + t) * Hv * Dv + hv * Dv;
             const device T* zp = pr + C + hv * Dv;
             for (int i = 0; i < 4; i++) {
                 const int d = lane * 4 + i;
                 const float xn = float(static_cast<T>(o4[i] * r * float(norm_w[d])));
                 const float z = float(zp[d]);
-                yo[d] = static_cast<T>(((SG ? 1.0f : z) / (1.0f + metal::exp(-z))) * xn);  // (SG: Qwen4's gate, a sigmoid)
+                const float gate = SG ? (1.0f / (1.0f + metal::precise::exp(-z))) : (z < -88.0f ? 0.0f : z / (1.0f + metal::precise::exp(-z)));
+                yo[d] = static_cast<T>(gate * xn);  // (SG: Qwen4's gate, a sigmoid)
             }
         }
         if (t + 1 < S) threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -193,6 +196,7 @@ def _kernel(states: bool = False, held: bool = False, has_ba: bool = False):
             input_names=in_names,
             output_names=["y", "conv_state_out", "state_out"] + (["states_out"] if states else []),
             source=src,
+            header="#pragma clang fp reassociate(off)\n",
         )
     return k
 
@@ -210,12 +214,18 @@ def gdn_decode(proj, conv_state, conv_w, A_log, dt_bias, state, norm_w, Hk, Hv, 
     [, the recurrent state after each token, (S, B, Hv, Dv, Dk)]. ``ba`` (B, S, 2*Hv) optional separate beta/alpha
     projection (eliminating Qwen4's per-layer concatenate). ``held`` (B,) int32, a single token's step only."""
     B, S = proj.shape[0], proj.shape[1]
+    if state.dtype != mx.float32:
+        raise ValueError(f"gdn_decode requires float32 state, got {state.dtype}")
+    if not (1 <= S <= MAX_S):
+        raise ValueError(f"gdn_decode requires 1 <= S <= {MAX_S}, got {S}")
+    if states and S < 2:
+        raise ValueError(f"gdn_decode with states=True requires S >= 2, got {S}")
     KC = conv_w.shape[1]
     C = conv_state.shape[-1]
     shapes = [(B, S, Hv * Dv), (B, KC - 1, C), state.shape]
     dtypes = [proj.dtype, conv_state.dtype, state.dtype]
     if states:
-        shapes.append((max(1, S - 1),) + tuple(state.shape))
+        shapes.append((S - 1,) + tuple(state.shape))
         dtypes.append(state.dtype)
     assert held is None or (S == 1 and not states)
     has_ba = ba is not None
@@ -223,7 +233,7 @@ def gdn_decode(proj, conv_state, conv_w, A_log, dt_bias, state, norm_w, Hk, Hv, 
     outs = _kernel(states, held is not None, has_ba)(
         inputs=inputs,
         template=[("T", proj.dtype), ("Hk", Hk), ("Hv", Hv), ("Dk", Dk), ("Dv", Dv), ("KC", KC), ("NSG", NSG), ("S", S),
-                  ("B", B), ("SG", bool(sigmoid_gate)), ("HAS_BA", has_ba)],
+                  ("B", B), ("SG", bool(sigmoid_gate)), ("HAS_BA", has_ba), ("DT_F32", dt_bias.dtype == mx.float32)],
         grid=(32, NSG, B * Hv),
         threadgroup=(32, NSG, 1),
         output_shapes=shapes,
