@@ -742,6 +742,96 @@ def test_disk_cache_concurrent_enqueue_and_reads_have_no_dict_races(tmp_path):
     assert disk.stats()["written"] >= 1
 
 
+def test_write_safetensors_cpu_roundtrip_all_dtypes_and_metadata(tmp_path):
+    import numpy as np
+
+    arrays = {
+        "bf16": mx.array([1.5, -2.25, 0.0], dtype=mx.bfloat16),
+        "f16": mx.array([[1.0, 2.0]], dtype=mx.float16),
+        "f32": mx.array([3.14, -1.0], dtype=mx.float32),
+        "i32": mx.array([1, -2, 3], dtype=mx.int32),
+        "u32": mx.array([1, 2], dtype=mx.uint32),
+        "u8": mx.array([0, 255], dtype=mx.uint8),
+        "bool": mx.array([True, False, True], dtype=mx.bool_),
+        "scalar": mx.array(42, dtype=mx.int32),
+        "empty": mx.array([], dtype=mx.float32),
+    }
+    mx.eval(list(arrays.values()))
+    meta = {"format": "mlx", "codec": "int8_g32_v1:0.1"}
+
+    cpu_tensors = hb._mlx_dict_to_cpu_tensors(arrays)
+    assert len(cpu_tensors) == len(arrays)
+    assert all(isinstance(arr, np.ndarray) and not isinstance(arr, mx.array) for _, _, _, arr in cpu_tensors)
+
+    out_path = tmp_path / "cpu_roundtrip.safetensors"
+    hb._write_safetensors_cpu(out_path, cpu_tensors, meta)
+
+    loaded, loaded_meta = mx.load(str(out_path), return_metadata=True)
+    assert loaded_meta == meta
+    for key, expected in arrays.items():
+        got = loaded[key]
+        assert got.dtype == expected.dtype, key
+        assert got.shape == expected.shape, key
+        assert bool(mx.array_equal(got, expected)), key
+
+
+def test_disk_cache_concurrent_gpu_matmul_and_writer_thread(tmp_path, monkeypatch):
+    import numpy as np
+
+    disk = DiskPromptCache(tmp_path / "concurrent", max_gb=1.0)
+    ring_items_ok = []
+    orig_write = disk._write_job
+
+    def spy_write(job):
+        _, _, cache_data, _, _, _ = job
+        ring_items_ok.append(
+            isinstance(cache_data, list)
+            and all(isinstance(t, tuple) and len(t) == 4 and isinstance(t[3], np.ndarray) for t in cache_data)
+        )
+        orig_write(job)
+
+    monkeypatch.setattr(disk, "_write_job", spy_write)
+
+    saved = []
+    a = mx.random.normal((128, 128), key=mx.random.key(1)).astype(mx.bfloat16)
+    b = mx.random.normal((128, 128), key=mx.random.key(2)).astype(mx.bfloat16)
+    mx.eval(a, b)
+
+    for round_idx in range(3):
+        for j in range(2):
+            kv = KVCache()
+            k = mx.random.normal((1, 2, 16, 8), key=mx.random.key(100 + round_idx * 10 + j)).astype(mx.bfloat16)
+            v = mx.random.normal((1, 2, 16, 8), key=mx.random.key(200 + round_idx * 10 + j)).astype(mx.bfloat16)
+            kv.update_and_fetch(k, v)
+            arr = ArraysCache(1)
+            arr[0] = mx.random.normal((1, 8), key=mx.random.key(300 + round_idx * 10 + j)).astype(mx.float32)
+            mx.eval(kv.state, arr.state)
+            toks = [1000 + round_idx * 10 + j, 2000 + round_idx, 3000 + j]
+            if disk.enqueue_save(toks, [kv, arr], kind="user"):
+                saved.append((toks, mx.array(k), mx.array(v), mx.array(arr[0])))
+        for step_idx in range(25):
+            c = a @ b
+            d = (c @ a) + mx.array(step_idx, dtype=mx.bfloat16)
+            mx.eval(c, d)
+        assert disk.flush(timeout=10.0) is True
+
+    assert disk.flush(timeout=10.0) is True
+    disk.close(timeout=5.0)
+
+    assert len(saved) >= 2
+    assert ring_items_ok and all(ring_items_ok)
+    assert disk.stats()["written"] == len(saved)
+
+    for toks, exp_k, exp_v, exp_a in saved:
+        res = disk.load(toks + [9999])
+        assert res is not None
+        loaded_cache, n = res
+        assert n == len(toks)
+        assert bool(mx.array_equal(loaded_cache[0].keys[..., :16, :], exp_k))
+        assert bool(mx.array_equal(loaded_cache[0].values[..., :16, :], exp_v))
+        assert bool(mx.array_equal(loaded_cache[1][0], exp_a))
+
+
 def test_service_clamps_memory_limit_and_autosizes_disk_and_ram(tmp_path, monkeypatch):
     from locals import service as svc_mod
     from locals import runtime as rt_mod

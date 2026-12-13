@@ -15,10 +15,12 @@ from __future__ import annotations
 import copy
 import json
 import os
+import struct
 import threading
 import time
 from collections import OrderedDict
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache, BatchKVCache, BatchRotatingKVCache, KVCache, make_prompt_cache
@@ -461,6 +463,74 @@ def _fsync(path) -> None:
         os.close(fd)
 
 
+_MLX_TO_ST_DTYPE = {
+    mx.bfloat16: "BF16",
+    mx.float16: "F16",
+    mx.float32: "F32",
+    mx.float64: "F64",
+    mx.int8: "I8",
+    mx.uint8: "U8",
+    mx.int16: "I16",
+    mx.uint16: "U16",
+    mx.int32: "I32",
+    mx.uint32: "U32",
+    mx.int64: "I64",
+    mx.uint64: "U64",
+    mx.bool_: "BOOL",
+}
+
+
+def _mlx_dict_to_cpu_tensors(cache_data: Dict[str, mx.array]) -> List[Tuple[str, str, List[int], Any]]:
+    """Materialize evaluated MLX arrays into independent little-endian C-contiguous CPU numpy arrays."""
+    import numpy as np
+
+    tensors: List[Tuple[str, str, List[int], Any]] = []
+    for k, v in cache_data.items():
+        st_dtype = _MLX_TO_ST_DTYPE[v.dtype]
+        if v.dtype == mx.bfloat16:
+            arr = np.array(mx.contiguous(v).view(mx.uint16), order="C", copy=True)
+        elif v.dtype == mx.float64:
+            arr = np.array(mx.contiguous(v, stream=mx.cpu), order="C", copy=True)
+        else:
+            arr = np.array(mx.contiguous(v), order="C", copy=True)
+        if arr.dtype.byteorder == ">":
+            arr = arr.astype(arr.dtype.newbyteorder("<"), order="C", copy=True)
+        tensors.append((k, st_dtype, list(v.shape), arr))
+    return tensors
+
+
+def _write_safetensors_cpu(
+    path: Path,
+    tensors: List[Tuple[str, str, List[int], Any]],
+    metadata: Dict[str, str],
+) -> None:
+    """Write a safetensors file from CPU numpy buffers without invoking any MLX C++ functions."""
+    header: Dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
+    off = 0
+    for name, st_dtype, shape, arr in tensors:
+        nbytes = arr.nbytes
+        header[name] = {
+            "dtype": st_dtype,
+            "shape": shape,
+            "data_offsets": [off, off + nbytes],
+        }
+        off += nbytes
+    hdr = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    pad = (-len(hdr)) % 8
+    if pad:
+        hdr += b" " * pad
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(hdr)))
+        f.write(hdr)
+        for _, _, _, arr in tensors:
+            if arr.nbytes:
+                f.write(memoryview(arr.reshape(-1)).cast("B"))
+        f.flush()
+    _fsync(path)
+
+
 def _freeze_cache_wrappers(cache: list) -> list:
     """Shallow-clone cache metadata objects sharing evaluated mx.array references (zero buffer copy)."""
     from mlx_lm.models.cache import QuantizedKVCache, RotatingKVCache
@@ -603,8 +673,7 @@ class DiskPromptCache:
             if shutil.disk_usage(self.dir).free < 2 * size + (1 << 30):
                 return
             tmps = [self.dir / f".{name}.{os.getpid()}.tmp.safetensors", self.dir / f".{name}.{os.getpid()}.tmp.json"]
-            mx.save_safetensors(str(tmps[0]), cache_data, cache_metadata)
-            _fsync(tmps[0])
+            _write_safetensors_cpu(tmps[0], cache_data, cache_metadata)
             os.chmod(tmps[0], 0o600)
             os.replace(tmps[0], self.dir / f"{name}.safetensors")
             tmps[1].write_text(json.dumps(list(toks)))
@@ -626,7 +695,7 @@ class DiskPromptCache:
             print(f"locals: the system prompt was not saved to disk ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
 
     @staticmethod
-    def _build_safetensors_payload(packed_cache: list, codec_spec: Optional[str]) -> Tuple[dict, dict]:
+    def _build_safetensors_payload(packed_cache: list, codec_spec: Optional[str]) -> Tuple[list, dict]:
         from mlx.utils import tree_flatten
         from . import state_codec
 
@@ -649,10 +718,11 @@ class DiskPromptCache:
 
         cache_data = dict(map(map_data, tree_flatten([c.state for c in packed_cache])))
         mx.eval(list(cache_data.values()))
+        cpu_tensors = _mlx_dict_to_cpu_tensors(cache_data)
         meta = {state_codec.META_KEY: codec_spec} if codec_spec else {}
         cache_classes = [type(c).__name__ for c in packed_cache]
         cache_metadata = dict(tree_flatten([meta, cache_classes, scalars]))
-        return cache_data, cache_metadata
+        return cpu_tensors, cache_metadata
 
     def enqueue_save(self, tokens, cache, kind: str = "system") -> bool:
         """Freeze and enqueue snapshot write onto the SPSC ``locals-disk-writer`` thread without stalling decode."""
@@ -2173,23 +2243,51 @@ class HybridBatchEngine(BatchEngine):
             k1, k2 = mx.random.split(row_key(r.seed, r.draws))
             r.draws += 1
 
-        def draw(x):
-            return int((mx.random.categorical(x) if k2 is None else mx.random.categorical(x, key=k2)).item())
-
         if getattr(r, "draft_q", None) is not None and getattr(r, "draft_src", None) == "model":
             # (ZAYA only: its drafts were drawn, not chosen, so each is kept by the two probabilities' ratio)
             from . import zaya_fast
 
             return zaya_fast.verify(lp, draft, r.draft_q, k1, k2)
+        if k == 0:
+            drawn = mx.random.categorical(lp) if k2 is None else mx.random.categorical(lp, key=k2)
+            return [int(drawn[0].item())]
+        d_arr = mx.array(draft, dtype=mx.int32)
+        p_d = p[mx.arange(k), d_arr]
         u = mx.random.uniform(shape=(k,)) if k1 is None else mx.random.uniform(shape=(k,), key=k1)
-        keep = (u < p[mx.arange(k), mx.array(draft)]).tolist()
+        keep_arr = (p_d >= 1.0) | (u < p_d)
+        mask = mx.arange(lp.shape[-1])[None, :] == d_arr[:, None]
+        lp_res = mx.concatenate([mx.where(mask, NEG_INF, lp[:k]), lp[k:]], axis=0)
+        # Guard rows where draft[j] held 100% probability (all -inf after masking; unused because keep_arr[j] is True)
+        res_valid = mx.any(mx.isfinite(lp_res), axis=-1, keepdims=True)
+        safe_lp_res = mx.where(res_valid, lp_res, 0.0)
+        draws = (mx.random.categorical(safe_lp_res) if k2 is None else mx.random.categorical(safe_lp_res, key=k2)).astype(mx.int32)
+        mx.eval(keep_arr, draws)
+        keep = keep_arr.tolist()
+        drawn = draws.tolist()
         out = []
         for j, d in enumerate(draft):
             if not keep[j]:
-                rest = mx.where(mx.arange(lp.shape[-1]) == d, NEG_INF, lp[j])
-                return out + [draw(rest)]
+                return out + [drawn[j]]
             out.append(d)
-        return out + [draw(lp[k])]
+        return out + [drawn[k]]
+
+    def _async_eval_draft_keys(self, cache) -> None:
+        mtp_mod = getattr(self.lm, "mtp", None)
+        if mtp_mod is None:
+            return
+        n_dc = getattr(mtp_mod, "cache_entries", len(getattr(mtp_mod, "layers", ())))
+        if not n_dc or len(cache) < n_dc:
+            return
+        dkeys = []
+        for c in cache[len(cache) - n_dc :]:
+            if hasattr(c, "tail_keys") and getattr(c, "prefix", None) is not None:
+                tk = getattr(c, "_tail_k", None)
+                if tk is not None:
+                    dkeys.append(tk)
+            elif getattr(c, "keys", None) is not None:
+                dkeys.append(c.keys)
+        if dkeys:
+            mx.async_eval(*dkeys)
 
     def _solo_masked(self, r, logits: mx.array, g, draft: List[int]) -> mx.array:
         """Logits at the sampled position and each draft position under the grammar's state there (as _pick
@@ -2319,20 +2417,7 @@ class HybridBatchEngine(BatchEngine):
                     raw = raw[:, :unpadded]
                 preds_arr = mx.argmax(raw, axis=-1)
                 mx.async_eval(preds_arr)
-                mtp_mod = getattr(self.lm, "mtp", None)
-                if mtp_mod is not None:
-                    n_dc = getattr(mtp_mod, "cache_entries", len(getattr(mtp_mod, "layers", ())))
-                    if n_dc and len(cache) >= n_dc:
-                        dkeys = []
-                        for c in cache[len(cache) - n_dc:]:
-                            if hasattr(c, "tail_keys") and getattr(c, "prefix", None) is not None:
-                                tk = getattr(c, "_tail_k", None)
-                                if tk is not None:
-                                    dkeys.append(tk)
-                            elif getattr(c, "keys", None) is not None:
-                                dkeys.append(c.keys)
-                        if dkeys:
-                            mx.async_eval(*dkeys)
+                self._async_eval_draft_keys(cache)
                 preds = preds_arr.tolist()
                 picked = []
                 for j, d in enumerate(draft):
@@ -2346,7 +2431,9 @@ class HybridBatchEngine(BatchEngine):
             else:
                 logits = head_logits(self.lm, h_tail)[0]  # the last certain token, then each draft token
                 if draft:
-                    picked = self._solo_verify(self._solo_masked(r, logits, gs, draft) if constrained else logits, draft, t_r, r)
+                    verify_logits = self._solo_masked(r, logits, gs, draft) if constrained else logits
+                    self._async_eval_draft_keys(cache)
+                    picked = self._solo_verify(verify_logits, draft, t_r, r)
                     a = len(picked) - 1
                 else:
                     y = self._pick(logits[-1:], gs if constrained else None, t_r, ([r], [r.max_tokens - len(r.out)]))
