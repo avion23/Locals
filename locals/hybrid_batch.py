@@ -15,6 +15,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import threading
 import time
 from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
@@ -34,6 +35,29 @@ from .multipole_kv import (
     set_batch_multipole,
 )
 from .packed import NEG_INF, BatchEngine, BatchStats, Request, _common
+from .split_kv import (
+    FrozenPrefix,
+    SharedBatchSplitKVCache,
+    SplitIndexerCache,
+    SplitKVCache,
+    _sync_host_pads,
+    deduplicated_cache_nbytes,
+    promote_prompt_cache,
+    split_kv_enabled,
+    split_threshold,
+)
+
+
+def _host_pad_at(c, idx: int) -> int:
+    hp = getattr(c, "_host_pads", None)
+    if hp is not None and hp[0] is c.left_padding:
+        return hp[1][idx]
+    return int(c.left_padding[idx].item())
+
+
+def _clear_host_last(c) -> None:
+    if isinstance(c, ArraysCache) and hasattr(c, "_host_last"):
+        c._host_last = None
 
 
 def _merge(caches):
@@ -109,6 +133,9 @@ def _reserve(cache, upto: int) -> None:
     every layer (Llama, Qwen3, Mistral) briefly holds its whole KV cache twice,
     which on a 16 GB Mac ran a 21k-token prompt out of GPU memory."""
     for c in cache:
+        if isinstance(c, (SplitKVCache, SharedBatchSplitKVCache)):
+            c.reserve(upto)
+            continue
         k = getattr(c, "keys", None)
         if k is None or not isinstance(c, (BatchKVCache, KVCache)):
             continue
@@ -165,7 +192,10 @@ def _marks(cache):
 
     out = []
     for c in cache:
-        if isinstance(c, (KVCache, BatchKVCache, QuantizedKVCache, BatchQuantizedKVCache)):
+        if isinstance(c, (SplitKVCache, SharedBatchSplitKVCache)):
+            keep = {k: _held(v) for k, v in vars(c).items() if k not in ("keys", "values", "_tail_k", "_tail_v", "prefix", "_host_pads")}
+            out.append((keep, _buffers(c)))
+        elif isinstance(c, (KVCache, BatchKVCache, QuantizedKVCache, BatchQuantizedKVCache)):
             keep = {k: _held(v) for k, v in vars(c).items() if k not in ("keys", "values")}
             out.append((keep, _buffers(c)))
         elif isinstance(c, (RotatingKVCache, BatchRotatingKVCache, ArraysCache)):
@@ -185,6 +215,9 @@ def _buffers(c) -> tuple:
             v = memoryview(a[(slice(0, 1),) * a.ndim])  # a contiguous one as bytes, so its first element (a view too)
         return np.frombuffer(v, dtype=np.uint8, count=1).__array_interface__["data"][0]
 
+    if isinstance(c, (SplitKVCache, SharedBatchSplitKVCache)):
+        arrs = [a for a in (c._tail_k, c._tail_v) if a is not None]
+        return tuple(where(a) for a in arrs)
     arrs = [a for kv in (c.keys, c.values) for a in (kv if isinstance(kv, tuple) else (kv,)) if a is not None]
     return tuple(where(a) for a in arrs)
 
@@ -200,13 +233,18 @@ def _rewind(cache, marks) -> bool:
         return False
     for c, (keep, n) in zip(cache, marks):
         if n == ():  # no buffer before the chunk
-            c.keys = c.values = None
+            if isinstance(c, (SplitKVCache, SharedBatchSplitKVCache)):
+                c._tail_k = c._tail_v = None
+            else:
+                c.keys = c.values = None
         vars(c).update(_held(keep))  # (copies again: the chunk read again may change these in place, and fail too)
     return True
 
 
 def _wrap_one(kv):
     """A single-stream KV cache as a batch-of-one cache layer, sharing its buffers."""
+    if isinstance(kv, SplitKVCache) and kv.prefix is not None:
+        return SharedBatchSplitKVCache.from_single(kv)
     b = BatchKVCache([0])
     if kv.keys is not None:
         b.keys, b.values = kv.keys, kv.values
@@ -215,13 +253,16 @@ def _wrap_one(kv):
     mp = getattr(kv, "_mp", None)
     if mp is not None:
         set_batch_multipole(b, (mp,), (getattr(kv, "pinned_prefix", 0),), type(kv))
+    _sync_host_pads(b)
     return b
 
 
 def _only_row(c):
     """A batch-of-one cache layer as a single-stream one, sharing its buffers."""
+    if isinstance(c, SharedBatchSplitKVCache):
+        return c.extract(0)
     if isinstance(c, BatchKVCache) and c.keys is not None:
-        pad = int(c.left_padding.tolist()[0])
+        pad = _host_pad_at(c, 0)
         mp = getattr(c, "_mp", None)
         if mp is not None:
             from .multipole_kv import MultipoleKVCache
@@ -249,11 +290,15 @@ def _replies(r) -> int:
 def _keep_reply_state(r, n: int, cache, *, compress: bool = True) -> None:
     """At a "reply" checkpoint (``n``: where the reply starts as the next request renders the
     conversation): keep a copy of the cache layers that cannot be cut back to a prefix
-    (recurrent state, optionally compressed 3.76x via state_codec); _reply_entry adds the KV prefix to them."""
+    (recurrent state, optionally compressed 3.76x via state_codec, and multipole caches which
+    cannot be unwound once compacted); _reply_entry adds the KV prefix to them."""
     from . import state_codec
 
-    kept = [copy.deepcopy(c) if not isinstance(c, (KVCache, BatchKVCache)) else None for c in cache]
-    rec_idx = [i for i, c in enumerate(kept) if c is not None]
+    kept = [
+        copy.deepcopy(c) if (not isinstance(c, (KVCache, BatchKVCache)) or getattr(c, "_mp", None) is not None) else None
+        for c in cache
+    ]
+    rec_idx = [i for i, c in enumerate(kept) if isinstance(c, ArraysCache)]
     if rec_idx and compress:
         packed, _ = state_codec.encode_prompt_cache([kept[i] for i in rec_idx])
         for i, p in zip(rec_idx, packed):
@@ -273,10 +318,26 @@ def _reply_entry(r, row):
     for c, k in zip(row, kept):
         if k is not None:
             out.append(k)
-        elif type(c) is KVCache and c.keys is not None and c.offset >= n:
-            v = KVCache()
-            v.keys, v.values, v.offset = c.keys[..., :n, :], c.values[..., :n, :], n
-            out.append(v)
+        elif isinstance(c, SplitKVCache) and c.offset >= n:
+            out.append(c.slice_prefix(n))
+        elif isinstance(c, KVCache):
+            mp = getattr(c, "_mp", None)
+            if mp is not None:
+                if mp.delta == 0 and c.keys is not None and c.offset >= n:
+                    v = type(c)(getattr(c, "pinned_prefix", 0))
+                    v.keys, v.values, v.offset = c.keys[..., :n, :], c.values[..., :n, :], n
+                    v._mp = mp
+                    out.append(v)
+                elif getattr(c, "logical_offset", c.offset) == n:
+                    out.append(copy.deepcopy(c))
+                else:
+                    return None
+            elif c.keys is not None and c.offset >= n:
+                v = KVCache()
+                v.keys, v.values, v.offset = c.keys[..., :n, :], c.values[..., :n, :], n
+                out.append(v)
+            else:
+                return None
         else:
             return None
     return out
@@ -320,8 +381,11 @@ def _filter(cache, idx) -> None:
     for it each time an agent's turn ended)."""
     for c in cache:
         c.filter(idx)
+        _clear_host_last(c)
         if isinstance(c, BatchKVCache):
-            filter_batch_multipole(c, idx)
+            if not isinstance(c, SharedBatchSplitKVCache):
+                filter_batch_multipole(c, idx)
+            _sync_host_pads(c)
         _eval_layer(c)
 
 
@@ -330,13 +394,20 @@ def _append_rows(cache, merged) -> None:
     layers released once copied."""
     for i, a in enumerate(cache):
         m = merged[i]
-        is_kv = isinstance(a, BatchKVCache)
+        if isinstance(a, SharedBatchSplitKVCache) and not (isinstance(m, SharedBatchSplitKVCache) and a.prefix is m.prefix):
+            a = cache[i] = a.to_batch_kv_cache()
+        if isinstance(m, SharedBatchSplitKVCache) and not isinstance(a, SharedBatchSplitKVCache):
+            m = m.to_batch_kv_cache()
+        is_kv = isinstance(a, BatchKVCache) and not isinstance(a, SharedBatchSplitKVCache)
         if is_kv:
             dst_st, dst_pn, dst_cl = multipole_row_states(a), multipole_row_pins(a), getattr(a, "_mp_cls", None)
             src_st, src_pn, src_cl = multipole_row_states(m), multipole_row_pins(m), getattr(m, "_mp_cls", None)
         a.extend(m)
+        _clear_host_last(a)
         if is_kv:
             extend_batch_multipole(a, src_st, src_pn, src_cl, dst_st, dst_pn, dst_cl)
+        if isinstance(a, BatchKVCache):
+            _sync_host_pads(a)
         _eval_layer(a)
         merged[i] = None
 
@@ -347,9 +418,16 @@ def _merge_layerwise(caches) -> list:
     26.7k-token prompts joining at once took a 4B on a 16 GB Mac to 12.6 GB, past the GPU's limit."""
     out = []
     for i in range(len(caches[0])):
-        layer = caches[0][i].merge([c[i] for c in caches])
+        col = [c[i] for c in caches]
+        if any(isinstance(x, SplitKVCache) for x in col):
+            layer = SplitKVCache.merge(col)
+        else:
+            layer = caches[0][i].merge(col)
         if isinstance(layer, ArraysCache):
             layer.left_padding = None  # (as _prefill_batch: a merge of empty caches sets zeros, which mask out lengths)
+            _clear_host_last(layer)
+        elif isinstance(layer, BatchKVCache):
+            _sync_host_pads(layer)
         _eval_layer(layer)
         for c in caches:
             if isinstance(c, list):
@@ -373,6 +451,39 @@ def _fsync(path) -> None:
         os.close(fd)
 
 
+def _freeze_cache_wrappers(cache: list) -> list:
+    """Shallow-clone cache metadata objects sharing evaluated mx.array references (zero buffer copy)."""
+    from mlx_lm.models.cache import QuantizedKVCache, RotatingKVCache
+
+    frozen = []
+    for c in cache:
+        if isinstance(c, SplitKVCache):
+            frozen.append(c.shallow_clone())
+        elif type(c) is KVCache:
+            nc = KVCache()
+            nc.keys = c.keys[..., : c.offset, :] if (c.keys is not None and c.offset < c.keys.shape[2]) else c.keys
+            nc.values = c.values[..., : c.offset, :] if (c.values is not None and c.offset < c.values.shape[2]) else c.values
+            nc.offset = c.offset
+            frozen.append(nc)
+        elif isinstance(c, ArraysCache):
+            nc = ArraysCache(len(c.cache))
+            nc.cache = list(c.cache)
+            nc.left_padding = c.left_padding
+            nc.lengths = c.lengths
+            if getattr(c, "_int8_g32_slots", None) is not None:
+                nc._int8_g32_slots = c._int8_g32_slots
+            frozen.append(nc)
+        elif isinstance(c, RotatingKVCache):
+            nc = RotatingKVCache(c.max_size, keep=getattr(c, "keep", 0))
+            nc.keys, nc.values, nc.offset, nc._idx = c.keys, c.values, c.offset, c._idx
+            frozen.append(nc)
+        elif isinstance(c, QuantizedKVCache) or getattr(c, "_mp", None) is not None:
+            frozen.append(copy.copy(c))
+        else:
+            frozen.append(copy.deepcopy(c))
+    return frozen
+
+
 class DiskPromptCache:
     """System-prompt snapshots on the SSD, so that a restarted server does not prefill an agent's
     system prompt again (Hermes' is 14k tokens, OpenClaw's 8.5k: 10-30 s on a 4B model). A
@@ -383,13 +494,13 @@ class DiskPromptCache:
     def __init__(self, directory, max_gb: float = 4.0):
         from pathlib import Path
 
-        import os
+        from .spec.barrier import FullPolicy, SnapshotCell, SpscRing
 
         self.dir = Path(directory)
         self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.dir, 0o700)  # system prompts and tool definitions: this user's only
         self.max_bytes = int(max_gb * (1 << 30))
-        self.index = {}  # file name -> token tuple
+        self._writer_index: Dict[str, Tuple[int, ...]] = {}
         for f in self.dir.glob(".*.tmp.*"):  # a save that a crash or a full disk cut short (pid in the name)
             try:
                 os.kill(int(f.name.split(".")[2]), 0)  # (only asks whether that process still runs)
@@ -399,18 +510,214 @@ class DiskPromptCache:
                 pass
         for f in self.dir.glob("*.tokens.json"):
             try:
-                self.index[f.name[: -len(".tokens.json")]] = tuple(json.loads(f.read_text()))
+                self._writer_index[f.name[: -len(".tokens.json")]] = tuple(json.loads(f.read_text()))
             except (OSError, ValueError):
                 pass
+        self._index_snap = SnapshotCell(dict(self._writer_index))
+        self._pub_lock = threading.Lock()
+        self._ring: SpscRing = SpscRing(capacity=3, policy=FullPolicy.BACKPRESSURE)
+        self._wake = threading.Event()
+        self._idle = threading.Event()
+        self._idle.set()
+        self._stop = False
+        self._closed = False
+        self._writer: Optional[threading.Thread] = None
+        self._inflight: Dict[str, Tuple[Tuple[int, ...], int]] = {}
+        self._written = 0
+        self._dropped_full = 0
+        self._dropped_memory = 0
+        self._writer_state = "IDLE"
+
+    @property
+    def index(self) -> Dict[str, Tuple[int, ...]]:
+        return self._index_snap.load()
+
+    def _publish_index(self) -> None:
+        self._index_snap.publish(dict(self._writer_index))
+
+    def _drop_index(self, name: str) -> None:
+        with self._pub_lock:
+            self._writer_index.pop(name, None)
+            self._publish_index()
 
     def _name(self, tokens) -> str:
         import hashlib
 
         return hashlib.sha1(json.dumps(list(tokens)).encode()).hexdigest()[:20]
 
+    def _reconcile_inflight(self, snap: Dict[str, Tuple[int, ...]]) -> None:
+        if self._inflight:
+            for k in [k for k in self._inflight if k in snap]:
+                self._inflight.pop(k, None)
+
     def longest(self, prompt) -> int:
-        """The length of the longest saved snapshot the prompt starts with (0: none)."""
-        return max((len(t) for t in self.index.values() if len(t) < len(prompt) and tuple(prompt[: len(t)]) == t), default=0)
+        """The length of the longest saved (or queued) snapshot the prompt starts with (0: none)."""
+        snap = self._index_snap.load()
+        self._reconcile_inflight(snap)
+        best = max((len(t) for t in snap.values() if len(t) < len(prompt) and tuple(prompt[: len(t)]) == t), default=0)
+        for t, _ in self._inflight.values():
+            if len(t) < len(prompt) and tuple(prompt[: len(t)]) == t and len(t) > best:
+                best = len(t)
+        return best
+
+    def _ensure_writer(self) -> None:
+        if self._writer is not None or self._stop:
+            return
+        t = threading.Thread(target=self._writer_loop, name="locals-disk-writer", daemon=True)
+        self._writer = t
+        t.start()
+
+    def _writer_loop(self) -> None:
+        while not self._stop or not self._ring.empty():
+            job = self._ring.try_dequeue()
+            if job is None:
+                self._writer_state = "IDLE"
+                self._idle.set()
+                self._wake.wait(timeout=0.2)
+                self._wake.clear()
+                continue
+            self._idle.clear()
+            self._writer_state = "DRAINING" if self._stop else "ACTIVE"
+            self._write_job(job)
+            del job
+        self._writer_state = "CLOSED"
+        self._idle.set()
+
+    def _write_job(self, job: tuple) -> None:
+        import shutil
+
+        name, toks, cache_data, cache_metadata, kind, size = job
+        tmps = []
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if shutil.disk_usage(self.dir).free < 2 * size + (1 << 30):
+                return
+            tmps = [self.dir / f".{name}.{os.getpid()}.tmp.safetensors", self.dir / f".{name}.{os.getpid()}.tmp.json"]
+            mx.save_safetensors(str(tmps[0]), cache_data, cache_metadata)
+            _fsync(tmps[0])
+            os.chmod(tmps[0], 0o600)
+            os.replace(tmps[0], self.dir / f"{name}.safetensors")
+            tmps[1].write_text(json.dumps(list(toks)))
+            _fsync(tmps[1])
+            os.chmod(tmps[1], 0o600)
+            os.replace(tmps[1], self.dir / f"{name}.tokens.json")
+            if kind != "system":
+                (self.dir / f"{name}.kind").write_text(kind)
+            with self._pub_lock:
+                self._writer_index[name] = toks
+                self._prune_locked()
+                self._publish_index()
+            self._written += 1
+        except Exception as e:  # noqa: BLE001
+            import sys
+
+            for t in tmps:
+                t.unlink(missing_ok=True)
+            print(f"locals: the system prompt was not saved to disk ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
+
+    @staticmethod
+    def _build_safetensors_payload(packed_cache: list, codec_spec: Optional[str]) -> Tuple[dict, dict]:
+        from mlx.utils import tree_flatten
+        from . import state_codec
+
+        scalars: list = [""]
+
+        def map_data(item):
+            i, data = item
+            if isinstance(data, mx.array):
+                return item
+            if isinstance(data, (int, float, bool)):
+                scalars.append((i, "scalar"))
+                return (i, mx.array(data))
+            if isinstance(data, str):
+                scalars.append((i, "string"))
+                return (i, mx.array([ord(ch) for ch in data]))
+            if data is None:
+                scalars.append((i, "none"))
+                return (i, mx.array([]))
+            raise ValueError(f"Model state is not serializable: {data}")
+
+        cache_data = dict(map(map_data, tree_flatten([c.state for c in packed_cache])))
+        mx.eval(list(cache_data.values()))
+        meta = {state_codec.META_KEY: codec_spec} if codec_spec else {}
+        cache_classes = [type(c).__name__ for c in packed_cache]
+        cache_metadata = dict(tree_flatten([meta, cache_classes, scalars]))
+        return cache_data, cache_metadata
+
+    def enqueue_save(self, tokens, cache, kind: str = "system") -> bool:
+        """Freeze and enqueue snapshot write onto the SPSC ``locals-disk-writer`` thread without stalling decode."""
+        if self._stop or self.max_bytes <= 0:
+            return False
+        name = self._name(tokens)
+        snap = self._index_snap.load()
+        self._reconcile_inflight(snap)
+        if (name in snap and (self.dir / f"{name}.safetensors").exists()) or name in self._inflight:
+            return False
+        if self._ring.full():
+            self._dropped_full += 1
+            return False
+        try:
+            from . import os_mem
+
+            if os_mem.read_mem_snapshot().pressure_level >= os_mem.PRESSURE_WARN:
+                self._dropped_memory += 1
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+
+        try:
+            from . import state_codec
+
+            packed_cache, codec_spec = state_codec.encode_prompt_cache(cache, sync=True)
+            mx.eval([c.state for c in packed_cache])
+            size = deduplicated_cache_nbytes([packed_cache])
+            if size > self.max_bytes:
+                return False
+            pending_bytes = sum(sz for _, sz in self._inflight.values())
+            max_queue_bytes = max(size, 6 << 30)
+            if pending_bytes + size > max_queue_bytes:
+                self._dropped_memory += 1
+                return False
+            frozen = _freeze_cache_wrappers(packed_cache)
+            cache_data, cache_metadata = self._build_safetensors_payload(frozen, codec_spec)
+            del frozen
+            toks = tuple(tokens)
+            self._ensure_writer()
+            self._idle.clear()
+            if self._ring.try_enqueue((name, toks, cache_data, cache_metadata, kind, size)):
+                self._inflight[name] = (toks, size)
+                self._wake.set()
+                return True
+            if self._ring.empty() and self._writer_state == "IDLE":
+                self._idle.set()
+            self._dropped_full += 1
+            return False
+        except Exception:  # noqa: BLE001
+            return False
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Wait for any already-enqueued SPSC writes to finish (used on shutdown/test boundaries)."""
+        if self._writer is None:
+            return True
+        self._wake.set()
+        return self._idle.wait(timeout=timeout)
+
+    def close(self, timeout: float = 5.0) -> None:
+        self._stop = True
+        self._wake.set()
+        if self._writer is not None:
+            self._writer.join(timeout=timeout)
+        self._closed = True
+
+    def stats(self) -> dict:
+        intro = self._ring.introspect()
+        return {
+            "state": self._writer_state,
+            "queued": intro.depth,
+            "written": self._written,
+            "dropped_full": self._dropped_full,
+            "dropped_memory": self._dropped_memory,
+        }
 
     def save(self, tokens, cache, kind: str = "system") -> None:
         """Never raises: a snapshot that cannot be saved is only a slower restart. (The folder deleted under a running
@@ -418,18 +725,18 @@ class DiskPromptCache:
         failed, half the prompt cache went, and again at each new system prompt.)"""
         from mlx_lm.models.cache import save_prompt_cache
 
-        import os
         import shutil
 
         name = self._name(tokens)
-        if name in self.index and (self.dir / f"{name}.safetensors").exists():
+        snap = self._index_snap.load()
+        if name in snap and (self.dir / f"{name}.safetensors").exists():
             return
         tmps = []
         try:
             from . import state_codec
 
             packed_cache, codec_spec = state_codec.encode_prompt_cache(cache)
-            size = sum(c.nbytes for c in packed_cache)
+            size = deduplicated_cache_nbytes([packed_cache])
             if size > self.max_bytes:  # (it would push out every snapshot, itself too: LOCALS_DISK_CACHE_GB=0 did)
                 return
             self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -451,8 +758,10 @@ class DiskPromptCache:
             os.replace(tmps[1], self.dir / f"{name}.tokens.json")
             if kind != "system":  # (a conversation's prefix: back into the prompt cache as one, not as a system prompt)
                 (self.dir / f"{name}.kind").write_text(kind)
-            self.index[name] = tuple(tokens)
-            self._prune()
+            with self._pub_lock:
+                self._writer_index[name] = tuple(tokens)
+                self._prune_locked()
+                self._publish_index()
         except Exception as e:  # noqa: BLE001  # a cache that cannot be saved is only a slower restart
             import sys
 
@@ -461,25 +770,40 @@ class DiskPromptCache:
             print(f"locals: the system prompt was not saved to disk ({type(e).__name__}: {e})", file=sys.stderr, flush=True)
 
     def _prune(self) -> None:
-        """The oldest snapshots go past ``max_bytes``, across every model's folder (the cap was per model, and a
-        model served once kept its 4 GB for good); a folder left empty goes too."""
+        with self._pub_lock:
+            self._prune_locked()
+            self._publish_index()
+
+    def _prune_locked(self) -> None:
+        """Prune oldest snapshots past ``max_bytes`` across all model folders, retaining the newest
+        ``system`` snapshot per model directory unless removing them is required to stay under ``max_bytes``."""
         root = self.dir.parent
-        files = []
+        newest_sys: Dict[object, Tuple[float, object]] = {}
+        entries = []
         for f in root.glob("*/*.safetensors"):
             try:
-                files.append((f.stat().st_mtime, f.stat().st_size, f))
+                st = f.stat()
             except OSError:
-                pass
-        files.sort()
-        total = sum(size for _, size, _ in files)
-        while files and total > self.max_bytes:
-            _, size, f = files.pop(0)
+                continue
+            name = f.name[: -len(".safetensors")]
+            is_sys = not (f.parent / f"{name}.kind").exists()
+            entries.append((st.st_mtime, st.st_size, is_sys, f))
+            if is_sys:
+                prev = newest_sys.get(f.parent)
+                if prev is None or st.st_mtime > prev[0]:
+                    newest_sys[f.parent] = (st.st_mtime, f)
+        protected = {f for _, f in newest_sys.values()}
+        # Pass 1: prune non-system ("user") and superseded system snapshots oldest-first; Pass 2: newest-system.
+        entries.sort(key=lambda e: (1 if e[3] in protected else 0, e[0]))
+        total = sum(size for _, size, _, _ in entries)
+        while entries and total > self.max_bytes:
+            _, size, _, f = entries.pop(0)
             total -= size
             name = f.name[: -len(".safetensors")]
             for g in (f, f.parent / f"{name}.tokens.json", f.parent / f"{name}.kind"):
                 g.unlink(missing_ok=True)
             if f.parent == self.dir:
-                self.index.pop(name, None)
+                self._writer_index.pop(name, None)
             elif not any(f.parent.iterdir()):
                 f.parent.rmdir()
 
@@ -487,7 +811,7 @@ class DiskPromptCache:
         """Load the longest saved snapshot that the prompt starts with into ``lru``, unless
         ``lru`` already holds as much; returns its length (0: nothing loaded)."""
         best, n = None, 0
-        for name, toks in self.index.items():
+        for name, toks in self._index_snap.load().items():
             if n < len(toks) < len(prompt) and tuple(prompt[: len(toks)]) == toks:
                 best, n = name, len(toks)
         if best is None:
@@ -516,16 +840,15 @@ class DiskPromptCache:
         except Exception:  # noqa: BLE001  # a file that does not load (cut short, an older format): forgotten
             for g in (self.dir / f"{best}.safetensors", self.dir / f"{best}.tokens.json", self.dir / f"{best}.kind"):
                 g.unlink(missing_ok=True)
-            self.index.pop(best, None)
+            self._drop_index(best)
             return 0
-
 
     def load(self, prompt, least: int = 0):
         """The longest saved snapshot the prompt starts with, longer than ``least`` tokens, as a request's own cache
         and its length; None if there is none (or its file does not load: forgotten). For a state the prompt cache
         cannot hold: a 32k-token conversation's is 1.4 GB on Inkling 2, whose prompt cache on a 24 GB Mac is 1.25."""
         best, n = None, least
-        for name, toks in self.index.items():
+        for name, toks in self._index_snap.load().items():
             if n < len(toks) < len(prompt) and tuple(prompt[: len(toks)]) == toks:
                 best, n = name, len(toks)
         if best is None:
@@ -541,7 +864,7 @@ class DiskPromptCache:
         except Exception:  # noqa: BLE001
             for g in (self.dir / f"{best}.safetensors", self.dir / f"{best}.tokens.json", self.dir / f"{best}.kind"):
                 g.unlink(missing_ok=True)
-            self.index.pop(best, None)
+            self._drop_index(best)
             return None
 
 
@@ -603,6 +926,47 @@ def chain_cache(max_size: int, max_bytes: int, *, compress_states: bool = True):
         def __init__(self, *, max_size: int, max_bytes: int, compress_states: bool = True):
             super().__init__(max_size=max_size, max_bytes=max_bytes)
             self._compress_states = bool(compress_states)
+            self._prefix_refs: Dict[int, List[int]] = {}
+
+        @staticmethod
+        def _entry_parts(prompt_cache):
+            own = 0
+            prefixes: Dict[int, int] = {}
+            for c in prompt_cache:
+                if isinstance(c, SplitKVCache):
+                    own += c.tail_nbytes
+                    if c.prefix is not None:
+                        prefixes[id(c.prefix)] = c.prefix_nbytes
+                else:
+                    own += getattr(c, "nbytes", 0)
+            return own, prefixes
+
+        def _bill_entry(self, prompt_cache, cache_type: str) -> int:
+            own, prefixes = self._entry_parts(prompt_cache)
+            delta = own
+            for pid, pbytes in prefixes.items():
+                rec = self._prefix_refs.get(pid)
+                if rec is None:
+                    self._prefix_refs[pid] = [1, pbytes]
+                    delta += pbytes
+                else:
+                    rec[0] += 1
+            self._n_bytes += delta
+            self._n_bytes_by_type[cache_type] += delta
+            return own + sum(prefixes.values())
+
+        def _unbill_entry(self, entry) -> None:
+            own, prefixes = self._entry_parts(entry.prompt_cache)
+            delta = own
+            for pid, pbytes in prefixes.items():
+                rec = self._prefix_refs.get(pid)
+                if rec is not None:
+                    rec[0] -= 1
+                    if rec[0] <= 0:
+                        del self._prefix_refs[pid]
+                        delta += pbytes
+            self._n_bytes = max(0, self._n_bytes - delta)
+            self._n_bytes_by_type[entry.cache_type] = max(0, self._n_bytes_by_type[entry.cache_type] - delta)
 
         def fetch_nearest_cache(self, model, tokens):
             cache, rest = super().fetch_nearest_cache(model, tokens)
@@ -610,24 +974,79 @@ def chain_cache(max_size: int, max_bytes: int, *, compress_states: bool = True):
                 state_codec.decode_prompt_cache(cache)
             return cache, rest
 
+        def promote_user(self, model, tokens) -> bool:
+            """Promote an exact ``assistant`` entry at ``tokens`` to ``user`` (zero copy) and drop
+            strictly shorter ``user``/``assistant`` prefixes, keeping ``system`` entries intact."""
+            res = self._trie.search(model, tokens)
+            if res.exact is None or len(res.exact) != len(tokens):
+                return False
+            entry = self._trie.get(res.model, res.exact)
+            if entry is None or entry.cache_type != "assistant":
+                return False
+            self._n_bytes_by_type["assistant"] = max(0, self._n_bytes_by_type["assistant"] - entry.nbytes)
+            entry.cache_type = "user"
+            self._n_bytes_by_type["user"] += entry.nbytes
+            self._lru.remove(model, tokens)
+            self._lru.push(model, tokens, "user")
+            for n, p_entry in self._trie.pop_prefixes(model, tokens):
+                if p_entry.cache_type not in ("assistant", "user"):
+                    self._trie.add(model, tokens[:n], p_entry)
+                    continue
+                self._unbill_entry(p_entry)
+                self._lru.remove(model, tokens[:n])
+            return True
+
         def insert_cache(self, model, tokens, prompt_cache, *, cache_type="assistant"):
             if self._compress_states:
                 prompt_cache, _ = state_codec.encode_prompt_cache(prompt_cache)
-            super().insert_cache(model, tokens, prompt_cache, cache_type=cache_type)
-            if cache_type == "system" or can_trim_prompt_cache(prompt_cache):
-                return
-            node = self._trie._trie.get(model)
-            for t in tokens:  # still there (a small cache may have evicted it at once)?
-                node = node.get(t) if node is not None else None
-            if node is None or "__value__" not in node:
-                return
-            for n, entry in self._trie.pop_prefixes(model, tokens):
-                if not (entry.cache_type == "assistant" or (entry.cache_type == "user" and cache_type == "user")):
-                    self._trie.add(model, tokens[:n], entry)  # kept, its place in the LRU unchanged
-                    continue
-                self._n_bytes -= entry.nbytes
-                self._n_bytes_by_type[entry.cache_type] -= entry.nbytes
-                self._lru.remove(model, tokens[:n])
+            entry = LRUPromptCache.CacheEntry(prompt_cache, 0, cache_type)
+            entry.nbytes = self._bill_entry(prompt_cache, cache_type)
+            prev = self._trie.add(model, tokens, entry)
+            if prev is not None:
+                self._unbill_entry(prev)
+                self._lru.remove(model, tokens)
+            self._lru.push(model, tokens, cache_type)
+
+            if can_trim_prompt_cache(prompt_cache):
+                for prefix_len, p_entry in self._trie.pop_prefixes(model, tokens):
+                    self._unbill_entry(p_entry)
+                    self._lru.remove(model, tokens[:prefix_len])
+            elif cache_type != "system":
+                node = self._trie._trie.get(model)
+                for t in tokens:
+                    node = node.get(t) if node is not None else None
+                if node is not None and "__value__" in node:
+                    for n, p_entry in self._trie.pop_prefixes(model, tokens):
+                        if not (p_entry.cache_type == "assistant" or (p_entry.cache_type == "user" and cache_type == "user")):
+                            self._trie.add(model, tokens[:n], p_entry)
+                            continue
+                        self._unbill_entry(p_entry)
+                        self._lru.remove(model, tokens[:n])
+
+            while len(self._lru) > self.max_size:
+                m, toks = self._lru.pop()
+                popped = self._trie.pop(m, toks)
+                if popped is not None:
+                    self._unbill_entry(popped)
+            while self._n_bytes > self.max_bytes and len(self._lru):
+                m, toks = self._lru.pop()
+                popped = self._trie.pop(m, toks)
+                if popped is not None:
+                    self._unbill_entry(popped)
+
+        def trim_to(self, *, n_sequences: Optional[int] = None, n_bytes: Optional[int] = None):
+            n_seq = max(0, n_sequences) if n_sequences is not None else 1 << 63
+            n_byt = max(0, n_bytes) if n_bytes is not None else 1 << 63
+            while len(self._lru) > n_seq:
+                m, toks = self._lru.pop()
+                popped = self._trie.pop(m, toks)
+                if popped is not None:
+                    self._unbill_entry(popped)
+            while self._n_bytes > n_byt and len(self._lru):
+                m, toks = self._lru.pop()
+                popped = self._trie.pop(m, toks)
+                if popped is not None:
+                    self._unbill_entry(popped)
 
     return ChainCache(max_size=max_size, max_bytes=max_bytes, compress_states=compress_states)
 
@@ -637,6 +1056,26 @@ _SLOT_WAIT = 4  # steps a finished row's slot waits for a request (its client's 
 # an earlier reply renders as it was written, that prefix is the finished row of the turn before, a token or two short
 # of the checkpoint, and every request of an agent put one more copy of its state into the prompt cache for nothing.
 _CP_GAP = 32
+
+
+class _OutView:
+    """O(1) sequence view over ``r.out`` avoiding O(N^2) ``tuple(r.out)`` copies on every decode step."""
+
+    __slots__ = ("_buf",)
+
+    def __init__(self, buf: List[int]) -> None:
+        self._buf = buf
+
+    def __len__(self) -> int:
+        return len(self._buf)
+
+    def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            return tuple(self._buf[idx])
+        return self._buf[idx]
+
+    def __iter__(self):
+        return iter(self._buf)
 
 
 class _FreedSlot:
@@ -701,6 +1140,16 @@ class HybridBatchEngine(BatchEngine):
         self._next_trim = 0  # the step of the next growth trim (_growth_trim)
         self._reads: Dict[int, int] = {}  # tokens per prefill pass (power of 2) -> most bytes one needed
         self._chunk_own = getattr(self.lm, "prefill_chunk_tokens", None)  # the model's own chunk, if it sets one
+        self.interleave_chunk = int(os.environ.get("LOCALS_INTERLEAVE_CHUNK", str(self._chunk_own or 512)))
+        self.interleave_decode_steps = max(1, int(os.environ.get("LOCALS_INTERLEAVE_DECODE_STEPS", "4")))
+        self._interleave_ok = False
+        self._base_memory_limit = 0
+        self._gpu_memory_limit = 0
+        self._memory_margin = 0
+        self._last_os_check = 0.0
+        self._os_headroom = None
+        self._has_ple = None
+        self._probe = None
         self.disk = None  # a DiskPromptCache: system-prompt snapshots kept across restarts
         self.parks = False  # some controllers park their rows (see "parked rows" below): set by the service
         import threading
@@ -742,6 +1191,9 @@ class HybridBatchEngine(BatchEngine):
         return cache, []
 
     def _snapshot(self, key: Tuple[int, ...], cache) -> None:
+        if split_kv_enabled() and len(key) >= split_threshold(2):
+            promoted = promote_prompt_cache(cache, self.lm, concurrency=2, prefix_len=len(key))
+            cache[:] = promoted
         self.snapshots[key] = copy.deepcopy(cache)
         while len(self.snapshots) > self.max_snapshots:
             self.snapshots.popitem(last=False)
@@ -770,21 +1222,60 @@ class HybridBatchEngine(BatchEngine):
                 pos = lcp
         return cache, tokens[pos:]
 
+    def _probe_cache(self):
+        """Run one 1-token dry probe (cached) to measure exact per-layer KV widths and fixed per-row state."""
+        if self._probe is None:
+            self._probe = False
+            try:
+                cache = make_prompt_cache(self.model)
+                self.lm.model(mx.array([[100]]), cache)
+                mx.eval([c.state for c in cache])
+                self._probe = cache
+            except Exception:  # noqa: BLE001
+                self._probe = False
+        return self._probe if self._probe is not False else None
+
     def _kv_bytes_per_token(self) -> int:
-        """KV-cache bytes one token adds (attention layers only; recurrent state is fixed)."""
+        """KV-cache bytes one token adds (attention + indexer layers; excludes compacted MultipoleKVCache)."""
         if self._kv_tok is None:
+            probe = self._probe_cache()
+            if probe is not None:
+                bpt = 0
+                n_kv = 0
+                for c in probe:
+                    if not isinstance(c, KVCache) or getattr(c, "_mp", None) is not None:
+                        continue
+                    n_kv += 1
+                    k, v = c.keys, c.values
+                    if k is None or v is None:
+                        continue
+                    if isinstance(k, tuple) and getattr(c, "bits", None) == 8 and getattr(c, "group_size", None) == 64:
+                        per_el = (k[0].shape[3] + k[0].shape[3] * 4 // 64) * k[0].shape[1]
+                        per_el_v = (v[0].shape[3] + v[0].shape[3] * 4 // 64) * v[0].shape[1]
+                        bpt += per_el + per_el_v
+                    else:
+                        bpt += k.shape[1] * k.shape[3] * k.dtype.size + v.shape[1] * v.shape[3] * v.dtype.size
+                if bpt > 0:
+                    self._kv_layers = max(1, n_kv)
+                    self._kv_tok = bpt
+                    return self._kv_tok
             a = self.lm.args
             a = getattr(a, "text_config", None) or a
             get = (lambda k, d=None: a.get(k, d)) if isinstance(a, dict) else (lambda k, d=None: getattr(a, k, d))
             caches = make_prompt_cache(self.model)
-            n_kv = sum(1 for c in caches if isinstance(c, KVCache))
-            # 8-bit keys and values (locals/qkv.py): a byte each, plus a bf16 scale and bias a group of 64
+            n_kv = sum(1 for c in caches if isinstance(c, KVCache) and getattr(c, "_mp", None) is None)
             n_q = sum(1 for c in caches if getattr(c, "bits", None) == 8 and getattr(c, "group_size", None) == 64)
             heads = get("num_key_value_heads") or get("num_attention_heads") or 8
             dim = get("head_dim") or (get("hidden_size", 4096) // (get("num_attention_heads") or 32))
-            per = 2 * heads * dim  # keys and values of one layer, from the config
-            # the widest attention layer's own projections, where they are separate (Gemma 4's full-attention
-            # layers have 512-wide heads where the config says 256: the estimate was half the truth)
+            per = 2 * heads * dim
+            ix_h = get("indexer_kv_heads")
+            ix_d = get("indexer_head_dim")
+            if ix_h and ix_d and _model_family(self.lm) == "qwen4_moe":
+                n_attn = max(1, n_kv // 2)
+                n_ix = n_kv - n_attn
+                self._kv_layers = max(1, n_kv + n_q)
+                self._kv_tok = n_attn * per * 2 + n_ix * (2 * ix_h * ix_d * 2)
+                return self._kv_tok
             for _, m in self.lm.named_modules():
                 k, v = getattr(m, "k_proj", None), getattr(m, "v_proj", None)
                 if k is not None and v is not None and hasattr(k, "weight") and hasattr(v, "weight"):
@@ -800,9 +1291,9 @@ class HybridBatchEngine(BatchEngine):
         if self._row_bytes is None:
             self._row_bytes = 0
             try:
-                cache = make_prompt_cache(self.model)
-                self.lm.model(mx.array([[100]]), cache)
-                mx.eval([c.state for c in cache])
+                cache = self._probe_cache()
+                if cache is None:
+                    return 0
                 fixed = 0
                 for c in cache:
                     if isinstance(c, KVCache):
@@ -876,6 +1367,44 @@ class HybridBatchEngine(BatchEngine):
         self._kv_bytes_per_token()  # sets _kv_layers
         return after - n * top + after // self._kv_layers
 
+    def _refresh_os_headroom(self, lru=None) -> None:
+        """Poll OS memory headroom (throttled >= 0.25s) and clamp memory_limit/wired_limit before macOS swaps."""
+        if not self.memory_limit:
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_last_os_check", 0.0) < 0.25:
+            return
+        self._last_os_check = now
+        try:
+            from . import os_mem
+
+            fn = getattr(self, "_os_headroom", None) or os_mem.read_mem_snapshot
+            snap = fn()
+        except Exception:  # noqa: BLE001
+            return
+        margin = getattr(self, "_memory_margin", 0)
+        cap = getattr(self, "_gpu_memory_limit", 0) or self.memory_limit
+        if snap.pressure_level >= os_mem.PRESSURE_CRITICAL:
+            if lru is not None and len(lru):
+                lru.trim_to(n_bytes=0)
+            if self.snapshots:
+                self.snapshots.clear()
+            mx.clear_cache()
+            import gc
+
+            gc.collect()
+            self.memory_limit = min(cap, mx.get_active_memory())
+            return
+        clamped = max(0, snap.effective_limit_bytes - margin)
+        self.memory_limit = min(cap, clamped)
+        if snap.pressure_level >= os_mem.PRESSURE_WARN and lru is not None and len(lru):
+            over = mx.get_active_memory() - self.memory_limit
+            if over > 0:
+                lru.trim_to(n_bytes=max(0, lru.nbytes - over))
+                mx.clear_cache()
+        if getattr(self, "_os_headroom", None) is None and getattr(self, "_gpu_memory_limit", 0):
+            os_mem.set_clamped_wired_limit(hysteresis_bytes=512 << 20)
+
     def _growth_trim(self, n_rows: int, positions: int = 32) -> None:
         """Every 32 steps: the rows' KV grows every step, past what their admission counted, so room for the next
         ``positions`` of each comes out of the prompt cache now, before Metal runs out (which fails every row).
@@ -884,6 +1413,7 @@ class HybridBatchEngine(BatchEngine):
         lru = getattr(self, "_serve_lru", None)
         if lru is not None and self.memory_limit and _GROWTH_TRIM and self.counters["steps"] >= self._next_trim:
             self._next_trim = self.counters["steps"] + 32  # (a multiple of 32 can be passed by in a lone row's passes)
+            self._refresh_os_headroom(lru)
             self._trim_for(lru, n_rows * positions * self._kv_bytes_per_token())
 
     def _keep_reply(self, r, n: int, cache) -> None:
@@ -891,16 +1421,38 @@ class HybridBatchEngine(BatchEngine):
         _keep_reply_state(r, n, cache, compress=compress)
         self._reply_bytes = max(self._reply_bytes, sum(c.nbytes for c in r.reply_state[1] if c is not None))
 
-    def _room_for_copy(self, lru, positions: int) -> bool:
-        """Whether a checkpoint's copy of a request's cache can be kept: the copy shares the request's KV
-        buffers, so the request's next write copies them, and ``positions`` (its prompt) of KV then exist
-        twice. Near the context limit that is past the GPU's memory; the copy is then left out (it is only
-        a prompt-cache entry)."""
+    def _room_for_copy(self, lru, positions: int, concurrency: int = 1) -> bool:
+        """Whether a checkpoint's copy of a request's cache can be kept: with SplitKVCache, freezing the
+        prefix triggers zero CoW on the prefix; otherwise ``positions`` of KV exist twice on the next write."""
         if not self.memory_limit:
             return True
+        if split_kv_enabled() and positions >= split_threshold(concurrency):
+            need = self._row_state() + (64 << 20)
+            self._trim_for(lru, need)
+            return mx.get_active_memory() + need <= self.memory_limit
         need = positions * self._kv_bytes_per_token() + self._admit_bytes(0, PREFILL_TOKENS)
         self._trim_for(lru, need)
         return mx.get_active_memory() + need <= self.memory_limit
+
+    def _copies_kv_bytes(self, r, kv: int, lru, concurrency: int = 1) -> int:
+        """Actual KV + fixed-state bytes checkpoints of ``r`` will allocate in RAM (skips zero-CoW SplitKV
+        prefixes and Inkling checkpoints that outgrow ``lru`` and spill to SSD)."""
+        total = 0
+        ink = self._inkling()
+        lru_cap = getattr(lru, "max_bytes", 0) if lru is not None else 0
+        split_on = split_kv_enabled()
+        thresh = split_threshold(concurrency)
+        for cp, kind in getattr(r, "checkpoints", None) or ():
+            if kind == "reply":
+                continue
+            if ink and lru_cap and cp * kv + self._row_state() > lru_cap:
+                continue
+            if split_on and cp >= thresh:
+                if ink:
+                    total += self._row_state()
+                continue
+            total += cp * kv + (self._row_state() if ink else 0)
+        return total
 
     def _fits(self, lru, r, held: int, rows: int = 1, tokens: int = 0) -> bool:
         """Whether admitting ``r`` (its whole prompt uncached, at worst) can fit under ``memory_limit`` once the
@@ -908,23 +1460,26 @@ class HybridBatchEngine(BatchEngine):
         prompts, ``tokens`` of them, are read together."""
         if not self.memory_limit:
             return True
-        copies = _copies(r)
-        need = ((len(r.prompt) * (1 + copies) + held) * self._kv_bytes_per_token() + self._copies_state(copies)
-                + self._admit_bytes(rows, tokens or len(r.prompt)) + _replies(r) * self._reply_bytes)
+        self._refresh_os_headroom(lru)
+        kv = self._kv_bytes_per_token()
+        if split_kv_enabled() or self._inkling():
+            cp_bytes = self._copies_kv_bytes(r, kv, lru, concurrency=max(1, rows))
+            need = (len(r.prompt) + held) * kv + cp_bytes + self._admit_bytes(rows, tokens or len(r.prompt)) + _replies(r) * self._reply_bytes
+        else:
+            copies = _copies(r)
+            need = ((len(r.prompt) * (1 + copies) + held) * kv + self._copies_state(copies)
+                    + self._admit_bytes(rows, tokens or len(r.prompt)) + _replies(r) * self._reply_bytes)
         return need <= self.memory_limit - (mx.get_active_memory() - (lru.nbytes if lru is not None else 0))
 
-    def _make_room(self, lru, tokens: int, copies: int, held: int, rows: int = 1, read: Optional[int] = None) -> None:
+    def _make_room(self, lru, tokens: int, copies: int, held: int, rows: int = 1, read: Optional[int] = None,
+                   extra_bytes: int = 0) -> None:
         """Drop least-valuable prompt-cache entries until an admission fits under
         ``memory_limit``: a Metal out-of-memory error fails every request in
-        flight, a cache miss only costs a prefill. The admission needs KV for
-        ``tokens`` new prompt tokens plus ``copies`` checkpoint copies of them,
-        ``held`` more positions (the merge into the running batch:
-        _merge_tokens) and the prefill transient (attention scores, bounded by
-        PREFILL_SCORES) of the ``read`` tokens not found in the prompt cache (all of them where not given)."""
+        flight, a cache miss only costs a prefill."""
         if not self.memory_limit or lru is None:
             return
         self._trim_for(lru, (tokens * (1 + copies) + held) * self._kv_bytes_per_token() + self._copies_state(copies)
-                       + self._admit_bytes(rows, tokens if read is None else read))
+                       + extra_bytes + self._admit_bytes(rows, tokens if read is None else read))
 
     def _copies_state(self, copies: int) -> int:
         """(Inkling 2 only) Bytes ``copies`` checkpoint copies hold of the state that does not grow: its 40 windows
@@ -937,6 +1492,7 @@ class HybridBatchEngine(BatchEngine):
         bytes fit under ``memory_limit``."""
         if not self.memory_limit or lru is None:
             return
+        self._refresh_os_headroom(lru)
         over = mx.get_active_memory() + need - self.memory_limit
         if over > 0:
             import gc
@@ -995,7 +1551,7 @@ class HybridBatchEngine(BatchEngine):
         starts = caches
         lens = [len(r) for r in rests]
         L = max(lens)
-        if len(caches) == 1 and _cached(caches[0]) > 0 and any(isinstance(c, KVCache) and c.keys is not None for c in caches[0]):
+        if len(caches) == 1 and _cached(caches[0]) > 0 and any(isinstance(c, KVCache) and (isinstance(c, SplitKVCache) or c.keys is not None) for c in caches[0]):
             # One prompt continuing a cached prefix: grow its own buffers to the final length
             # (layer by layer) and use them as the batch cache, instead of copying the whole
             # prefix into a new batch buffer first (a 36k-token prefix of a full-attention 3B
@@ -1010,6 +1566,9 @@ class HybridBatchEngine(BatchEngine):
         for c in cache:
             if isinstance(c, ArraysCache):
                 c.left_padding = None  # merge of empty caches sets zeros, which would mask out `lengths`
+                _clear_host_last(c)
+            elif isinstance(c, BatchKVCache):
+                _sync_host_pads(c)
         if L == 0:
             return cache
         x = mx.array([r + [0] * (L - len(r)) for r in rests])
@@ -1353,8 +1912,11 @@ class HybridBatchEngine(BatchEngine):
             and getattr(mtp, "_fold", None) is not None
         )
         fsm = self._ensure_spec_fsm(r)
+        out_view = getattr(r, "_out_view", None)
+        if out_view is None or out_view._buf is not r.out:
+            out_view = r._out_view = _OutView(r.out)
         plan = fsm.dispatch(
-            RoundRequested(tuple(r.out), r.out[-1] if r.out else 0, r.max_tokens - len(r.out), has_mtp)
+            RoundRequested(out_view, r.out[-1] if r.out else 0, r.max_tokens - len(r.out), has_mtp)
         ).plan
         if plan is None or not plan.try_model:
             return self._solo_lookup_draft(r, cache)
@@ -1914,7 +2476,7 @@ class HybridBatchEngine(BatchEngine):
         row = []
         for c in cache:
             if isinstance(c, BatchKVCache):
-                pad, n = int(c.left_padding[i].item()), c._idx
+                pad, n = _host_pad_at(c, i), c._idx
                 kv = KVCache()
                 kv.keys, kv.values = c.keys[i:i + 1, :, pad:n - k, :], c.values[i:i + 1, :, pad:n - k, :]
                 kv.offset = n - k - pad
@@ -1935,6 +2497,7 @@ class HybridBatchEngine(BatchEngine):
                 for j, x in enumerate(rc.cache):
                     if x is not None:
                         c.cache[j][i:i + 1] = x
+                _clear_host_last(c)
         self.counters["absorbed"] = self.counters.get("absorbed", 0) + E
         return E
 
@@ -1954,6 +2517,7 @@ class HybridBatchEngine(BatchEngine):
                 one = mx.where(mx.arange(c.left_padding.shape[0]) == i, k, 0)
                 c.left_padding = c.left_padding + one.astype(c.left_padding.dtype)
                 c.offset = c.offset - one.astype(c.offset.dtype)
+                _sync_host_pads(c)
 
     @staticmethod
     def _place(cache, i: int, merged, j: int) -> bool:
@@ -1961,6 +2525,8 @@ class HybridBatchEngine(BatchEngine):
         values at the batch's end (as an appended row's: the slot's positions before them are left padding), its
         recurrent states as they are. False, with nothing written, if it is longer than the batch."""
         for c, m in zip(cache, merged):
+            if isinstance(c, SharedBatchSplitKVCache):
+                return False
             if isinstance(c, BatchKVCache):
                 if c.keys is None or m.keys is None or int(m.offset[j].item()) > c._idx:
                     return False
@@ -1968,17 +2534,19 @@ class HybridBatchEngine(BatchEngine):
                 return False
         for c, m in zip(cache, merged):
             if isinstance(c, BatchKVCache):
-                n, p, e = int(m.offset[j].item()), int(m.left_padding[j].item()), c._idx
+                n, p, e = int(m.offset[j].item()), _host_pad_at(m, j), c._idx
                 c.keys[i:i + 1, :, e - n:e, :] = m.keys[j:j + 1, :, p:p + n, :]
                 c.values[i:i + 1, :, e - n:e, :] = m.values[j:j + 1, :, p:p + n, :]
                 one = mx.arange(c.left_padding.shape[0]) == i
                 c.left_padding = mx.where(one, e - n, c.left_padding).astype(c.left_padding.dtype)
                 c.offset = mx.where(one, n, c.offset).astype(c.offset.dtype)
+                _sync_host_pads(c)
                 place_batch_multipole(c, i, m, j)
             else:
                 for k, a in enumerate(m.cache):
                     if a is not None:
                         c.cache[k][i:i + 1] = a[j:j + 1]
+                _clear_host_last(c)
         return True
 
     @staticmethod
@@ -1986,12 +2554,16 @@ class HybridBatchEngine(BatchEngine):
         """The batch's left padding every row has (a reused slot's row is shorter than the one it replaced: no
         filter shifts the rows left), cut once it is a buffer step."""
         for c in cache:
-            if isinstance(c, BatchKVCache) and c.keys is not None:
-                m = int(mx.min(c.left_padding).item())
+            if isinstance(c, SharedBatchSplitKVCache):
+                c.compact()
+            elif isinstance(c, BatchKVCache) and c.keys is not None:
+                hp = getattr(c, "_host_pads", None)
+                m = min(hp[1]) if (hp is not None and hp[0] is c.left_padding) else int(mx.min(c.left_padding).item())
                 if m >= BatchKVCache.step:
                     c.keys, c.values = c.keys[..., m:, :], c.values[..., m:, :]
                     c._idx -= m
                     c.left_padding = c.left_padding - m
+                    _sync_host_pads(c)
 
     def _skip_parked(self, r, from_held: bool, dead: set, y: int) -> bool:
         """Whether a row's sample is to be dropped: it is parked, or the step held it (what it sampled follows
@@ -2070,7 +2642,8 @@ class HybridBatchEngine(BatchEngine):
         hl = h[:, -1:, :]
         if g is None:
             eff_t = self._specs(budget[0], temp) if budget is not None else temp
-            if eff_t == 0:
+            is_greedy = (eff_t == 0) or (isinstance(eff_t, list) and all(t == 0 for t, _, _, _ in eff_t))
+            if is_greedy:
                 mod = head_module(self.lm)
                 raw = (mod.as_linear(hl) if mod is self.lm.model.embed_tokens else mod(hl))[:, 0]
                 unpadded = getattr(getattr(self.lm, "args", None), "text", None)
@@ -2078,6 +2651,7 @@ class HybridBatchEngine(BatchEngine):
                 if unpadded and unpadded < raw.shape[-1]:
                     raw = raw[:, :unpadded]
                 return mx.argmax(raw, axis=-1)
+            return self._sample(self._head(hl), eff_t)
         return self._pick(self._head(hl), g, temp, budget)
 
     def _launch(self, cache, x: mx.array, g, temp: float, budget, filling: List[dict], lru, lru_key) -> mx.array:
@@ -2086,7 +2660,11 @@ class HybridBatchEngine(BatchEngine):
         with the step (the filling cache)."""
         # the prompt with the fewest tokens left first: a 3k-token request that arrived during a 31k-token one waited
         # for all of it (a minute) in arrival order; the long one loses the short one's few seconds
-        e = min((e for e in filling if e["pos"] < e["end"]), key=lambda e: e["end"] - e["pos"], default=None)
+        e = (
+            min((e for e in filling if e["pos"] < e["end"]), key=lambda e: e["end"] - e["pos"], default=None)
+            if self._mix_ok
+            else None
+        )
         if e is None:
             self._fill_eval = []
             return self._launch1(cache, x, g, temp, budget)
@@ -2119,6 +2697,12 @@ class HybridBatchEngine(BatchEngine):
             self._mix_t = now
         return out
 
+    def _uses_ple(self) -> bool:
+        if self._has_ple is None:
+            layers = getattr(getattr(self.lm, "model", None), "layers", None) or ()
+            self._has_ple = any("ple" in l for l in layers)
+        return self._has_ple
+
     def _checkpoint(self, e: dict, lru, lru_key) -> None:
         """A filling request reached its next checkpoint: keep a copy of its cache there."""
         cp, kind = e["cps"].pop(0)
@@ -2128,18 +2712,53 @@ class HybridBatchEngine(BatchEngine):
         if kind == "reply":
             self._keep_reply(r, cp, c)
             return
-        if not self._room_for_copy(lru, len(r.prompt)):
-            return
-        from . import state_codec
+        ink = self._inkling()
+        if lru is not None and not (ink and _outgrows(lru, c)) and self._room_for_copy(lru, cp):
+            from . import state_codec
 
-        # Encode recurrent states once and share across memory LRU and DiskPromptCache (avoids double encode + 60 MB deepcopy).
-        packed, _ = state_codec.encode_prompt_cache(c)
-        lru_copy = [x if getattr(x, "_int8_g32_slots", None) else copy.deepcopy(x) for x in packed]
-        lru.insert_cache(lru_key, list(r.prompt[:cp]), lru_copy, cache_type=kind)
-        if kind == "system" and self.disk is not None:
-            self.disk.save(list(r.prompt[:cp]), packed)
+            src = c
+            if split_kv_enabled() and cp >= split_threshold(1):
+                src = promote_prompt_cache(src, self.lm, concurrency=1, prefix_len=cp)
+                e["cache"] = src
+            if getattr(lru, "_compress_states", True):
+                src, _ = state_codec.encode_prompt_cache(src)
+                lru_copy = [x if getattr(x, "_int8_g32_slots", None) else copy.deepcopy(x) for x in src]
+            else:
+                lru_copy = copy.deepcopy(src)
+            lru.insert_cache(lru_key, list(r.prompt[:cp]), lru_copy, cache_type="user" if kind == "shared" else kind)
+        if self.disk is not None:
+            if kind == "system":
+                self.disk.enqueue_save(list(r.prompt[:cp]), c, kind="system")
+            elif ink and kind in ("user", "shared"):
+                base_every = getattr(self.lm, "disk_checkpoint_tokens", None)
+                if base_every:
+                    every = max(base_every, min(16384, cp // 8))
+                    if cp - self.disk.longest(list(r.prompt[:cp]) + [-1]) >= every:
+                        self.disk.enqueue_save(list(r.prompt[:cp]), c, kind="user")
         if os.environ.get("LOCALS_PREFILL_LOG"):
             print(f"[checkpoint] {kind} at {cp} (mixed; disk {'on' if self.disk is not None else 'off'})", flush=True)
+
+    def _step_interleave(self, filling: List[dict], lru, lru_key) -> None:
+        """Advance one bounded prefill chunk for the shortest-remaining filling request while rows decode."""
+        e = min((e for e in filling if e["pos"] < e["end"]), key=lambda e: e["end"] - e["pos"], default=None)
+        if e is None:
+            return
+        r, c = e["r"], e["cache"]
+        stop = e["cps"][0][0] if e["cps"] else e["end"]
+        if e["reserved"] < stop and any(isinstance(l, KVCache) and (getattr(l, "keys", None) is not None or isinstance(l, SplitKVCache)) for l in c):
+            _reserve(c, stop)
+            e["reserved"] = stop
+        cap = min(self.interleave_chunk, self.prefill_tokens or self.interleave_chunk)
+        n = max(1, min(cap, stop - e["pos"], prefill_chunk(e["pos"], 1, cap, self._prefill_scores, self._prefill_cap)))
+        a0 = mx.get_active_memory()
+        _reset_peak()
+        n = self._read_chunk(c, lambda k: self.lm.model(mx.array([r.prompt[e["pos"] : e["pos"] + k]]), c), n)
+        self._note_read(n if _reads_by_size(self) else cap, mx.get_peak_memory() - a0)
+        e["pos"] += n
+        self.counters["interleaved_chunks"] = self.counters.get("interleaved_chunks", 0) + 1
+        self.counters["prefill_tokens"] += n
+        if e["cps"] and e["pos"] == e["cps"][0][0]:
+            self._checkpoint(e, lru, lru_key)
 
     def _fill_checkpoints(self, e: dict, lru, lru_key, stop=None) -> bool:
         """Prefill a filling request up to its remaining checkpoints at once (no rows decode alongside). False if
@@ -2295,6 +2914,8 @@ class HybridBatchEngine(BatchEngine):
             from . import mixed
 
             self._mix_ok = self.mix_chunk > 0 and mixed.supported(self.lm.model)
+        self._interleave_ok = (not self._mix_ok) and self.interleave_chunk > 0
+        interleave_left = 0
         dead: set = set()
         cache, g, cur = None, None, None  # g: states masking the in-flight sample
         steps = nrows = 0
@@ -2339,11 +2960,16 @@ class HybridBatchEngine(BatchEngine):
                 mx.eval([c.state for c in row])
                 reply = _reply_entry(r, row)
                 if reply is None:
-                    lru.insert_cache(lru_key, list(r.prompt[:-1]) + r.fed, row)
+                    toks_done = list(r.prompt[:-1]) + r.fed
+                    if split_kv_enabled() and len(toks_done) >= split_threshold(1):
+                        row = promote_prompt_cache(row, self.lm, concurrency=1)
+                    lru.insert_cache(lru_key, toks_done, row)
                 else:
                     # where the next request continues instead of the whole row: the template writes the reply
                     # differently from the open turn, so the row is no prefix of the next request; and its KV,
                     # views of the row's buffers, would count twice in the prompt cache's bytes next to the row
+                    if split_kv_enabled() and r.reply_state[0] >= split_threshold(1):
+                        reply = promote_prompt_cache(reply, self.lm, concurrency=1)
                     lru.insert_cache(lru_key, list(r.prompt[: r.reply_state[0]]), reply, cache_type="assistant")
                 r.reply_state = None
             if on_done is not None:
@@ -2417,7 +3043,8 @@ class HybridBatchEngine(BatchEngine):
             freed = [r for r in rows if isinstance(r, _FreedSlot)] if self.parks else ()
             boundary = cur is None or dead or solo_next or all_parked or (queue and len(rows) - len(freed) + len(filling) < self.n_slots) or (
                 any(r.parked_steps >= _SLOT_WAIT for r in freed)) or (
-                filling and any(e["pos"] >= e["end"] or getattr(e["r"], "cancel", False) for e in filling))
+                filling and any(e["pos"] >= e["end"] or getattr(e["r"], "cancel", False) for e in filling)) or (
+                filling and self._interleave_ok and interleave_left <= 0)
             solo_next = False
             if boundary:
                 if self.parks:
@@ -2506,6 +3133,9 @@ class HybridBatchEngine(BatchEngine):
                     del ready, merged
                 # a for-loop variable outlives its loop: it would hold a cancelled or joined request's cache
                 e = gone = None
+                if filling and rows and self._interleave_ok and interleave_left <= 0:
+                    self._step_interleave(filling, lru, lru_key)
+                    interleave_left = self.interleave_decode_steps
                 if any(e["pos"] >= e["end"] for e in filling):  # prefilled in mixed passes: join the batch
                     tp = time.perf_counter()
                     ready = [e for e in filling if e["pos"] >= e["end"]]
@@ -2546,34 +3176,66 @@ class HybridBatchEngine(BatchEngine):
                                 c0, rest = got[0], list(r.prompt[got[1]:-1])
                                 r.cached_tokens = got[1]
                         found.append((c0, rest))
-                    # each request's cached prefix is a lazy copy, made during the prefill: the whole prompt counts
-                    self._make_room(lru, sum(len(r.prompt) + len(rest) * _copies(r)
-                                             + _replies(r) * self._reply_bytes // max(1, self._kv_bytes_per_token())
-                                             for r, (_, rest) in zip(new, found)), 0,
+                    # each request's cached prefix is zero-CoW shared when SplitKVCache is active
+                    kv_bpt = self._kv_bytes_per_token()
+                    ink = self._inkling()
+                    seen_p = set()
+                    need_toks = 0
+                    extra_cp = 0
+                    for r, (c0, rest) in zip(new, found):
+                        split_hit = c0 is not None and any(isinstance(c, SplitKVCache) and c.prefix is not None for c in c0)
+                        if split_hit:
+                            pids = tuple(id(c.prefix) for c in c0 if isinstance(c, SplitKVCache) and c.prefix is not None)
+                            if pids not in seen_p:
+                                seen_p.add(pids)
+                                need_toks += r.cached_tokens
+                            need_toks += len(rest) + 1
+                        else:
+                            need_toks += len(r.prompt)
+                        if split_kv_enabled() or ink:
+                            extra_cp += self._copies_kv_bytes(r, kv_bpt, lru, concurrency=max(1, len(new) + len(rows)))
+                        else:
+                            need_toks += len(rest) * _copies(r)
+                        need_toks += _replies(r) * self._reply_bytes // max(1, kv_bpt)
+                    self._make_room(lru, need_toks, 0,
                                     self._merge_tokens(rows, [len(e["r"].prompt) for e in filling] + [len(r.prompt) for r in new]),
                                     rows=len(new),
-                                    read=sum(len(rest) for _, rest in found) if _reads_by_size(self) else None)
-                    if self._mix_ok and rows and sum(len(rest) for _, rest in found) > self.mix_chunk:
+                                    read=sum(len(rest) for _, rest in found) if _reads_by_size(self) else None,
+                                    extra_bytes=extra_cp)
+                    chunk_thresh = self.mix_chunk if self._mix_ok else self.interleave_chunk
+                    if (self._mix_ok or self._interleave_ok) and rows and sum(len(rest) for _, rest in found) > chunk_thresh:
                         # the running rows decode on while these prompts are prefilled, a chunk in each step. Prompts
                         # that fit one pass are prefilled together at once instead: the rows would get a single token
                         # meanwhile, and one batch prefills several prompts faster than passes one after another.
-                        for r, (c0, rest) in zip(new, found):
+                        for k, (r, (c0, rest)) in enumerate(zip(new, found)):
                             end = len(r.prompt) - 1
+                            done = end - len(rest)
                             cps = {}  # one snapshot per position, the first kind in sorted order (as below)
-                            for cp, kind in sorted(getattr(r, "checkpoints", None) or []):
-                                if kind == "reply" and lru is not None and c0 is not None and cp == end - len(rest):
+                            raw_cps = sorted(getattr(r, "checkpoints", None) or [])
+                            if ink and lru is not None and self.share_prefix:
+                                lcps = sorted({_common(r.prompt[:end], q.prompt[:-1]) for q in new[k + 1 :] + queue})[-2:]
+                                raw_cps = sorted(raw_cps + [(n, "shared") for n in lcps if all(cp != n for cp, _ in raw_cps)])
+                            for cp, kind in raw_cps:
+                                if kind == "reply" and lru is not None and c0 is not None and cp == done:
                                     self._keep_reply(r, cp, c0)  # the cached prefix ends there (a regenerated reply)
-                                elif lru is not None and end - len(rest) < cp < end:
+                                elif lru is not None and done < cp < end + (kind == "shared"):
+                                    if ink and kind == "user" and cp - done < _CP_GAP:
+                                        if getattr(lru, "promote_user", None) and lru.promote_user(lru_key, list(r.prompt[:done])):
+                                            continue
+                                        res_d = lru._trie.search(lru_key, list(r.prompt[:done]))
+                                        if res_d.exact is not None and len(res_d.exact) == done:
+                                            continue
+                                    if kind == "shared" and cp - done < self.min_share:
+                                        continue
                                     cps.setdefault(cp, kind)
                             filling.append({"r": r, "cache": c0 if c0 is not None else make_prompt_cache(self.model),
-                                            "pos": end - len(rest), "end": end, "reserved": 0, "cps": sorted(cps.items())})
+                                            "pos": done, "end": end, "reserved": 0, "cps": sorted(cps.items())})
                         new, found = [], []
                     # every client of these prompts gone (Esc in the agent while it waits for a long prompt): the
                     # prefill stops between chunks instead of reading the prompts to their end for nobody
                     left_all = lambda: all(getattr(q, "cancel", False) for q in new)  # noqa: E731
                     # (Inkling 2 only: a prompt that waiting requests share read once, and no "user" checkpoint within
                     # _CP_GAP of the cached prefix; every other model admits as before)
-                    ink = self._inkling()
                     kept = False  # this admission put a prefix into the prompt cache: the next request looks again
                     for k, (r, (c0, rest)) in enumerate(zip(new, found)):
                         if left_all():
@@ -2601,7 +3263,11 @@ class HybridBatchEngine(BatchEngine):
                             if lru is None or not done < cp < end + (kind == "shared"):
                                 continue
                             if ink and kind == "user" and cp - done < _CP_GAP:
-                                continue  # (the cached prefix ends a few tokens before: a copy there buys nothing)
+                                if getattr(lru, "promote_user", None) and lru.promote_user(lru_key, list(r.prompt[:done])):
+                                    continue  # Turn N-1's assistant prefix promoted to user so Turn N doesn't delete it
+                                res_d = lru._trie.search(lru_key, list(r.prompt[:done]))
+                                if res_d.exact is not None and len(res_d.exact) == done:
+                                    continue  # (the cached prefix ends a few tokens before: a copy there buys nothing)
                             if kind == "shared" and cp - done < self.min_share:
                                 continue  # (so few tokens are cheaper read twice than a copy is kept)
                             # prefill to the checkpoint, keep a copy, go on from there
@@ -2616,23 +3282,29 @@ class HybridBatchEngine(BatchEngine):
                                 # values meanwhile shared with the copy, wrote them anew at its next chunk. The SSD
                                 # keeps such a prefix, below.
                                 pass
-                            elif self._room_for_copy(lru, len(r.prompt)):
+                            elif self._room_for_copy(lru, cp):
+                                if split_kv_enabled() and cp >= split_threshold(1):
+                                    c0 = promote_prompt_cache(c0, self.lm, concurrency=1, prefix_len=cp)
                                 lru.insert_cache(lru_key, list(r.prompt[:cp]), copy.deepcopy(c0),
                                                  cache_type="user" if kind == "shared" else kind)
                                 kept = ink
                             if kind == "system" and self.disk is not None:
-                                self.disk.save(list(r.prompt[:cp]), c0)
+                                self.disk.enqueue_save(list(r.prompt[:cp]), c0, kind="system")
                             elif ink and self.disk is not None and kind in ("user", "shared"):
                                 # (Inkling 2 only) A long conversation's prefix on the SSD too, every
                                 # ``disk_checkpoint_tokens`` read past the last one saved: the prompt cache holds two
                                 # or three such states beside the weights on a 24 GB Mac, and one that fell out of it
                                 # was read again at 300 tokens/s (7k tokens: 22 s; from the disk, under a second).
-                                every = getattr(self.lm, "disk_checkpoint_tokens", None)
-                                if every and cp - self.disk.longest(list(r.prompt[:cp]) + [-1]) >= every:
-                                    self.disk.save(list(r.prompt[:cp]), c0, kind="user")
+                                base_every = getattr(self.lm, "disk_checkpoint_tokens", None)
+                                if base_every:
+                                    every = max(base_every, min(16384, cp // 8))
+                                    if cp - self.disk.longest(list(r.prompt[:cp]) + [-1]) >= every:
+                                        self.disk.enqueue_save(list(r.prompt[:cp]), c0, kind="user")
                             if os.environ.get("LOCALS_PREFILL_LOG"):
                                 print(f"[checkpoint] {kind} at {cp} (disk {'on' if self.disk is not None else 'off'})", flush=True)
                             done, rest = cp, list(r.prompt[cp:-1])
+                        if c0 is not None and split_kv_enabled() and done >= split_threshold(len(new) + len(rows)):
+                            c0 = promote_prompt_cache(c0, self.lm, concurrency=len(new) + len(rows), prefix_len=done)
                         starts.append((c0, rest) if c0 is not None else None)
                     merged = None
                     found = c0 = rest = None  # (the caches are handed to the prefill in starts)
@@ -2688,6 +3360,8 @@ class HybridBatchEngine(BatchEngine):
                 cur_held = self._hold(cache, rows, reading) if self.parks else None
                 cur = self._launch(cache, mx.array(xs, dtype=mx.int32), None if free else g, temp, (rows, left), filling, lru, lru_key)
                 mx.async_eval(cur, g, self._fill_eval)
+                if filling and self._interleave_ok:
+                    interleave_left -= 1
                 steps += 1
                 nrows += len(rows)
                 self.counters["steps"] += 1
@@ -2699,23 +3373,34 @@ class HybridBatchEngine(BatchEngine):
                 self._release(cache, rows, dead)
             live = [not r.pend for r in rows]
             hm = [bool(r.pend) for r in rows]
-            if any(hm):
-                hv = [r.pend.pop(0) if r.pend else 0 for r in rows]
-                x = mx.where(mx.array(hm), mx.array(hv, dtype=mx.int32), cur.astype(mx.int32))
+            if self._uses_ple():
+                # PLE indexes host N-gram tables at layer 1 anyway: read ``cur`` directly once instead of
+                # forcing ``np.asarray(x[:, None])`` through GPU cast/slice and reading ``cur.tolist()`` again.
+                ys = cur.tolist()
+                hv = [r.pend.pop(0) if r.pend else 0 for r in rows] if any(hm) else None
+                x = mx.array([hv[i] if hm[i] else yv for i, yv in enumerate(ys)], dtype=mx.int32) if any(hm) else mx.array(ys, dtype=mx.int32)
             else:
-                hv = None
-                x = cur.astype(mx.int32)
+                ys = None
+                if any(hm):
+                    hv = [r.pend.pop(0) if r.pend else 0 for r in rows]
+                    x = mx.where(mx.array(hm), mx.array(hv, dtype=mx.int32), cur.astype(mx.int32))
+                else:
+                    hv = None
+                    x = cur.astype(mx.int32)
             g2 = g if free else self._advance(rows, x, g)
             left = [r.max_tokens - len(r.fed) for r in rows]  # this step's feed is appended below
             held_next = self._hold(cache, rows) if self.parks else None
             nxt = self._launch(cache, x, None if free else g2, temp, (rows, left), filling, lru, lru_key)
             mx.async_eval(nxt, g2, self._fill_eval)
+            if filling and self._interleave_ok:
+                interleave_left -= 1
             steps += 1
             nrows += len(rows)
             self.counters["steps"] += 1
             self.counters["rows"] += len(rows)
             self._growth_trim(len(rows))
-            ys = cur.tolist()
+            if ys is None:
+                ys = cur.tolist()
             for i, (r, yv, lv) in enumerate(zip(rows, ys, live)):
                 if not (held_next and held_next[i]):
                     r.fed.append(hv[i] if hm[i] else yv)
@@ -2739,6 +3424,8 @@ class HybridBatchEngine(BatchEngine):
                 solo_next = ((len(rows[0].pend) >= span and self._solo_unpadded(cache)) or self._model_drafts(rows[0], cache)
                              or bool(self._solo_lookup_draft(rows[0], cache)))
         mx.synchronize()
+        if self.disk is not None and hasattr(self.disk, "flush"):
+            self.disk.flush(timeout=5.0)
         self.active = 0
         return BatchStats(time.perf_counter() - t0, prefill_s, steps, nrows, self.tokens_out)
 
