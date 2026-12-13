@@ -455,11 +455,11 @@ class BatchService:
         if not work:
             print("locals: kernel tuning finished; batches now run on the tuned kernels", file=sys.stderr, flush=True)
 
-    def _finish(self, job: Job, tokens, finish: str) -> None:
+    def _finish(self, job: Job, tokens, finish: str, *, t_done: float = 0.0) -> None:
         job.tokens = list(tokens)
         job.text = self.tokenizer.decode(job.tokens)
         job.finish = finish
-        job.t_done = time.perf_counter()
+        job.t_done = t_done or time.perf_counter()
         self._inflight.pop(id(job), None)
         job._event.set()
         if job.on_token is not None:
@@ -1024,13 +1024,14 @@ class BatchService:
             if calc and getattr(ctl, "held", False) and r.finish == "stop" and not r.cancel:
                 give(("held", job, r))  # the computer's thread makes the call's run
                 return
+            t_done = getattr(r, "t_decode_done", 0.0) or time.perf_counter()
             if calc and getattr(ctl, "error", None):  # (its computer failed while the row was parked)
-                self._finish(job, ctl.shown, ctl.error)
+                self._finish(job, ctl.shown, ctl.error, t_done=t_done)
                 return
             if calc and hasattr(r.controller, "drain"):
                 end_reply(job, r.controller, r.finish)  # (a number of the answer's being checked: the end waits)
                 return
-            self._finish(job, r.out, r.finish)
+            self._finish(job, r.out, r.finish, t_done=t_done)
 
         orig_launch = eng._launch
 
