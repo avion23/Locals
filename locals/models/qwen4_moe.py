@@ -984,7 +984,18 @@ class Draft(nn.Module):
                 else:
                     extra.offset = 0
         # (nothing else reads these before the next pass or a draft: unevaluated, a text's passes would be one graph)
-        mx.async_eval([a for a in (own.keys, own.values, multipole_bias(own), extra.keys, extra.values, last) if a is not None])
+        ev_live = [last]
+        for _c in (own, extra):
+            if hasattr(_c, "tail_keys") and getattr(_c, "prefix", None) is not None:
+                for _a in (getattr(_c, "_tail_k", None), getattr(_c, "_tail_v", None)):
+                    if _a is not None:
+                        ev_live.append(_a)
+            elif _c.keys is not None:
+                ev_live.extend((_c.keys, _c.values))
+        mp_b = multipole_bias(own)
+        if mp_b is not None:
+            ev_live.append(mp_b)
+        mx.async_eval([a for a in ev_live if a is not None])
 
     def draft(
         self,
@@ -1032,15 +1043,30 @@ class Draft(nn.Module):
         embed = body.embed_tokens(tok)
         h = pending[:, None].astype(embed.dtype)
         own_phys = int(own._idx) if hasattr(own, "_idx") else int(own.offset)
-        extra_phys = (int(extra._idx) if hasattr(extra, "_idx") else int(extra.offset)) if extra.keys is not None else 0
+        def _live_arrs(c):
+            if hasattr(c, "tail_keys") and getattr(c, "prefix", None) is not None:
+                return tuple(a for a in (getattr(c, "_tail_k", None), getattr(c, "_tail_v", None)) if a is not None)
+            return (c.keys, c.values) if c.keys is not None else ()
+
+        def _cap_ok(c, need_extra: bool = False):
+            if hasattr(c, "tail_keys") and getattr(c, "prefix", None) is not None:
+                tl = getattr(c, "_tail_len", getattr(c, "_tail_idx", 0))
+                tk = getattr(c, "_tail_k", None)
+                return tk is not None and (tl + 1 <= tk.shape[2])
+            if need_extra and c.keys is None:
+                return True
+            phys = int(c._idx) if hasattr(c, "_idx") else int(c.offset)
+            return c.keys is not None and phys + 1 <= c.keys.shape[2]
+
+        extra_present = (getattr(extra, "prefix", None) is not None) or (extra.keys is not None)
+        extra_phys = (int(extra._idx) if hasattr(extra, "_idx") else int(extra.offset)) if extra_present else 0
         attn0 = self.layers[0].self_attn
         budget = attn0.budget
         fused_readonly_ok = (
             type(attn0).__name__ == "FusedQwen4Attention"
             and not has_multipole_bias(own)
-            and own.keys is not None
-            and own_phys + 1 <= own.keys.shape[2]
-            and (extra.keys is None or extra_phys + 1 <= extra.keys.shape[2])
+            and _cap_ok(own, need_extra=False)
+            and _cap_ok(extra, need_extra=True)
         )
         unconditional_two = thr0 <= 0.0 and thr_cum <= 0.0
         can_unroll = (
@@ -1061,11 +1087,7 @@ class Draft(nn.Module):
                     own._readonly_step = True
                 h1 = self(h0, emb1, [own, extra])
                 tok1, p1 = head_top1(self.mixed(h1)[:, -1:])
-                ev = [tok0, p0, tok1, p1]
-                if own.keys is not None:
-                    ev.extend((own.keys, own.values))
-                if extra.keys is not None:
-                    ev.extend((extra.keys, extra.values))
+                ev = [tok0, p0, tok1, p1, *_live_arrs(own), *_live_arrs(extra)]
                 mx.eval(*ev)
                 t0v, p0v = tok0.item(), p0.item()
                 if thr0 > 0.0 and p0v <= thr0:
@@ -1081,10 +1103,8 @@ class Draft(nn.Module):
                     ev = [tok, p]
                     if next_embed is not None:
                         ev.append(next_embed)
-                    if own.keys is not None:
-                        ev.extend((own.keys, own.values))
-                    if extra.keys is not None:
-                        ev.extend((extra.keys, extra.values))
+                    ev.extend(_live_arrs(own))
+                    ev.extend(_live_arrs(extra))
                     mx.eval(*ev)
                     sure *= p.item()
                     toks.append(tok.item())
@@ -1191,7 +1211,7 @@ class TextModel(nn.Module):
                     raise ValueError(f"rewind drop={drop} must satisfy 0 < drop < S={s}")
         for c in cache:
             if not isinstance(c, ArraysCache):
-                if c.keys is not None:
+                if getattr(c, "prefix", None) is not None or c.keys is not None:
                     c.trim(drop)
                 continue
             states = c.token_states
