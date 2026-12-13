@@ -352,6 +352,11 @@ def anthropic_to_chat(req: dict, model: str) -> dict:
         chat["chat_template_kwargs"] = {"enable_thinking": True}
     elif thinking.get("type") == "disabled":
         chat["chat_template_kwargs"] = {"enable_thinking": False}
+    if thinking.get("budget_tokens") is not None and thinking.get("type") != "disabled":
+        chat["thinking_budget"] = thinking["budget_tokens"]
+    output_config = req.get("output_config") if isinstance(req.get("output_config"), dict) else {}
+    if output_config.get("effort") is not None:
+        chat["reasoning_effort"] = output_config["effort"]
     last = chat["messages"][-1] if chat.get("messages") else None
     if last and last["role"] == "assistant" and not last.get("tool_calls") and last.get("content"):
         # a prefill: the reply continues this text (the answer holds only the continuation); rendered as a finished
