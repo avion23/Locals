@@ -25,6 +25,7 @@ both. Text only: the vision tower's weights are left out.
 from __future__ import annotations
 
 import math
+import os
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -430,7 +431,9 @@ class Router(nn.Module):
     def __call__(self, x: mx.array):
         scores = mx.sigmoid(x.astype(mx.float32) @ self.weight.T)
         k = self.top_k
-        inds = mx.argpartition(-(scores + self.e_score_correction_bias), kth=k - 1, axis=-1)[..., :k]
+        inds = mx.stop_gradient(
+            mx.argpartition(-(scores + self.e_score_correction_bias), kth=k - 1, axis=-1)[..., :k]
+        )
         weights = mx.take_along_axis(scores, inds, axis=-1)
         return inds, weights / (weights.sum(axis=-1, keepdims=True) + ROUTER_EPS) * self.route_scale
 
@@ -749,12 +752,15 @@ class Model(nn.Module):
         self.model_type = args.model_type
         self.model = Inkling2Model(args)
         self.lm_head = nn.Linear(args.text.hidden_size, args.text.vocab_size, bias=False)
-        if args.draft_config:
+        if args.draft_config and os.environ.get("LOCALS_INKLING_DRAFT", "1") != "0":
             from ..inkling_draft import Drafter
 
             t = args.text
             self.mtp = Drafter(args.draft_config, t.vocab_size, t.unpadded_vocab_size or t.vocab_size, t.final_logit_softcapping or 0.0)
             self.model.language_model.taps = Taps(self.mtp.visits, self.mtp)
+        elif args.draft_config:
+            object.__setattr__(self.model.language_model, "taps", None)
+            object.__setattr__(self, "draft_off", True)
         if args.adapter:
             # A direction taken out of what each layer writes (locals.convert_inkling --adapter): attention's output
             # weights and the embedding carry it already, at their 8 bits; the experts, 4-bit as released, are
@@ -778,6 +784,8 @@ class Model(nn.Module):
         for k, v in weights.items():
             if k.startswith(("model.visual.", "model.vision_tower.")):
                 continue  # text only
+            if k.startswith("mtp.") and "mtp" not in self:
+                continue
             if k.startswith("model.llm."):
                 k = _rename(k)
                 if linked:

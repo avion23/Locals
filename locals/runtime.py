@@ -16,7 +16,7 @@ from typing import Dict, List, Optional, Union
 
 import mlx.core as mx
 from mlx_lm import load as mlx_load
-from mlx_lm.models.cache import LRUPromptCache
+from mlx_lm.models.cache import LRUPromptCache, make_prompt_cache
 
 from .constraint import compile_constraint
 from .engine import Engine, GenResult, LocalsController
@@ -282,10 +282,10 @@ class Runtime:
         if getattr(body, "embed_tokens", None) is None:
             raise ValueError(f"{type(text_model(model)).__module__.split('.')[-1]} models are not supported: locals runs the "
                              "decoder families with model.embed_tokens (Llama, Qwen, Gemma, Mistral, Phi-3 and the like)")
-        n_model = body.embed_tokens.weight.shape[0]
-        eos = sorted(set(tokenizer.eos_token_ids) | {i for i in (hf.eos_token_id,) if i is not None})
-        self.vocab = TokenVocab.from_hf(hf, n_model, eos)
-        self.trie = ByteTrie.build(self.vocab)
+        self._n_model = body.embed_tokens.weight.shape[0]
+        self._eos = sorted(set(tokenizer.eos_token_ids) | {i for i in (hf.eos_token_id,) if i is not None})
+        self._vocab: Optional[TokenVocab] = None
+        self._trie: Optional[ByteTrie] = None
         self.engine = Engine(model, tokenizer)
         # Compiled constraints, least recently used first. A token-table constraint holds a
         # (states x vocabulary) table on the GPU: 60-100 MB for a 40-state regex on Qwen3.5's 248k
@@ -481,9 +481,49 @@ class Runtime:
                 len(self._compiled) > 1 and sum(self._cbytes(v) for v in self._compiled.values()) > limit):
             self._compiled.popitem(last=False)
 
+    @property
+    def vocab(self) -> TokenVocab:
+        if self._vocab is None:
+            self._vocab = TokenVocab.from_hf(self.tokenizer._tokenizer, self._n_model, self._eos)
+        return self._vocab
+
+    @property
+    def trie(self) -> ByteTrie:
+        if self._trie is None:
+            self._trie = ByteTrie.build(self.vocab)
+        return self._trie
+
     def encode_chat(self, prompt: str, system: Optional[str] = None) -> List[int]:
         msgs = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
         return self.tokenizer.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=False)
+
+    def encode_hidden(
+        self,
+        prompt: Union[str, List[int]],
+        *,
+        chat: bool = False,
+        cache=None,
+        return_taps: bool = False,
+    ):
+        ids = prompt if isinstance(prompt, list) else (self.encode_chat(prompt) if chat else self.tokenizer.encode(prompt))
+        if not ids:
+            raise ValueError("encode_hidden requires at least 1 token")
+        if cache is None:
+            cache = self.model.make_cache() if hasattr(self.model, "make_cache") else make_prompt_cache(self.model)
+        x = mx.array([ids], dtype=mx.int32)
+        h = self.model.model(x, cache=cache)
+        taps = None
+        if return_taps:
+            lm_body = text_model(self.model)
+            taps_obj = getattr(getattr(lm_body, "model", lm_body), "taps", None)
+            if taps_obj is not None and taps_obj.states is not None:
+                taps = list(taps_obj.states)
+        return h, cache, taps
+
+    def forward_embeddings(self, input_embeddings: mx.array, *, cache=None) -> mx.array:
+        if input_embeddings.ndim == 2:
+            input_embeddings = input_embeddings[None, :, :]
+        return self.model(None, cache=cache, input_embeddings=input_embeddings)
 
     def generate(
         self,
