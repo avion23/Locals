@@ -1622,11 +1622,13 @@ class BatchDyadicKVCache(_BaseCache):
         return self
 
     def attend(self, qo: mx.array, bias: Optional[mx.array], sinks: Optional[mx.array], *, scale: float, seq: bool = False) -> mx.array:
+        if seq:
+            return self.rows[0].attend(qo, bias, sinks, scale=scale, seq=True)
         outs = []
         for i, r in enumerate(self.rows):
             bi = bias[i : i + 1] if bias is not None else None
             sk = sinks[i : i + 1] if sinks is not None else None
-            outs.append(r.attend(qo[i : i + 1], bi, sk, scale=scale, seq=seq))
+            outs.append(r.attend(qo[i : i + 1], bi, sk, scale=scale, seq=False))
         return mx.concatenate(outs, axis=0)
 
     def update_and_attend(self, q, k, v, bias, sinks, *, scale: float) -> mx.array:

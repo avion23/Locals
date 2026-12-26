@@ -2332,7 +2332,7 @@ class FusedText(ink.TextModel):
             return 0
         own = 2 * len(self.visits)  # (the draft model's caches come after)
         for kv, conv in zip(cache[0:own:2], cache[1:own:2]):
-            if not isinstance(kv, _KV) or not isinstance(conv, ArraysCache) or conv.lengths is not None:
+            if not (isinstance(kv, _KV) or getattr(kv, "_is_dyadic", False)) or not isinstance(conv, ArraysCache) or conv.lengths is not None:
                 return 0
         first = cache[1]
         if first.left_padding is not None and not getattr(first, "_ink_live", False):
@@ -2433,6 +2433,7 @@ class FusedText(ink.TextModel):
             A.rel_l2_clip.scale, A.rel_logits_proj.proj, tau, heads=A.n_heads, kv_heads=A.n_kv_heads, hd=ko_hd(A),
             qk_threshold=A.qk_threshold, rel_threshold=A.rel_l2_clip.threshold, eps=A.eps, seq=seq, kv_seq_layout=seq)
         is_split = isinstance(kv, (SplitKVCache, SharedBatchSplitKVCache)) and kv.prefix is not None and not layer.sliding
+        is_dyadic = not is_split and getattr(kv, "_is_dyadic", False)
         if is_split:
             kv.update_tail(ko, vo)
             P_len = kv.prefix.length
@@ -2463,12 +2464,19 @@ class FusedText(ink.TextModel):
                               sinks[None] if seq else sinks[:, None], kv)
                 a = (a.reshape(M, -1).astype(_F32) * mx.sigmoid(g.astype(_F32))).astype(g.dtype)
             keys = values = None
+        elif is_dyadic:
+            # kv_prep emits (1, H_kv, M, D) for seq=True and (B, H_kv, 1, D) for seq=False.
+            if seq and (ko.ndim != 4 or ko.shape[0] != 1 or ko.shape[2] != M):
+                raise ValueError(f"dyadic seq ko shape mismatch: {ko.shape} (expected (1, H_kv, {M}, D))")
+            if not seq and (ko.ndim != 4 or ko.shape[0] != M or ko.shape[2] != 1):
+                raise ValueError(f"dyadic decode ko shape mismatch: {ko.shape} (expected ({M}, H_kv, 1, D))")
+            kv.update_and_fetch(ko, vo)
+            keys = values = None
         else:
             if seq and layer.sliding and _can_ring_update(kv, A.window, M):
                 keys, values = _kv_update_ring(kv, ko, vo)
             else:
                 keys, values = kv.update_and_fetch(ko, vo)
-        is_dyadic = not is_split and getattr(kv, "_is_dyadic", False)
         is_q8 = not is_split and not is_dyadic and isinstance(keys, tuple)
         S = (P_len + tail_len) if is_split else (0 if (is_q8 or is_dyadic) else keys.shape[2])
         mma_hd, mma_max_m, mma_max_g = 128, 8, 4

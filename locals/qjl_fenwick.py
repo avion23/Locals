@@ -483,13 +483,8 @@ def decode_qjl_sketch_vectors(
 # ── Step 3A/3B: 4-Bit Bit-Sliced Query Packing & Hardware POPCNT Metal Router ───────────
 
 
-def pack_query_bitsliced_4bit(q_sig: mx.array, eps: mx.array) -> Tuple[mx.array, mx.array]:
-    """Pack ``q_sig`` ``(B, H_q, 128)`` into 4-bit bit-sliced planes for hardware ``popcount``.
-
-    Returns:
-      - ``q_planes``: ``(B, H_q, 4, 4)`` ``uint32`` (4 bitplanes x 4 words = 128 dims).
-      - ``q_meta``: ``(B, H_q, 3)`` ``float32`` containing ``[q_min, dq, -dq * sum(q_int)]``.
-    """
+def pack_query_bitsliced_4bit_reference(q_sig: mx.array, eps: mx.array) -> Tuple[mx.array, mx.array]:
+    """Reference Python/MLX implementation of 4-bit bit-sliced query packing (for differential tests)."""
     q_tilde = q_transform_128(q_sig, eps)  # (B, H_q, 128)
     q_min = mx.min(q_tilde, axis=-1, keepdims=True)
     q_max = mx.max(q_tilde, axis=-1, keepdims=True)
@@ -502,6 +497,128 @@ def pack_query_bitsliced_4bit(q_sig: mx.array, eps: mx.array) -> Tuple[mx.array,
     q_planes = mx.stack(planes, axis=-2)  # (B, H_q, 4, 4)
     neg_dq_sum = -dq.squeeze(-1) * mx.sum(q_int.astype(mx.float32), axis=-1)
     q_meta = mx.stack([q_min.squeeze(-1), dq.squeeze(-1), neg_dq_sum], axis=-1).astype(mx.float32)
+    return q_planes, q_meta
+
+
+_PACK_QUERY_SRC = """
+    // One simdgroup (32 lanes) per (b, h_q). Each lane loads 4 contiguous floats, applies eps,
+    // runs exact 7-stage in-register FWHT-128 butterfly (2 local + 5 simd_shuffle_xor), computes
+    // warp min/max, quantizes to 4-bit rint, packs 4 bitplanes via simd_shuffle_xor, and sums.
+    const uint hq = threadgroup_position_in_grid.x;
+    const uint b = threadgroup_position_in_grid.y;
+    const uint lane = thread_index_in_simdgroup;
+
+    const size_t q_base = (size_t(b) * H_Q + hq) * 128 + lane * 4;
+    const uint e0 = lane * 4;
+    float x0 = float(q_sig[q_base + 0]) * eps[e0 + 0];
+    float x1 = float(q_sig[q_base + 1]) * eps[e0 + 1];
+    float x2 = float(q_sig[q_base + 2]) * eps[e0 + 2];
+    float x3 = float(q_sig[q_base + 3]) * eps[e0 + 3];
+
+    // Local butterfly stages (stride 1, stride 2).
+    const float a0 = x0 + x1;
+    const float a1 = x0 - x1;
+    const float a2 = x2 + x3;
+    const float a3 = x2 - x3;
+    x0 = a0 + a2;
+    x2 = a0 - a2;
+    x1 = a1 + a3;
+    x3 = a1 - a3;
+
+    // Cross-lane butterfly stages (stride 4, 8, 16, 32, 64 -> off = 1, 2, 4, 8, 16).
+    for (uint off = 1u; off <= 16u; off <<= 1) {
+        const bool high = (lane & off) != 0u;
+        const float o0 = simd_shuffle_xor(x0, off);
+        const float o1 = simd_shuffle_xor(x1, off);
+        const float o2 = simd_shuffle_xor(x2, off);
+        const float o3 = simd_shuffle_xor(x3, off);
+        x0 = high ? (o0 - x0) : (x0 + o0);
+        x1 = high ? (o1 - x1) : (x1 + o1);
+        x2 = high ? (o2 - x2) : (x2 + o2);
+        x3 = high ? (o3 - x3) : (x3 + o3);
+    }
+
+    constexpr float INV_SQRT_128 = 0.08838834764831845f;
+    x0 *= INV_SQRT_128;
+    x1 *= INV_SQRT_128;
+    x2 *= INV_SQRT_128;
+    x3 *= INV_SQRT_128;
+
+    const float q_min = simd_min(min(min(x0, x1), min(x2, x3)));
+    const float q_max = simd_max(max(max(x0, x1), max(x2, x3)));
+    const bool is_const = (q_max == q_min);
+    const float dq = is_const ? 0.0f : (q_max - q_min) / 15.0f;
+
+    uint q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u;
+    if (!is_const) {
+        q0 = uint(clamp(rint((x0 - q_min) / dq), 0.0f, 15.0f));
+        q1 = uint(clamp(rint((x1 - q_min) / dq), 0.0f, 15.0f));
+        q2 = uint(clamp(rint((x2 - q_min) / dq), 0.0f, 15.0f));
+        q3 = uint(clamp(rint((x3 - q_min) / dq), 0.0f, 15.0f));
+    }
+
+    const size_t p_base = (size_t(b) * H_Q + hq) * 16;
+    const uint lane_sh = (lane & 7u) * 4u;
+    const uint word_idx = lane >> 3;
+    const bool is_writer = (lane & 7u) == 0u;
+    for (uint p = 0u; p < 4u; ++p) {
+        const uint nib = ((q0 >> p) & 1u)
+                       | (((q1 >> p) & 1u) << 1)
+                       | (((q2 >> p) & 1u) << 2)
+                       | (((q3 >> p) & 1u) << 3);
+        uint packed = nib << lane_sh;
+        packed |= simd_shuffle_xor(packed, 1u);
+        packed |= simd_shuffle_xor(packed, 2u);
+        packed |= simd_shuffle_xor(packed, 4u);
+        if (is_writer) {
+            q_planes[p_base + size_t(p) * 4u + word_idx] = packed;
+        }
+    }
+
+    const uint total_sum = simd_sum(q0 + q1 + q2 + q3);
+    if (lane == 0u) {
+        const size_t m_base = (size_t(b) * H_Q + hq) * 3;
+        q_meta[m_base + 0] = q_min;
+        q_meta[m_base + 1] = dq;
+        q_meta[m_base + 2] = -dq * float(total_sum);
+    }
+"""
+
+_PACK_QUERY_KERNEL = None
+
+
+def _get_pack_query_kernel():
+    global _PACK_QUERY_KERNEL
+    if _PACK_QUERY_KERNEL is None:
+        _PACK_QUERY_KERNEL = mx.fast.metal_kernel(
+            name="locals_qjl_pack_query",
+            source=_PACK_QUERY_SRC,
+            input_names=["q_sig", "eps"],
+            output_names=["q_planes", "q_meta"],
+        )
+    return _PACK_QUERY_KERNEL
+
+
+def pack_query_bitsliced_4bit(q_sig: mx.array, eps: mx.array) -> Tuple[mx.array, mx.array]:
+    """Fused Metal kernel packing ``q_sig`` ``(B, H_q, 128)`` into 4-bit bit-sliced planes for hardware ``popcount``.
+
+    Returns:
+      - ``q_planes``: ``(B, H_q, 4, 4)`` ``uint32`` (4 bitplanes x 4 words = 128 dims).
+      - ``q_meta``: ``(B, H_q, 3)`` ``float32`` containing ``[q_min, dq, -dq * sum(q_int)]``.
+    """
+    b_sz, h_q, d = q_sig.shape
+    if d != _SKETCH_DIM:
+        raise ValueError(f"pack_query_bitsliced_4bit requires last dim == 128 (got {d})")
+    if eps.shape != (_SKETCH_DIM,):
+        raise ValueError(f"eps must have shape (128,) (got {eps.shape})")
+    q_planes, q_meta = _get_pack_query_kernel()(
+        inputs=[mx.contiguous(q_sig), mx.contiguous(eps.astype(mx.float32))],
+        template=[("H_Q", h_q), ("T", q_sig.dtype)],
+        grid=(h_q * 32, b_sz, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(b_sz, h_q, 4, 4), (b_sz, h_q, 3)],
+        output_dtypes=[mx.uint32, mx.float32],
+    )
     return q_planes, q_meta
 
 
@@ -628,11 +745,16 @@ def popcnt_scan_metal(
 # ── Step 3C: Shared + Rotating Round-Robin Selection (GPU Metal + Reference) ─────────────
 
 _SELECT_RR_SRC = """
-    // One threadgroup (128 threads) per (b, h_kv). Zero host syncs.
+    // One threadgroup (NSG * 32 threads) per (b, h_kv). Zero host syncs.
     // Selects S_shared (Top_{k_s} of max_{g in G} s_{g, *}), per-head N_g (Top_{k_g} excluding S_shared),
     // and merges via rotating round-robin order_RR^t = ((t + h) mod G) with backfill up to p_eff.
-    constexpr uint TG = 128;
-    constexpr uint NSG = TG / 32;
+    // When USE_FAST (n_sub <= 2048):
+    //   - Phase 1 & 4 cache max_g scores[g, i] in TG memory (8 KB) with O(1) bitmask tracking (tg_used[64]).
+    //   - Phase 2 runs all G_REP heads in parallel across simdgroups using only register bitmasks
+    //     (mask_lo/mask_hi) and warp simd_shuffle_xor — ZERO threadgroup barriers inside the kg_eff loop.
+    constexpr uint TG = NSG * 32;
+    constexpr uint FAST_CAP = USE_FAST ? 2048u : 1u;
+    constexpr uint USED_WORDS = USE_FAST ? 64u : 1u;
     const uint h_kv = threadgroup_position_in_grid.x;
     const uint b = threadgroup_position_in_grid.y;
     const uint tid = thread_position_in_threadgroup.x;
@@ -655,80 +777,29 @@ _SELECT_RR_SRC = """
     threadgroup int tg_ph_len[G_REP];
     threadgroup int tg_n_chosen;
     threadgroup int tg_best_idx;
+    threadgroup float tg_shared[FAST_CAP];
+    threadgroup uint tg_used[USED_WORDS];
 
-    if (tid == 0) tg_n_chosen = 0;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // 1) Shared Top_{k_s} by max_{g in G} s_{g, i} (stable tie-break: smaller index wins).
-    for (int pick = 0; pick < ks_eff; ++pick) {
-        float lv = -INFINITY;
-        int li = -1;
+    if constexpr (USE_FAST) {
+        // Coalesced build of shared_sc[i] = max_g scores[g, i] and clear exact bitmask.
         for (int i = int(tid); i < n_sub; i += int(TG)) {
-            bool used = false;
-            for (int c = 0; c < pick; ++c) {
-                if (tg_chosen[c] == i) { used = true; break; }
-            }
-            if (used) continue;
             float sv = scores[base_b + size_t(i)];
             for (uint g = 1; g < G_REP; ++g) {
                 sv = max(sv, scores[base_b + size_t(g) * size_t(n_sub) + size_t(i)]);
             }
-            if (li < 0 || sv > lv || (sv == lv && i < li)) {
-                lv = sv;
-                li = i;
-            }
+            tg_shared[i] = sv;
         }
-        // Simdgroup argmax reduction.
-        for (uint off = 16; off > 0; off >>= 1) {
-            const float ov = simd_shuffle_xor(lv, off);
-            const int oi = simd_shuffle_xor(li, off);
-            if (oi >= 0 && (li < 0 || ov > lv || (ov == lv && oi < li))) {
-                lv = ov;
-                li = oi;
-            }
-        }
-        if (lane == 0) {
-            tg_val[sg] = lv;
-            tg_idx[sg] = li;
-        }
+        for (uint w = tid; w < USED_WORDS; w += TG) tg_used[w] = 0u;
+        if (tid == 0) tg_n_chosen = 0;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0) {
-            float bv = -INFINITY;
-            int bi = -1;
-            for (uint u = 0; u < NSG; ++u) {
-                const float uv = tg_val[u];
-                const int ui = tg_idx[u];
-                if (ui >= 0 && (bi < 0 || uv > bv || (uv == bv && ui < bi))) {
-                    bv = uv;
-                    bi = ui;
-                }
-            }
-            tg_chosen[pick] = bi;
-            tg_n_chosen = pick + 1;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
 
-    // 2) Per-head Top_{k_g} excluding S_shared.
-    for (uint g = 0; g < G_REP; ++g) {
-        const size_t g_base = base_b + size_t(g) * size_t(n_sub);
-        if (tid == 0) tg_ph_len[g] = 0;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int rank = 0; rank < kg_eff; ++rank) {
+        // 1) Shared Top_{k_s} from TG cache with O(1) bitmask skip.
+        for (int pick = 0; pick < ks_eff; ++pick) {
             float lv = -INFINITY;
             int li = -1;
             for (int i = int(tid); i < n_sub; i += int(TG)) {
-                bool used = false;
-                for (int c = 0; c < ks_eff; ++c) {
-                    if (tg_chosen[c] == i) { used = true; break; }
-                }
-                if (!used) {
-                    for (int r0 = 0; r0 < rank; ++r0) {
-                        if (tg_ph[g][r0] == i) { used = true; break; }
-                    }
-                }
-                if (used) continue;
-                const float sv = scores[g_base + size_t(i)];
+                if ((tg_used[uint(i) >> 5] & (1u << (uint(i) & 31u))) != 0u) continue;
+                const float sv = tg_shared[i];
                 if (li < 0 || sv > lv || (sv == lv && i < li)) {
                     lv = sv;
                     li = i;
@@ -758,85 +829,318 @@ _SELECT_RR_SRC = """
                         bi = ui;
                     }
                 }
-                tg_best_idx = bi;
-                if (bi >= 0) {
-                    tg_ph[g][rank] = bi;
-                    tg_ph_len[g] = rank + 1;
-                }
+                tg_chosen[pick] = bi;
+                if (bi >= 0) tg_used[uint(bi) >> 5] |= (1u << (uint(bi) & 31u));
+                tg_n_chosen = pick + 1;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tg_best_idx < 0) break;
         }
-    }
 
-    // 3) Rotating round-robin merge in thread 0.
-    if (tid == 0) {
-        int n_ch = tg_n_chosen;
-        for (int rank = 0; rank < kg_eff && n_ch < p_eff; ++rank) {
-            for (uint h = 0; h < G_REP && n_ch < p_eff; ++h) {
-                const uint g = uint((t_step + int(h)) % int(G_REP));
-                if (rank < tg_ph_len[g]) {
-                    const int cand = tg_ph[g][rank];
-                    bool seen = false;
-                    for (int c = 0; c < n_ch; ++c) {
-                        if (tg_chosen[c] == cand) { seen = true; break; }
+        // 2) Per-head Top_{k_g} in parallel across simdgroups — ZERO TG barriers inside kg_eff loop.
+        const int n_iters = (n_sub + 31) >> 5;
+        for (uint g = sg; g < G_REP; g += NSG) {
+            const size_t g_base = base_b + size_t(g) * size_t(n_sub);
+            uint mask_lo = 0xFFFFFFFFu;
+            uint mask_hi = 0xFFFFFFFFu;
+            for (int k = 0; k < n_iters; ++k) {
+                const int idx = (k << 5) + int(lane);
+                if (idx < n_sub && ((tg_used[k] >> lane) & 1u) == 0u) {
+                    if (k < 32) mask_lo &= ~(1u << uint(k));
+                    else mask_hi &= ~(1u << uint(k - 32));
+                }
+            }
+            int ph_len = 0;
+            for (int rank = 0; rank < kg_eff; ++rank) {
+                float lv = -INFINITY;
+                int li = -1;
+                uint active_lo = ~mask_lo;
+                while (active_lo != 0u) {
+                    const uint k = ctz(active_lo);
+                    active_lo &= (active_lo - 1u);
+                    const int idx = int(k << 5) + int(lane);
+                    const float sv = scores[g_base + size_t(idx)];
+                    if (li < 0 || sv > lv || (sv == lv && idx < li)) {
+                        lv = sv;
+                        li = idx;
                     }
-                    if (!seen) tg_chosen[n_ch++] = cand;
+                }
+                uint active_hi = ~mask_hi;
+                while (active_hi != 0u) {
+                    const uint k = ctz(active_hi) + 32u;
+                    active_hi &= (active_hi - 1u);
+                    const int idx = int(k << 5) + int(lane);
+                    const float sv = scores[g_base + size_t(idx)];
+                    if (li < 0 || sv > lv || (sv == lv && idx < li)) {
+                        lv = sv;
+                        li = idx;
+                    }
+                }
+                for (uint off = 16; off > 0; off >>= 1) {
+                    const float ov = simd_shuffle_xor(lv, off);
+                    const int oi = simd_shuffle_xor(li, off);
+                    if (oi >= 0 && (li < 0 || ov > lv || (ov == lv && oi < li))) {
+                        lv = ov;
+                        li = oi;
+                    }
+                }
+                if (li < 0) break;
+                if (lane == 0) tg_ph[g][rank] = li;
+                ph_len = rank + 1;
+                if ((uint(li) & 31u) == lane) {
+                    const uint bk = uint(li) >> 5;
+                    if (bk < 32u) mask_lo |= (1u << bk);
+                    else mask_hi |= (1u << (bk - 32u));
                 }
             }
+            if (lane == 0) tg_ph_len[g] = ph_len;
         }
-        tg_n_chosen = n_ch;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 4) Backfill by max_{g in G} s_{g, i} if k_s + unique(per_head) < p_eff.
-    while (tg_n_chosen < p_eff) {
-        const int n_ch = tg_n_chosen;
-        float lv = -INFINITY;
-        int li = -1;
-        for (int i = int(tid); i < n_sub; i += int(TG)) {
-            bool used = false;
-            for (int c = 0; c < n_ch; ++c) {
-                if (tg_chosen[c] == i) { used = true; break; }
-            }
-            if (used) continue;
-            float sv = scores[base_b + size_t(i)];
-            for (uint g = 1; g < G_REP; ++g) {
-                sv = max(sv, scores[base_b + size_t(g) * size_t(n_sub) + size_t(i)]);
-            }
-            if (li < 0 || sv > lv || (sv == lv && i < li)) {
-                lv = sv;
-                li = i;
-            }
-        }
-        for (uint off = 16; off > 0; off >>= 1) {
-            const float ov = simd_shuffle_xor(lv, off);
-            const int oi = simd_shuffle_xor(li, off);
-            if (oi >= 0 && (li < 0 || ov > lv || (ov == lv && oi < li))) {
-                lv = ov;
-                li = oi;
-            }
-        }
-        if (lane == 0) {
-            tg_val[sg] = lv;
-            tg_idx[sg] = li;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // 3) Rotating round-robin merge in thread 0 using O(1) tg_used bitmask.
         if (tid == 0) {
-            float bv = -INFINITY;
-            int bi = -1;
-            for (uint u = 0; u < NSG; ++u) {
-                const float uv = tg_val[u];
-                const int ui = tg_idx[u];
-                if (ui >= 0 && (bi < 0 || uv > bv || (uv == bv && ui < bi))) {
-                    bv = uv;
-                    bi = ui;
+            int n_ch = tg_n_chosen;
+            for (int rank = 0; rank < kg_eff && n_ch < p_eff; ++rank) {
+                for (uint h = 0; h < G_REP && n_ch < p_eff; ++h) {
+                    const uint g = uint((t_step + int(h)) % int(G_REP));
+                    if (rank < tg_ph_len[g]) {
+                        const int cand = tg_ph[g][rank];
+                        const uint wd = uint(cand) >> 5;
+                        const uint bt = 1u << (uint(cand) & 31u);
+                        if ((tg_used[wd] & bt) == 0u) {
+                            tg_used[wd] |= bt;
+                            tg_chosen[n_ch++] = cand;
+                        }
+                    }
                 }
             }
-            if (bi >= 0) tg_chosen[n_ch] = bi;
-            tg_n_chosen = n_ch + 1;
+            tg_n_chosen = n_ch;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 4) Backfill from TG cache with O(1) bitmask skip.
+        while (tg_n_chosen < p_eff) {
+            const int n_ch = tg_n_chosen;
+            float lv = -INFINITY;
+            int li = -1;
+            for (int i = int(tid); i < n_sub; i += int(TG)) {
+                if ((tg_used[uint(i) >> 5] & (1u << (uint(i) & 31u))) != 0u) continue;
+                const float sv = tg_shared[i];
+                if (li < 0 || sv > lv || (sv == lv && i < li)) {
+                    lv = sv;
+                    li = i;
+                }
+            }
+            for (uint off = 16; off > 0; off >>= 1) {
+                const float ov = simd_shuffle_xor(lv, off);
+                const int oi = simd_shuffle_xor(li, off);
+                if (oi >= 0 && (li < 0 || ov > lv || (ov == lv && oi < li))) {
+                    lv = ov;
+                    li = oi;
+                }
+            }
+            if (lane == 0) {
+                tg_val[sg] = lv;
+                tg_idx[sg] = li;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                float bv = -INFINITY;
+                int bi = -1;
+                for (uint u = 0; u < NSG; ++u) {
+                    const float uv = tg_val[u];
+                    const int ui = tg_idx[u];
+                    if (ui >= 0 && (bi < 0 || uv > bv || (uv == bv && ui < bi))) {
+                        bv = uv;
+                        bi = ui;
+                    }
+                }
+                if (bi >= 0) {
+                    tg_chosen[n_ch] = bi;
+                    tg_used[uint(bi) >> 5] |= (1u << (uint(bi) & 31u));
+                }
+                tg_n_chosen = n_ch + 1;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        // Exact fallback for n_sub > 2048 (e.g. >32K context).
+        if (tid == 0) tg_n_chosen = 0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int pick = 0; pick < ks_eff; ++pick) {
+            float lv = -INFINITY;
+            int li = -1;
+            for (int i = int(tid); i < n_sub; i += int(TG)) {
+                bool used = false;
+                for (int c = 0; c < pick; ++c) {
+                    if (tg_chosen[c] == i) { used = true; break; }
+                }
+                if (used) continue;
+                float sv = scores[base_b + size_t(i)];
+                for (uint g = 1; g < G_REP; ++g) {
+                    sv = max(sv, scores[base_b + size_t(g) * size_t(n_sub) + size_t(i)]);
+                }
+                if (li < 0 || sv > lv || (sv == lv && i < li)) {
+                    lv = sv;
+                    li = i;
+                }
+            }
+            for (uint off = 16; off > 0; off >>= 1) {
+                const float ov = simd_shuffle_xor(lv, off);
+                const int oi = simd_shuffle_xor(li, off);
+                if (oi >= 0 && (li < 0 || ov > lv || (ov == lv && oi < li))) {
+                    lv = ov;
+                    li = oi;
+                }
+            }
+            if (lane == 0) {
+                tg_val[sg] = lv;
+                tg_idx[sg] = li;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                float bv = -INFINITY;
+                int bi = -1;
+                for (uint u = 0; u < NSG; ++u) {
+                    const float uv = tg_val[u];
+                    const int ui = tg_idx[u];
+                    if (ui >= 0 && (bi < 0 || uv > bv || (uv == bv && ui < bi))) {
+                        bv = uv;
+                        bi = ui;
+                    }
+                }
+                tg_chosen[pick] = bi;
+                tg_n_chosen = pick + 1;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        for (uint g = 0; g < G_REP; ++g) {
+            const size_t g_base = base_b + size_t(g) * size_t(n_sub);
+            if (tid == 0) tg_ph_len[g] = 0;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (int rank = 0; rank < kg_eff; ++rank) {
+                float lv = -INFINITY;
+                int li = -1;
+                for (int i = int(tid); i < n_sub; i += int(TG)) {
+                    bool used = false;
+                    for (int c = 0; c < ks_eff; ++c) {
+                        if (tg_chosen[c] == i) { used = true; break; }
+                    }
+                    if (!used) {
+                        for (int r0 = 0; r0 < rank; ++r0) {
+                            if (tg_ph[g][r0] == i) { used = true; break; }
+                        }
+                    }
+                    if (used) continue;
+                    const float sv = scores[g_base + size_t(i)];
+                    if (li < 0 || sv > lv || (sv == lv && i < li)) {
+                        lv = sv;
+                        li = i;
+                    }
+                }
+                for (uint off = 16; off > 0; off >>= 1) {
+                    const float ov = simd_shuffle_xor(lv, off);
+                    const int oi = simd_shuffle_xor(li, off);
+                    if (oi >= 0 && (li < 0 || ov > lv || (ov == lv && oi < li))) {
+                        lv = ov;
+                        li = oi;
+                    }
+                }
+                if (lane == 0) {
+                    tg_val[sg] = lv;
+                    tg_idx[sg] = li;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tid == 0) {
+                    float bv = -INFINITY;
+                    int bi = -1;
+                    for (uint u = 0; u < NSG; ++u) {
+                        const float uv = tg_val[u];
+                        const int ui = tg_idx[u];
+                        if (ui >= 0 && (bi < 0 || uv > bv || (uv == bv && ui < bi))) {
+                            bv = uv;
+                            bi = ui;
+                        }
+                    }
+                    tg_best_idx = bi;
+                    if (bi >= 0) {
+                        tg_ph[g][rank] = bi;
+                        tg_ph_len[g] = rank + 1;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tg_best_idx < 0) break;
+            }
+        }
+
+        if (tid == 0) {
+            int n_ch = tg_n_chosen;
+            for (int rank = 0; rank < kg_eff && n_ch < p_eff; ++rank) {
+                for (uint h = 0; h < G_REP && n_ch < p_eff; ++h) {
+                    const uint g = uint((t_step + int(h)) % int(G_REP));
+                    if (rank < tg_ph_len[g]) {
+                        const int cand = tg_ph[g][rank];
+                        bool seen = false;
+                        for (int c = 0; c < n_ch; ++c) {
+                            if (tg_chosen[c] == cand) { seen = true; break; }
+                        }
+                        if (!seen) tg_chosen[n_ch++] = cand;
+                    }
+                }
+            }
+            tg_n_chosen = n_ch;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        while (tg_n_chosen < p_eff) {
+            const int n_ch = tg_n_chosen;
+            float lv = -INFINITY;
+            int li = -1;
+            for (int i = int(tid); i < n_sub; i += int(TG)) {
+                bool used = false;
+                for (int c = 0; c < n_ch; ++c) {
+                    if (tg_chosen[c] == i) { used = true; break; }
+                }
+                if (used) continue;
+                float sv = scores[base_b + size_t(i)];
+                for (uint g = 1; g < G_REP; ++g) {
+                    sv = max(sv, scores[base_b + size_t(g) * size_t(n_sub) + size_t(i)]);
+                }
+                if (li < 0 || sv > lv || (sv == lv && i < li)) {
+                    lv = sv;
+                    li = i;
+                }
+            }
+            for (uint off = 16; off > 0; off >>= 1) {
+                const float ov = simd_shuffle_xor(lv, off);
+                const int oi = simd_shuffle_xor(li, off);
+                if (oi >= 0 && (li < 0 || ov > lv || (ov == lv && oi < li))) {
+                    lv = ov;
+                    li = oi;
+                }
+            }
+            if (lane == 0) {
+                tg_val[sg] = lv;
+                tg_idx[sg] = li;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                float bv = -INFINITY;
+                int bi = -1;
+                for (uint u = 0; u < NSG; ++u) {
+                    const float uv = tg_val[u];
+                    const int ui = tg_idx[u];
+                    if (ui >= 0 && (bi < 0 || uv > bv || (uv == bv && ui < bi))) {
+                        bv = uv;
+                        bi = ui;
+                    }
+                }
+                if (bi >= 0) tg_chosen[n_ch] = bi;
+                tg_n_chosen = n_ch + 1;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     for (int c = int(tid); c < p_eff; c += int(TG)) {
@@ -879,12 +1183,19 @@ def select_subblocks_round_robin(
     kg_eff = min(int(k_head), n_sub)
     p_max = max(64, p_eff)
     kg_max = max(64, kg_eff)
+    use_fast = n_sub <= 2048
+    nsg = min(8, max(4, g_rep)) if use_fast else 4
+    tg = nsg * 32
     meta = mx.array([int(n_sub), int(p_eff), int(ks_eff), int(kg_eff), int(t)], dtype=mx.int32)
     (b_sel,) = _get_select_rr_kernel()(
         inputs=[mx.contiguous(scores.astype(mx.float32)), meta],
-        template=[("H_Q", h_q), ("H_KV", h_kv), ("G_REP", g_rep), ("P_MAX", p_max), ("KG_MAX", kg_max)],
-        grid=(h_kv * 128, b_sz, 1),
-        threadgroup=(128, 1, 1),
+        template=[
+            ("H_Q", h_q), ("H_KV", h_kv), ("G_REP", g_rep),
+            ("P_MAX", p_max), ("KG_MAX", kg_max),
+            ("NSG", nsg), ("USE_FAST", use_fast),
+        ],
+        grid=(h_kv * tg, b_sz, 1),
+        threadgroup=(tg, 1, 1),
         output_shapes=[(b_sz, h_kv, p_eff)],
         output_dtypes=[mx.int32],
     )
@@ -2353,7 +2664,7 @@ class QjlFenwickKVCache(_BaseCache):
                 out = (out.reshape(m_len, -1).astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))).astype(gate.dtype)
             return out
         out = self.attend_step(qo, bias, sinks, self.offset - 1, scale, gate_step=gate)
-        return out.reshape(qo.shape[0], -1) if gate is not None else out
+        return out.reshape(qo.shape[0], -1).astype(gate.dtype) if gate is not None else out
 
     def is_trimmable(self) -> bool:
         return self._evicted_chunks == 0
@@ -2487,12 +2798,14 @@ class BatchQjlFenwickCache(_BaseCache):
         seq: bool = False,
         gate: Optional[mx.array] = None,
     ) -> mx.array:
+        if seq:
+            return self.rows[0].attend(qo, bias, sinks, scale=scale, seq=True, gate=gate)
         outs = []
         for i, r in enumerate(self.rows):
             bi = bias[i : i + 1] if bias is not None else None
             sk = sinks[i : i + 1] if sinks is not None else None
             gt = gate[i : i + 1] if gate is not None else None
-            outs.append(r.attend(qo[i : i + 1], bi, sk, scale=scale, seq=seq, gate=gt))
+            outs.append(r.attend(qo[i : i + 1], bi, sk, scale=scale, seq=False, gate=gt))
         return mx.concatenate(outs, axis=0)
 
     def update_and_attend(self, q, k, v, bias, sinks, *, scale: float) -> mx.array:

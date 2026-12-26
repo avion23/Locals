@@ -271,6 +271,42 @@ def test_step3c_round_robin_fairness_and_mla_union_dedup():
         qf.select_subblocks_round_robin_reference(sc_tie, h_kv=1, t=1, select_budget=10, k_shared=3, k_head=5),
     ).item()
 
+    # Large differential tests: n_sub=964 (fast TG + parallel simdgroup path), n_sub=2048 (boundary),
+    # and n_sub=2500 (fallback path), across multiple G_REP values, ties, and backfill.
+    for n_sub in (964, 2048, 2500):
+        sc_lg = _rand((1, 6, n_sub), seed=430 + n_sub)
+        for t_step in (0, 2):
+            for p_b, ks, kg in ((32, 16, 16), (32, 8, 4)):
+                got = qf.select_subblocks_round_robin(sc_lg, h_kv=2, t=t_step, select_budget=p_b, k_shared=ks, k_head=kg)
+                ref = qf.select_subblocks_round_robin_reference(sc_lg, h_kv=2, t=t_step, select_budget=p_b, k_shared=ks, k_head=kg)
+                assert mx.array_equal(got, ref).item(), f"select_rr mismatch n_sub={n_sub} t={t_step} p={p_b} ks={ks} kg={kg}"
+    # Backfill forced via duplicate per-head winners + real -INFINITY scores at n_sub=964.
+    sc_bf = _rand((1, 6, 964), seed=499)
+    sc_bf_py = sc_bf.tolist()
+    for g in range(3):
+        sc_bf_py[0][g][10] = -float("inf")
+        sc_bf_py[0][g][700] = -float("inf")
+        sc_bf_py[0][g][50] = 100.0
+        sc_bf_py[0][g][51] = 99.0
+    sc_bf = mx.array(sc_bf_py, dtype=mx.float32)
+    assert mx.array_equal(
+        qf.select_subblocks_round_robin(sc_bf, h_kv=2, t=1, select_budget=20, k_shared=1, k_head=2),
+        qf.select_subblocks_round_robin_reference(sc_bf, h_kv=2, t=1, select_budget=20, k_shared=1, k_head=2),
+    ).item()
+    # Ties at n_sub=964 (all equal -> smallest indices win).
+    sc_tie_lg = mx.zeros((1, 6, 964), dtype=mx.float32)
+    assert mx.array_equal(
+        qf.select_subblocks_round_robin(sc_tie_lg, h_kv=2, t=1, select_budget=32, k_shared=16, k_head=16),
+        qf.select_subblocks_round_robin_reference(sc_tie_lg, h_kv=2, t=1, select_budget=32, k_shared=16, k_head=16),
+    ).item()
+    # G_REP = 6 (Inkling shape) & G_REP = 8 & G_REP = 10 (> NSG=8 wraparound) parity at n_sub=964.
+    for g_rep, h_kv in ((6, 2), (8, 1), (10, 1)):
+        sc_g = _rand((1, g_rep * h_kv, 964), seed=450 + g_rep)
+        assert mx.array_equal(
+            qf.select_subblocks_round_robin(sc_g, h_kv=h_kv, t=3, select_budget=32, k_shared=16, k_head=16),
+            qf.select_subblocks_round_robin_reference(sc_g, h_kv=h_kv, t=3, select_budget=32, k_shared=16, k_head=16),
+        ).item(), f"select_rr mismatch G_REP={g_rep}"
+
 
 # ── Step 4A Tests ────────────────────────────────────────────────────────────────────────
 
@@ -517,3 +553,122 @@ def test_step2_rope_post_rope_frame_consistency():
     out = cache.attend_step(q, None, None, t=220, scale=1.0 / math.sqrt(64.0), use_metal=False)
     assert out.shape == (1, 4, 64)
     assert mx.all(mx.isfinite(out)).item()
+
+
+def test_pack_query_bitsliced_4bit_metal_parity():
+    eps = qf.rademacher_signs(layer_idx=3, dim=128, visit_idx=1)
+    for b_sz, h_q, dtype in ((1, 6, mx.float32), (2, 24, mx.float32), (1, 12, mx.bfloat16)):
+        q_sig = _rand((b_sz, h_q, 128), seed=600 + h_q, dtype=dtype)
+        qp_m, qm_m = qf.pack_query_bitsliced_4bit(q_sig, eps)
+        qp_r, qm_r = qf.pack_query_bitsliced_4bit_reference(q_sig, eps)
+        assert qp_m.shape == qp_r.shape and qp_m.dtype == mx.uint32
+        assert qm_m.shape == qm_r.shape and qm_m.dtype == mx.float32
+        assert mx.array_equal(qp_m, qp_r).item(), f"pack_query bitplanes mismatch ({b_sz}, {h_q}, {dtype})"
+        tol_m = 1e-5 * (1.0 + mx.abs(qm_r))
+        assert bool(mx.all(mx.abs(qm_m - qm_r) <= tol_m).item()), (
+            f"pack_query meta mismatch ({b_sz}, {h_q}, {dtype}): max={float(mx.max(mx.abs(qm_m - qm_r)).item())}"
+        )
+
+    # Constant / zero-dq query guard.
+    q_zero = mx.zeros((2, 4, 128), dtype=mx.float32)
+    qp_z, qm_z = qf.pack_query_bitsliced_4bit(q_zero, eps)
+    qp_zr, qm_zr = qf.pack_query_bitsliced_4bit_reference(q_zero, eps)
+    assert mx.array_equal(qp_z, qp_zr).item()
+    assert mx.array_equal(qm_z, qm_zr).item()
+    assert float(mx.max(mx.abs(qm_z)).item()) == 0.0
+
+    # Inverse-Q of constant non-zero vector -> near-constant q_tilde after FWHT-128.
+    q_const_in = mx.broadcast_to((mx.full((1, 1, 128), 0.5, dtype=mx.float32) @ qf._hadamard_matrix(128)) * eps, (1, 2, 128))
+    qp_c, qm_c = qf.pack_query_bitsliced_4bit(q_const_in, eps)
+    qp_cr, qm_cr = qf.pack_query_bitsliced_4bit_reference(q_const_in, eps)
+    tol_c = 1e-5 * (1.0 + mx.abs(qm_cr))
+    assert bool(mx.all(mx.abs(qm_c - qm_cr) <= tol_c).item())
+    del qp_c, qp_cr
+
+
+def _make_mini_inkling(dtype=mx.float32):
+    from mlx.utils import tree_flatten, tree_unflatten
+
+    from locals.models import inkling2_loop as ink
+
+    text_cfg = dict(
+        hidden_size=128, num_hidden_layers=4, vocab_size=128, unpadded_vocab_size=120,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=128,
+        swa_num_attention_heads=4, swa_num_key_value_heads=2, swa_head_dim=128,
+        sliding_window_size=8, local_layer_ids=[0, 1, 3], d_rel=4, rel_extent=8,
+        log_scaling_n_floor=4, log_scaling_alpha=0.1, rms_norm_eps=1e-6,
+        qk_l2_clip_threshold=3.0, rel_l2_clip_threshold=2.0, sconv_kernel_size=4,
+        n_layers_per_attn_res_block=2, n_routed_experts=4, num_experts_per_tok=2,
+        intermediate_size=64, mlp_gate_softcap=4.0, mlp_up_softcap=25.0,
+        route_scale=2.0, final_logit_softcapping=30.0,
+    )
+    mx.random.seed(777)
+    m = ink.Model(ink.ModelArgs.from_dict({"model_type": "inkling2_loop", "text_config": text_cfg}))
+    weights = []
+    for k, v in tree_flatten(m.parameters()):
+        if k.endswith(("norm.weight", "l2_clip.scale")):
+            v = 1 + 0.1 * mx.random.normal(v.shape)
+        elif k.endswith("e_score_correction_bias"):
+            v = mx.array([(i * 7 + len(k)) % 4 * 10.0 for i in range(4)])
+        else:
+            v = mx.random.normal(v.shape) * (v.shape[-1] if v.ndim > 1 else 16) ** -0.5
+        weights.append((k, v.astype(dtype)))
+    m.update(tree_unflatten(weights))
+    mx.eval(m.parameters())
+    return m
+
+
+@pytest.mark.parametrize("dtype,tol", [(mx.float32, 1e-4), (mx.bfloat16, 1e-3)])
+def test_fused_text_qjl_fenwick_steps_and_decode_parity(dtype, tol):
+    from locals import inkling
+
+    m_ref = _make_mini_inkling(dtype=dtype)
+    m_fused = _make_mini_inkling(dtype=dtype)
+    assert inkling.fuse(m_fused) == 4
+    text_fused = m_fused.model.language_model
+
+    def make_caches():
+        cache = m_ref.make_cache()
+        cfg = qf.QjlFenwickConfig(sink_tokens=4, window_chunks=1, select_budget=2, k_shared=1, k_head=1, sketch_bits=1)
+        # Global layer is index 2 -> cache slot 2*2=4.
+        cache[4] = qf.QjlFenwickKVCache(cfg, visit_idx=2, layer_idx=2)
+        return cache
+
+    c_ref = make_caches()
+    c_fused = make_caches()
+    h_dec = mx.zeros((1, 1, 128), dtype=dtype)
+    h_seq = mx.zeros((1, 4, 128), dtype=dtype)
+    assert text_fused._steps(h_dec, c_fused) == 1
+    assert text_fused._steps(h_seq, c_fused) == 2
+
+    # Prefill past eviction boundary (140 tokens -> M=1 chunk finalized), then check decode & seq parity.
+    prompt = mx.random.randint(0, 120, (1, 140), key=mx.random.key(778))
+    _ = m_ref(prompt, cache=c_ref)
+    _ = m_fused(prompt, cache=c_fused)
+    assert c_ref[4]._evicted_chunks >= 1
+    assert c_fused[4]._evicted_chunks >= 1
+
+    tok = mx.random.randint(0, 120, (1, 1), key=mx.random.key(779))
+    out_ref = m_ref(tok, cache=c_ref)
+    out_fused = m_fused(tok, cache=c_fused)
+    diff = float(mx.max(mx.abs(out_fused[..., :120].astype(mx.float32) - out_ref[..., :120].astype(mx.float32))).item())
+    if dtype == mx.float32:
+        assert diff < tol, f"FusedText QJL decode parity diff={diff} (tol={tol})"
+    else:
+        # BF16 eps=2^-7 (~0.0078): compare against stock KVCache fused-vs-ref BF16 rounding envelope.
+        c_sr, c_sf = m_ref.make_cache(), m_ref.make_cache()
+        m_ref(prompt, cache=c_sr)
+        m_fused(prompt, cache=c_sf)
+        stock_diff = float(mx.max(mx.abs(m_fused(tok, cache=c_sf)[..., :120].astype(mx.float32) - m_ref(tok, cache=c_sr)[..., :120].astype(mx.float32))).item())
+        assert diff <= max(0.08, 4.0 * stock_diff), f"FusedText QJL BF16 diff={diff} vs stock={stock_diff}"
+
+    # Small seq=True fused pass (mode == 2) executes cleanly and stays close to reference.
+    seq_toks = mx.random.randint(0, 120, (1, 4), key=mx.random.key(780))
+    out_ref_s = m_ref(seq_toks, cache=c_ref)
+    out_fused_s = m_fused(seq_toks, cache=c_fused)
+    assert out_fused_s.shape == out_ref_s.shape
+    diff_s = float(mx.max(mx.abs(out_fused_s[..., :120].astype(mx.float32) - out_ref_s[..., :120].astype(mx.float32))).item())
+    if dtype == mx.float32:
+        assert diff_s < tol * 2, f"FusedText QJL seq parity diff={diff_s}"
+    else:
+        assert diff_s <= 0.15, f"FusedText QJL BF16 seq diff={diff_s}"

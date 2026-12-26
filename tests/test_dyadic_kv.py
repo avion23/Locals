@@ -386,3 +386,94 @@ def test_part_a_p0_fixes():
     o_single_1 = cache.attend_step(q1[:, :, 0], None, None, t=161, scale=1.0 / math.sqrt(32.0), use_metal=False)
     assert float(mx.max(mx.abs(out[0, 0] - o_single_0[0])).item()) < 1e-4
     assert float(mx.max(mx.abs(out[0, 1] - o_single_1[0])).item()) < 1e-4
+
+
+def _make_mini_inkling(dtype=mx.float32):
+    from mlx.utils import tree_flatten, tree_unflatten
+
+    from locals.models import inkling2_loop as ink
+
+    text_cfg = dict(
+        hidden_size=64, num_hidden_layers=4, vocab_size=128, unpadded_vocab_size=120,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=32,
+        swa_num_attention_heads=4, swa_num_key_value_heads=2, swa_head_dim=32,
+        sliding_window_size=8, local_layer_ids=[0, 1, 3], d_rel=4, rel_extent=8,
+        log_scaling_n_floor=4, log_scaling_alpha=0.1, rms_norm_eps=1e-6,
+        qk_l2_clip_threshold=3.0, rel_l2_clip_threshold=2.0, sconv_kernel_size=4,
+        n_layers_per_attn_res_block=2, n_routed_experts=4, num_experts_per_tok=2,
+        intermediate_size=64, mlp_gate_softcap=4.0, mlp_up_softcap=25.0,
+        route_scale=2.0, final_logit_softcapping=30.0,
+    )
+    mx.random.seed(888)
+    m = ink.Model(ink.ModelArgs.from_dict({"model_type": "inkling2_loop", "text_config": text_cfg}))
+    weights = []
+    for k, v in tree_flatten(m.parameters()):
+        if k.endswith(("norm.weight", "l2_clip.scale")):
+            v = 1 + 0.1 * mx.random.normal(v.shape)
+        elif k.endswith("e_score_correction_bias"):
+            v = mx.array([(i * 7 + len(k)) % 4 * 10.0 for i in range(4)])
+        else:
+            v = mx.random.normal(v.shape) * (v.shape[-1] if v.ndim > 1 else 16) ** -0.5
+        weights.append((k, v.astype(dtype)))
+    m.update(tree_unflatten(weights))
+    mx.eval(m.parameters())
+    return m
+
+
+@pytest.mark.parametrize("dtype,tol", [(mx.float32, 1e-4), (mx.bfloat16, 1e-3)])
+def test_fused_text_dyadic_steps_and_decode_parity(dtype, tol):
+    from locals import inkling
+
+    m_ref = _make_mini_inkling(dtype=dtype)
+    m_fused = _make_mini_inkling(dtype=dtype)
+    assert inkling.fuse(m_fused) == 4
+    text_fused = m_fused.model.language_model
+
+    def make_caches():
+        cache = m_ref.make_cache()
+        cfg = dk.DyadicConfig(
+            sink_tokens=8, block_size=16, window_blocks=2, top_k_blocks=2,
+            bits=4, group_size=32, l_ctx=4096, hadamard_v=True,
+        )
+        # Global layer is index 2 -> cache slot 2*2=4.
+        cache[4] = dk.DyadicKVCache(cfg, visit_idx=2)
+        return cache
+
+    c_ref = make_caches()
+    c_fused = make_caches()
+    h_dec = mx.zeros((1, 1, 64), dtype=dtype)
+    h_seq = mx.zeros((1, 4, 64), dtype=dtype)
+    assert text_fused._steps(h_dec, c_fused) == 1
+    assert text_fused._steps(h_seq, c_fused) == 2
+
+    # Prefill past eviction boundary (80 tokens -> evicted blocks exist).
+    prompt = mx.random.randint(0, 120, (1, 80), key=mx.random.key(889))
+    _ = m_ref(prompt, cache=c_ref)
+    _ = m_fused(prompt, cache=c_fused)
+    assert c_ref[4]._evicted >= 1
+    assert c_fused[4]._evicted >= 1
+
+    tok = mx.random.randint(0, 120, (1, 1), key=mx.random.key(890))
+    out_ref = m_ref(tok, cache=c_ref)
+    out_fused = m_fused(tok, cache=c_fused)
+    diff = float(mx.max(mx.abs(out_fused[..., :120].astype(mx.float32) - out_ref[..., :120].astype(mx.float32))).item())
+    if dtype == mx.float32:
+        assert diff < tol, f"FusedText Dyadic decode parity diff={diff} (tol={tol})"
+    else:
+        # BF16 eps=2^-7 (~0.0078): compare against stock KVCache fused-vs-ref BF16 rounding envelope.
+        c_sr, c_sf = m_ref.make_cache(), m_ref.make_cache()
+        m_ref(prompt, cache=c_sr)
+        m_fused(prompt, cache=c_sf)
+        stock_diff = float(mx.max(mx.abs(m_fused(tok, cache=c_sf)[..., :120].astype(mx.float32) - m_ref(tok, cache=c_sr)[..., :120].astype(mx.float32))).item())
+        assert diff <= max(0.08, 3.0 * stock_diff), f"FusedText Dyadic BF16 diff={diff} vs stock={stock_diff}"
+
+    # Small seq=True fused pass (mode == 2) executes cleanly and stays close to reference.
+    seq_toks = mx.random.randint(0, 120, (1, 4), key=mx.random.key(891))
+    out_ref_s = m_ref(seq_toks, cache=c_ref)
+    out_fused_s = m_fused(seq_toks, cache=c_fused)
+    assert out_fused_s.shape == out_ref_s.shape
+    diff_s = float(mx.max(mx.abs(out_fused_s[..., :120].astype(mx.float32) - out_ref_s[..., :120].astype(mx.float32))).item())
+    if dtype == mx.float32:
+        assert diff_s < tol * 2, f"FusedText Dyadic seq parity diff={diff_s}"
+    else:
+        assert diff_s <= 0.15, f"FusedText Dyadic BF16 seq diff={diff_s}"
