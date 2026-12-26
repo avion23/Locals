@@ -7,9 +7,9 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import math
-import os
 import random
 import sys
 import time
@@ -19,25 +19,34 @@ from typing import Any, Optional, Sequence
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
-from mlx.utils import tree_flatten, tree_map, tree_unflatten
+from mlx.utils import tree_map
 
 from ..models import inkling2_loop as ink
 from .dataset import render_sft_batch
 from .lora import (
+    ACT_BUCKETS,
+    LEN_BUCKETS,
     LoraConfig,
-    _fsync_file,
     _read_adapter_meta,
+    append_jsonl,
     apply_lora,
+    cast_tree_fp32,
     chunked_sequence_logprobs,
     load_adapter,
     load_inkling_for_training,
+    load_optimizer_state,
     lora_config_from_meta,
+    pad_sequence_batch,
+    pick_bucket,
+    resolve_checkpoint_every,
     save_adapter,
+    sha256_file,
     verify_lora_config_match,
 )
 from .schema import dedupe_records, load_sft_jsonl, split_train_val
 
 Example = tuple[list[int], list[int]]
+_MAX_COMPILED_SHAPES = 8
 
 
 def lr_schedule(
@@ -62,16 +71,81 @@ def lr_schedule(
     return float(min_lr + (lr - min_lr) * cosine)
 
 
-def _append_jsonl(path: Path, row: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(row, sort_keys=True) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
+def _resolve_resume_dir(out_dir: Path) -> Optional[Path]:
+    for name in ("latest", "final"):
+        cand = out_dir / name
+        if (cand / "adapter_config.json").is_file() and (cand / "adapters.safetensors").is_file():
+            return cand
+    return None
 
 
-def _cast_tree_fp32(tree: Any) -> Any:
-    return tree_map(lambda x: x.astype(mx.float32) if isinstance(x, mx.array) else x, tree)
+def _read_best_metric(out_dir: Path, key: str, fallback: float, *, higher_is_better: bool = False) -> float:
+    best = fallback
+    best_cfg = out_dir / "best" / "adapter_config.json"
+    if best_cfg.is_file():
+        try:
+            meta = json.loads(best_cfg.read_text(encoding="utf-8"))
+            val = (meta.get("extra") or {}).get(key)
+            if val is not None:
+                f = float(val)
+                if math.isfinite(f):
+                    if not math.isfinite(best):
+                        best = f
+                    else:
+                        best = max(best, f) if higher_is_better else min(best, f)
+        except Exception:
+            pass
+    return best
+
+
+def _resolve_lora_config(
+    args: argparse.Namespace,
+    base_cfg: Optional[LoraConfig],
+    context: str,
+) -> LoraConfig:
+    """Resolve CLI LoRA args, inheriting omitted geometry fields from base_cfg when present."""
+    defaults = LoraConfig()
+    if base_cfg is not None:
+        rank = args.rank if args.rank is not None else base_cfg.rank
+        alpha = args.alpha if args.alpha is not None else base_cfg.alpha
+        layers = args.layers if args.layers is not None else base_cfg.layers
+        targets = (
+            tuple(p.strip() for p in args.targets.split(",") if p.strip())
+            if args.targets is not None
+            else base_cfg.targets
+        )
+        expert_rank = args.expert_rank if args.expert_rank is not None else base_cfg.expert_rank
+        expert_alpha = args.expert_alpha if args.expert_alpha is not None else base_cfg.expert_alpha
+        cfg = LoraConfig(
+            rank=rank,
+            alpha=alpha,
+            dropout=args.dropout,
+            layers=layers,
+            targets=targets,
+            expert_rank=expert_rank,
+            expert_alpha=expert_alpha,
+            grad_checkpoint=not args.no_grad_checkpoint,
+            vocab_chunk_tokens=args.vocab_chunk,
+        )
+        verify_lora_config_match(base_cfg, cfg, context)
+        return cfg
+
+    targets = (
+        tuple(p.strip() for p in args.targets.split(",") if p.strip())
+        if args.targets is not None
+        else defaults.targets
+    )
+    return LoraConfig(
+        rank=args.rank if args.rank is not None else defaults.rank,
+        alpha=args.alpha if args.alpha is not None else defaults.alpha,
+        dropout=args.dropout,
+        layers=args.layers if args.layers is not None else defaults.layers,
+        targets=targets,
+        expert_rank=args.expert_rank if args.expert_rank is not None else defaults.expert_rank,
+        expert_alpha=args.expert_alpha if args.expert_alpha is not None else defaults.expert_alpha,
+        grad_checkpoint=not args.no_grad_checkpoint,
+        vocab_chunk_tokens=args.vocab_chunk,
+    )
 
 
 def eval_sft(
@@ -79,7 +153,7 @@ def eval_sft(
     examples: Sequence[Example],
     *,
     grad_checkpoint: bool = False,
-    vocab_chunk: int = 256,
+    vocab_chunk: int = 512,
 ) -> dict[str, float]:
     """Compute exact token-weighted validation NLL and perplexity with dropout disabled."""
     if not examples:
@@ -93,21 +167,24 @@ def eval_sft(
             n_tok = int(sum(mask[1:]))
             if n_tok <= 0 or len(ids) < 2:
                 continue
-            inp = mx.array([ids], dtype=mx.int32)
-            msk = mx.array([mask], dtype=mx.float32)
+            inp, msk, act_idx, act_mask, n_active = pad_sequence_batch([(ids, mask)])
+            if n_active <= 0:
+                continue
             logp_sum, _ = chunked_sequence_logprobs(
                 model,
                 inp,
                 msk,
                 grad_checkpoint=grad_checkpoint,
                 chunk_tokens=vocab_chunk,
+                active_idx=act_idx,
+                active_mask=act_mask,
             )
             mx.eval(logp_sum)
             val = float(logp_sum)
             if not math.isfinite(val):
                 return {"val_nll": math.nan, "val_ppl": math.nan, "val_tokens": float(total_tok)}
             total_logp += val
-            total_tok += n_tok
+            total_tok += n_active
     finally:
         if was_training:
             model.train()
@@ -118,59 +195,27 @@ def eval_sft(
     return {"val_nll": nll, "val_ppl": ppl, "val_tokens": float(total_tok)}
 
 
-def _resolve_resume_dir(out_dir: Path) -> Optional[Path]:
-    for name in ("latest", "final"):
-        cand = out_dir / name
-        if (cand / "adapter_config.json").is_file() and (cand / "adapters.safetensors").is_file():
-            return cand
-    return None
-
-
-def _parse_targets(targets_str: str, train_experts: bool) -> tuple[str, ...]:
-    parts = [p.strip() for p in targets_str.split(",") if p.strip()]
-    if train_experts and "experts" not in parts:
-        parts.append("experts")
-    return tuple(parts)
-
-
-def _save_optimizer_state(dest: Path, optimizer: optim.AdamW) -> None:
-    items = tree_flatten(optimizer.state)
-    if not items:
-        return
-    tensors = {k: v for k, v in items if isinstance(v, mx.array)}
-    if not tensors:
-        return
-    opt_path = dest / "optimizer.safetensors"
-    opt_tmp = dest / "optimizer.tmp.safetensors"
-    mx.save_safetensors(str(opt_tmp), tensors)
-    _fsync_file(opt_tmp)
-    os.replace(opt_tmp, opt_path)
-
-
-def _load_optimizer_state(resume_dir: Path, optimizer: optim.AdamW, model: ink.Model) -> bool:
-    opt_path = resume_dir / "optimizer.safetensors"
-    if not opt_path.is_file():
-        print(
-            f"sft: warning: {opt_path} not found; resuming with fresh optimizer moments",
-            file=sys.stderr,
-        )
-        return False
-    loaded = mx.load(str(opt_path))
-    if not isinstance(loaded, dict) or not loaded:
-        raise ValueError(f"{opt_path}: expected non-empty optimizer tensor dict")
-    optimizer.init(model.trainable_parameters())
-    expected_keys = {k for k, v in tree_flatten(optimizer.state) if isinstance(v, mx.array)}
-    actual_keys = set(loaded.keys())
-    if expected_keys != actual_keys:
-        missing = sorted(expected_keys - actual_keys)
-        extra = sorted(actual_keys - expected_keys)
-        raise ValueError(
-            f"{opt_path}: optimizer state key mismatch "
-            f"(missing={missing[:5]} ({len(missing)}), extra={extra[:5]} ({len(extra)}))"
-        )
-    optimizer.state = tree_unflatten(list(loaded.items()))
-    mx.eval(optimizer.state)
-    return True
+def _group_micro_batches(batch: Sequence[Example], max_batch_tokens: int) -> list[list[Example]]:
+    """Group examples into B>=1 micro-batches bounded by max_batch_tokens (0 disables batching)."""
+    if max_batch_tokens <= 0 or len(batch) <= 1:
+        return [[ex] for ex in batch]
+    ordered = sorted(batch, key=lambda ex: len(ex[0]))
+    groups: list[list[Example]] = []
+    cur: list[Example] = []
+    cur_max = 0
+    for ex in ordered:
+        n = len(ex[0])
+        new_max = max(cur_max, n)
+        if cur and new_max * (len(cur) + 1) > max_batch_tokens:
+            groups.append(cur)
+            cur = [ex]
+            cur_max = n
+        else:
+            cur.append(ex)
+            cur_max = new_max
+    if cur:
+        groups.append(cur)
+    return groups
 
 
 def train_sft(
@@ -193,10 +238,14 @@ def train_sft(
     seed: int = 42,
     save_every: int = 100,
     eval_every: int = 100,
-    vocab_chunk: int = 256,
+    vocab_chunk: int = 512,
+    checkpoint_every: str | int = "auto",
+    compile_step: bool = True,
+    max_batch_tokens: int = 0,
     start_step: int = 0,
     best_val_nll: float = math.inf,
     resume_dir: Optional[str | Path] = None,
+    run_fingerprint: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Run token-weighted LoRA SFT on pre-tokenized (input_ids, assistant_mask) examples."""
     del tokenizer  # Kept in signature for caller symmetry.
@@ -245,21 +294,65 @@ def train_sft(
             "resumed_complete": True,
         }
 
-    optimizer = optim.AdamW(learning_rate=lr, weight_decay=weight_decay)
+    optimizer = optim.AdamW(learning_rate=lr, weight_decay=weight_decay, bias_correction=True)
     if resume_dir is not None:
-        _load_optimizer_state(Path(resume_dir), optimizer, model)
+        rdir = Path(resume_dir)
+        rmeta, _ = _read_adapter_meta(rdir)
+        opt_sha = (rmeta.get("extra") or {}).get("optimizer_sha256")
+        if not load_optimizer_state(rdir, optimizer, model, expected_sha256=opt_sha):
+            print(
+                f"sft: warning: {rdir / 'optimizer.safetensors'} not found; resuming with fresh optimizer moments",
+                file=sys.stderr,
+            )
 
-    def nll_sum_fn(m: ink.Model, inp: mx.array, msk: mx.array) -> mx.array:
-        logp_sum, _ = chunked_sequence_logprobs(
-            m,
-            inp,
-            msk,
-            grad_checkpoint=cfg.grad_checkpoint,
-            chunk_tokens=vocab_chunk,
+    # Bounded LRU cache of compiled value_and_grad graphs keyed on (B, L_bucket, A_bucket, ckpt_every).
+    compiled_cache: collections.OrderedDict[tuple[int, int, int, int], Any] = collections.OrderedDict()
+    raw_vg_cache: dict[int, Any] = {}
+
+    def get_vg(batch_size: int, len_b: int, act_b: int, ckpt_every: int):
+        if ckpt_every not in raw_vg_cache:
+            def nll_sum_fn(
+                m: ink.Model,
+                inp: mx.array,
+                msk: mx.array,
+                act_idx: mx.array,
+                act_msk: mx.array,
+                _ce: int = ckpt_every,
+            ) -> mx.array:
+                logp_sum, _ = chunked_sequence_logprobs(
+                    m,
+                    inp,
+                    msk,
+                    grad_checkpoint=(_ce > 0),
+                    checkpoint_every=_ce,
+                    chunk_tokens=vocab_chunk,
+                    active_idx=act_idx,
+                    active_mask=act_msk,
+                )
+                return -logp_sum
+
+            raw_vg_cache[ckpt_every] = nn.value_and_grad(model, nll_sum_fn)
+
+        if not compile_step or cfg.dropout > 0.0:
+            vg = raw_vg_cache[ckpt_every]
+            return lambda inp, msk, ai, am: vg(model, inp, msk, ai, am)
+
+        key = (batch_size, len_b, act_b, ckpt_every)
+        cached = compiled_cache.get(key)
+        if cached is not None:
+            compiled_cache.move_to_end(key)
+            return cached
+        vg = raw_vg_cache[ckpt_every]
+        fn = mx.compile(
+            lambda inp, msk, ai, am, _vg=vg: _vg(model, inp, msk, ai, am),
+            inputs=model.state,
+            outputs=model.state,
         )
-        return -logp_sum
+        compiled_cache[key] = fn
+        if len(compiled_cache) > _MAX_COMPILED_SHAPES:
+            compiled_cache.popitem(last=False)
+        return fn
 
-    value_and_grad_fn = nn.value_and_grad(model, nll_sum_fn)
     model.train()
 
     step = start_step
@@ -267,15 +360,23 @@ def train_sft(
     last_train_loss = math.nan
     last_eval: dict[str, float] = {}
     last_eval_step = -1
+    init_val_nll: float = math.nan
     t_start = time.time()
 
     def save_ckpt(tag: str, extra: dict[str, Any], *, save_opt: bool = False) -> None:
-        payload = {"grad_accum": int(grad_accum), **extra}
-        save_adapter(out / tag, model, cfg, extra_meta=payload)
-        if save_opt:
-            _save_optimizer_state(out / tag, optimizer)
+        payload: dict[str, Any] = {"grad_accum": int(grad_accum), **extra}
+        if run_fingerprint is not None:
+            payload["run_fingerprint"] = run_fingerprint
+        save_adapter(out / tag, model, cfg, extra_meta=payload, optimizer=(optimizer if save_opt else None))
 
-    # Support resuming cleanly by offsetting past already-completed examples if start_step > 0.
+    # Measure step-0 validation baseline so verify_run.py can confirm training improved over base.
+    if start_step == 0 and val_examples:
+        init_ev = eval_sft(model, val_examples, grad_checkpoint=False, vocab_chunk=vocab_chunk)
+        mx.clear_cache()
+        if math.isfinite(init_ev["val_nll"]):
+            init_val_nll = float(init_ev["val_nll"])
+        append_jsonl(metrics_path, {"step": 0, "event": "init_eval", **init_ev})
+
     offset = min(len(schedule_examples), start_step * grad_accum)
     cursor = offset
 
@@ -291,28 +392,36 @@ def train_sft(
         step_tok_count = 0
         bad_micro = False
 
-        for ids, mask in batch:
-            n_tok = int(sum(mask[1:]))
-            if n_tok <= 0 or len(ids) < 2:
+        valid_batch = [(ids, mask) for ids, mask in batch if len(ids) >= 2 and int(sum(mask[1:])) > 0]
+        micro_groups = _group_micro_batches(valid_batch, max_batch_tokens)
+
+        for micro in micro_groups:
+            raw_max_len = max(len(ids) for ids, _ in micro)
+            raw_active = sum(int(sum(mask[1:])) for _, mask in micro)
+            use_buckets = compile_step and cfg.dropout == 0.0
+            len_b = pick_bucket(raw_max_len, LEN_BUCKETS) if use_buckets else raw_max_len
+            act_b = pick_bucket(raw_active, ACT_BUCKETS) if use_buckets else max(1, raw_active)
+            ckpt_every = resolve_checkpoint_every(checkpoint_every, len(micro) * len_b, default_on=cfg.grad_checkpoint)
+
+            inp, msk, act_idx, act_msk, n_tok = pad_sequence_batch(micro, len_bucket=len_b, act_bucket=act_b)
+            if n_tok <= 0:
                 continue
-            inp = mx.array([ids], dtype=mx.int32)
-            msk = mx.array([mask], dtype=mx.float32)
-            loss_mx, grads = value_and_grad_fn(model, inp, msk)
-            grads_fp32 = _cast_tree_fp32(grads)
-            mx.eval(loss_mx, grads_fp32)
-            loss_val = float(loss_mx)
-            if not math.isfinite(loss_val):
-                bad_micro = True
-                del grads, grads_fp32
-                continue
+            step_fn = get_vg(len(micro), len_b, act_b, ckpt_every)
+            loss_mx, grads = step_fn(inp, msk, act_idx, act_msk)
+            grads_fp32 = cast_tree_fp32(grads)
             if acc_grads is None:
                 acc_grads = grads_fp32
             else:
                 acc_grads = tree_map(lambda a, b: a + b, acc_grads, grads_fp32)
-                mx.eval(acc_grads)
+            # Single sync per micro-step: materializes both scalar loss and updated accumulator.
+            mx.eval(loss_mx, acc_grads)
+            loss_val = float(loss_mx)
+            del grads, grads_fp32
+            if not math.isfinite(loss_val):
+                bad_micro = True
+                break
             step_nll_sum += loss_val
             step_tok_count += n_tok
-            del grads, grads_fp32
 
         if bad_micro or acc_grads is None or step_tok_count <= 0:
             skipped_steps += 1
@@ -352,7 +461,6 @@ def train_sft(
         optimizer.update(model, clipped_grads)
         mx.eval(model.trainable_parameters(), optimizer.state)
         del acc_grads, scaled_grads, clipped_grads
-        mx.clear_cache()
 
         step += 1
         train_nll = step_nll_sum / float(step_tok_count)
@@ -372,6 +480,7 @@ def train_sft(
         should_eval = bool(val_examples) and eval_every > 0 and (step % eval_every == 0 or step == total_steps)
         if should_eval:
             ev = eval_sft(model, val_examples, grad_checkpoint=False, vocab_chunk=vocab_chunk)
+            mx.clear_cache()
             last_eval = ev
             last_eval_step = step
             row.update(ev)
@@ -380,34 +489,36 @@ def train_sft(
                 best_val_nll = val_nll
                 save_ckpt("best", {"step": step, "best_val_nll": best_val_nll, "val_nll": val_nll})
 
-        _append_jsonl(metrics_path, row)
+        append_jsonl(metrics_path, row)
 
         if save_every > 0 and step % save_every == 0:
             extra = {"step": step, "best_val_nll": best_val_nll if math.isfinite(best_val_nll) else None}
             save_ckpt(f"step-{step}", extra, save_opt=True)
             save_ckpt("latest", extra, save_opt=True)
 
-    # Always run final validation if we haven't evaluated on the final step.
     if val_examples and last_eval_step != step:
         ev = eval_sft(model, val_examples, grad_checkpoint=False, vocab_chunk=vocab_chunk)
+        mx.clear_cache()
         last_eval = ev
         last_eval_step = step
         val_nll = ev["val_nll"]
         if math.isfinite(val_nll) and val_nll < best_val_nll:
             best_val_nll = val_nll
             save_ckpt("best", {"step": step, "best_val_nll": best_val_nll, "val_nll": val_nll})
-        _append_jsonl(metrics_path, {"step": step, "event": "final_eval", **ev})
+        append_jsonl(metrics_path, {"step": step, "event": "final_eval", **ev})
 
     final_extra = {
         "step": step,
         "skipped_steps": skipped_steps,
         "train_nll": last_train_loss if math.isfinite(last_train_loss) else None,
+        "init_val_nll": init_val_nll if math.isfinite(init_val_nll) else None,
         "best_val_nll": best_val_nll if math.isfinite(best_val_nll) else None,
     }
     save_ckpt("final", final_extra, save_opt=True)
     save_ckpt("latest", final_extra, save_opt=True)
     if not (out / "best" / "adapter_config.json").is_file():
         save_ckpt("best", final_extra)
+    mx.clear_cache()
 
     return {
         "steps": step,
@@ -430,17 +541,17 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--val-data", help="Optional held-out validation SFT JSONL file.")
     ap.add_argument("--val-ratio", type=float, default=0.1, help="Group-split val ratio when --val-data is omitted.")
     ap.add_argument("--out", required=True, help="Output directory for checkpoints and metrics.jsonl.")
-    ap.add_argument("--rank", type=int, default=16)
-    ap.add_argument("--alpha", type=float, default=32.0)
+    ap.add_argument("--rank", type=int, default=None, help="LoRA rank (default: 16, or inherited on --resume).")
+    ap.add_argument("--alpha", type=float, default=None, help="LoRA alpha (default: 32.0, or inherited on --resume).")
     ap.add_argument("--dropout", type=float, default=0.0)
-    ap.add_argument("--layers", default="all")
-    ap.add_argument("--targets", default="attn,message_gate,router")
-    ap.add_argument("--train-experts", action="store_true")
-    ap.add_argument("--expert-rank", type=int, default=8)
-    ap.add_argument("--expert-alpha", type=float, default=16.0)
+    ap.add_argument("--layers", default=None, help="Layer spec (default: all, or inherited on --resume).")
+    ap.add_argument("--targets", default=None, help="Comma-separated targets from attn,message_gate,router,experts.")
+    ap.add_argument("--expert-rank", type=int, default=None, help="Expert LoRA rank (default: 8).")
+    ap.add_argument("--expert-alpha", type=float, default=None, help="Expert LoRA alpha (default: 16.0).")
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--grad-accum", type=int, default=8)
+    ap.add_argument("--max-batch-tokens", type=int, default=0, help="Pack short micro-batches up to N padded tokens (0 disables).")
     ap.add_argument("--lr", type=float, default=2e-5)
     ap.add_argument("--min-lr-ratio", type=float, default=0.1)
     ap.add_argument("--warmup-ratio", type=float, default=0.05)
@@ -450,8 +561,10 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--save-every", type=int, default=100)
     ap.add_argument("--eval-every", type=int, default=100)
+    ap.add_argument("--checkpoint-every", default="auto", help="Gradient checkpoint interval: 'auto', 0 (off), 1, 2, 6...")
     ap.add_argument("--no-grad-checkpoint", action="store_true")
-    ap.add_argument("--vocab-chunk", type=int, default=256)
+    ap.add_argument("--no-compile", action="store_true", help="Disable bucketed mx.compile graph caching.")
+    ap.add_argument("--vocab-chunk", type=int, default=512)
     ap.add_argument("--resume", action="store_true")
     return ap
 
@@ -471,44 +584,55 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     val_examples, val_dropped = render_sft_batch(tokenizer, val_records, args.max_seq_len)
     if train_dropped or val_dropped:
         print(
-            f"sft: dropped by truncation: train={train_dropped}, val={val_dropped}",
+            f"sft: dropped overlong/empty: train={train_dropped}, val={val_dropped}",
             file=sys.stderr,
         )
-
-    lora_cfg = LoraConfig(
-        rank=args.rank,
-        alpha=args.alpha,
-        dropout=args.dropout,
-        layers=args.layers,
-        targets=_parse_targets(args.targets, args.train_experts),
-        expert_rank=args.expert_rank,
-        expert_alpha=args.expert_alpha,
-        grad_checkpoint=not args.no_grad_checkpoint,
-        vocab_chunk_tokens=args.vocab_chunk,
-    )
-    apply_lora(model, lora_cfg)
 
     start_step = 0
     best_val_nll = math.inf
     resume_dir: Optional[Path] = None
+    saved_cfg: Optional[LoraConfig] = None
+    resume_meta: Optional[dict[str, Any]] = None
     if args.resume:
         resume_dir = _resolve_resume_dir(out_dir)
-        if resume_dir is not None:
-            meta, _weights_path = _read_adapter_meta(resume_dir)
-            saved_cfg = lora_config_from_meta(meta, resume_dir)
-            verify_lora_config_match(saved_cfg, lora_cfg, f"resume from {resume_dir}")
-            extra = meta.get("extra") or {}
-            saved_ga = extra.get("grad_accum")
-            if saved_ga is not None and int(saved_ga) != int(args.grad_accum):
-                raise ValueError(
-                    f"resume from {resume_dir}: grad_accum mismatch (saved={saved_ga} vs requested={args.grad_accum})"
-                )
-            load_adapter(resume_dir, model)
-            start_step = int(extra.get("step") or 0)
-            if extra.get("best_val_nll") is not None:
-                best_val_nll = float(extra["best_val_nll"])
-            print(f"sft: resumed from {resume_dir} at step {start_step}", file=sys.stderr)
+        if resume_dir is None:
+            print(f"sft: warning: --resume requested but no checkpoint found in {out_dir}; starting from step 0", file=sys.stderr)
+        else:
+            resume_meta, _ = _read_adapter_meta(resume_dir)
+            saved_cfg = lora_config_from_meta(resume_meta, resume_dir)
 
+    lora_cfg = _resolve_lora_config(args, saved_cfg, f"resume from {resume_dir}" if resume_dir else "sft")
+    apply_lora(model, lora_cfg)
+
+    run_fp: dict[str, Any] = {
+        "data_sha256": sha256_file(Path(args.data).expanduser()),
+        "val_data_sha256": sha256_file(Path(args.val_data).expanduser()) if args.val_data else None,
+        "val_ratio": None if args.val_data else float(args.val_ratio),
+        "max_seq_len": int(args.max_seq_len),
+        "seed": int(args.seed),
+    }
+
+    if resume_dir is not None and resume_meta is not None:
+        extra = resume_meta.get("extra") or {}
+        saved_ga = extra.get("grad_accum")
+        if saved_ga is not None and int(saved_ga) != int(args.grad_accum):
+            raise ValueError(
+                f"resume from {resume_dir}: grad_accum mismatch (saved={saved_ga} vs requested={args.grad_accum})"
+            )
+        saved_fp = extra.get("run_fingerprint")
+        if isinstance(saved_fp, dict) and saved_fp != run_fp:
+            raise ValueError(
+                f"resume from {resume_dir}: run_fingerprint mismatch "
+                f"(saved={saved_fp} vs requested={run_fp}); use a new --out directory"
+            )
+        load_adapter(resume_dir, model)
+        start_step = int(extra.get("step") or 0)
+        if extra.get("best_val_nll") is not None:
+            best_val_nll = float(extra["best_val_nll"])
+        best_val_nll = _read_best_metric(out_dir, "best_val_nll", best_val_nll, higher_is_better=False)
+        print(f"sft: resumed from {resume_dir} at step {start_step}", file=sys.stderr)
+
+    ckpt_spec: str | int = 0 if args.no_grad_checkpoint else args.checkpoint_every
     summary = train_sft(
         model,
         tokenizer,
@@ -529,9 +653,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         save_every=args.save_every,
         eval_every=args.eval_every,
         vocab_chunk=args.vocab_chunk,
+        checkpoint_every=ckpt_spec,
+        compile_step=not args.no_compile,
+        max_batch_tokens=args.max_batch_tokens,
         start_step=start_step,
         best_val_nll=best_val_nll,
         resume_dir=resume_dir,
+        run_fingerprint=run_fp,
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0

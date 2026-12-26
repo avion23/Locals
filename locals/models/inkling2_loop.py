@@ -374,7 +374,7 @@ class Attention(nn.Module):
             flashed = self.flash(q, k, v, bias, sinks, scale=self.scale, window=self.window, q0=end - L, k0=end - S, idx=0)
             if flashed is not None:
                 return flashed
-        step = max(1, MAX_SCORES // S)  # (a chunk of a prompt over a long context: a few queries at a time)
+        step = max(1, MAX_SCORES // max(1, (B * S if cache is None else S)))  # (a chunk of a prompt over a long context: a few queries at a time)
         soft = self.soft if L > 1 else None  # (a one-token step's window is written round and round: not in order)
         if self.window and L > QUERY_BLOCK and not isinstance(end, mx.array):
             # A sliding layer's long chunk, a block of queries at a time over the keys that block sees: the window
@@ -389,6 +389,15 @@ class Attention(nn.Module):
             return mx.concatenate(outs, axis=1)
         if L <= step:
             return attend(q, k, v, bias, sinks, scale=self.scale, window=self.window, q_pos=q_pos, k_pos=k_pos, soft=soft)
+        if cache is None:
+            # Training / cacheless forward: never call mx.eval inside autograd; slice causally to halve work.
+            outs = []
+            for a in range(0, L, step):
+                n = min(step, L - a)
+                hi = a + n
+                outs.append(attend(q[:, :, a:hi], k[:, :, :hi], v[:, :, :hi], bias[:, a:hi], sinks[:, a:hi],
+                                   scale=self.scale, window=self.window, q_pos=q_pos[..., a:hi], k_pos=k_pos[..., :hi], soft=soft))
+            return mx.concatenate(outs, axis=1)
         # Each block of queries is evaluated before the next is made: left to one evaluation, every block's scores
         # were held to its end, L x S of them whatever the block (a 512-token chunk after 10,000 tokens held 1.25 GB
         # where it held 0.8 after 2,000, and after 30,000 it would hold 2.4), which is what MAX_SCORES is there to bound.

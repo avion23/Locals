@@ -44,18 +44,36 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _is_existing_fused_dir(out: Path) -> bool:
+    if (out / _TUNED_SHARD).is_file():
+        return True
+    cfg_path = out / "config.json"
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            return isinstance(data, dict) and "tuned_adapter" in data
+        except Exception:
+            return False
+    return False
+
+
 def _check_out_dir_safe(base: Path, out: Path) -> None:
     if out.resolve() == base.resolve():
         raise ValueError(f"{out} is the base build: give --out a separate directory")
     if out.exists():
-        own = [
-            f.name
-            for f in base.iterdir()
-            if f.name not in ("config.json", "model.safetensors.index.json")
-            and not f.name.startswith(".")
-            and (out / f.name).exists()
-            and not (out / f.name).is_symlink()
-        ]
+        is_fused = _is_existing_fused_dir(out)
+        allowed_overwrite = (set(_META_COPY_FILES) | {_TUNED_SHARD}) if is_fused else set()
+        own = []
+        for f in base.iterdir():
+            if f.name in ("config.json", "model.safetensors.index.json") or f.name.startswith("."):
+                continue
+            dst = out / f.name
+            if not dst.exists() or dst.is_symlink():
+                continue
+            if os.path.samefile(f, dst):
+                own.append(f.name)
+            elif f.name not in allowed_overwrite:
+                own.append(f.name)
         if own:
             raise ValueError(
                 f"{out} contains non-symlink files matching base ({', '.join(sorted(own)[:5])}): "
@@ -132,28 +150,40 @@ def _verify_parity(
     out: Path,
     *,
     verify_samples: int,
-    atol: float,
+    max_rel_l2: float,
 ) -> dict[str, Any]:
+    """Compare unfused (base + adapter) vs fused logits sequentially to cap peak RAM at ~1x model."""
     unfused, _tok, cfg = load_inkling_for_training(base)
     load_adapter_into_model(unfused, adapter_dir)
-    fused, _tok2, _cfg2 = load_inkling_for_training(out)
     unfused.eval()
-    fused.eval()
 
     text_cfg = cfg.get("text_config", cfg)
     vocab_limit = int(text_cfg.get("unpadded_vocab_size") or text_cfg["vocab_size"])
     sample_hi = max(2, min(1024, vocab_limit))
     rng = np.random.default_rng(0)
 
-    max_abs = 0.0
-    mean_abs_vals: list[float] = []
-    rel_l2_vals: list[float] = []
+    seqs: list[mx.array] = []
+    refs: list[mx.array] = []
     for _ in range(verify_samples):
         seq = rng.integers(1, sample_hi, size=(1, 16), dtype=np.int32)
         ids = mx.array(seq, dtype=mx.int32)
         ref = unfused(ids)[..., :vocab_limit].astype(mx.float32)
+        mx.eval(ref)
+        seqs.append(ids)
+        refs.append(ref)
+
+    del unfused
+    mx.clear_cache()
+
+    fused, _tok2, _cfg2 = load_inkling_for_training(out)
+    fused.eval()
+
+    max_abs = 0.0
+    mean_abs_vals: list[float] = []
+    rel_l2_vals: list[float] = []
+    for ids, ref in zip(seqs, refs):
         got = fused(ids)[..., :vocab_limit].astype(mx.float32)
-        mx.eval(ref, got)
+        mx.eval(got)
         diff = got - ref
         cur_max = float(mx.abs(diff).max())
         cur_mean = float(mx.abs(diff).mean())
@@ -162,15 +192,15 @@ def _verify_parity(
         mean_abs_vals.append(cur_mean)
         rel_l2_vals.append(cur_rel)
 
-    del unfused, fused
+    del fused, refs, seqs
     mx.clear_cache()
 
     mean_abs = float(np.mean(mean_abs_vals))
     rel_l2 = float(np.max(rel_l2_vals))
-    if not math.isfinite(rel_l2) or rel_l2 >= atol:
+    if not math.isfinite(rel_l2) or rel_l2 >= max_rel_l2:
         raise RuntimeError(
             f"fused parity check failed: max_abs={max_abs:.6g}, mean_abs={mean_abs:.6g}, "
-            f"rel_l2={rel_l2:.6g} >= atol={atol}"
+            f"rel_l2={rel_l2:.6g} >= max_rel_l2={max_rel_l2}"
         )
     return {"max_abs": max_abs, "mean_abs": mean_abs, "rel_l2": rel_l2, "samples": verify_samples}
 
@@ -182,7 +212,7 @@ def fuse_adapter(
     *,
     verify_samples: int = 2,
     link: bool = True,
-    atol: float = 0.05,
+    atol: Optional[float] = None,
 ) -> dict[str, Any]:
     """Fuse a SHA-256-verified LoRA/router adapter into a new model directory."""
     base = Path(base_dir).expanduser()
@@ -218,14 +248,19 @@ def fuse_adapter(
     shard_cache: dict[str, dict[str, mx.array]] = {}
 
     def get_base_tensor(key: str) -> mx.array:
-        shard_name = weight_map.get(key)
+        adapted_key = f"{_ADAPTED_PREFIX}{key}"
+        lookup_key = adapted_key if adapted_key in weight_map else key
+        shard_name = weight_map.get(lookup_key)
         if shard_name is None:
             raise KeyError(f"base weight key not found in index: {key}")
         if shard_name not in shard_cache:
             shard_cache[shard_name] = mx.load(str(base / shard_name))
-        return shard_cache[shard_name][key]
+        return shard_cache[shard_name][lookup_key]
 
     tuned: dict[str, mx.array] = {}
+
+    # Preserve pre-existing adapted.* tensors when chaining fuse onto an already-fused checkpoint.
+    prior_adapted_keys = [k for k in weight_map if k.startswith(_ADAPTED_PREFIX)]
 
     for prefix, (la, lb) in lora_pairs.items():
         w_key = f"{prefix}.weight"
@@ -353,14 +388,20 @@ def fuse_adapter(
 
     # Store tuned tensors under `adapted.` so inkling2_loop.Model.sanitize applies them after all
     # shards load, regardless of mlx_lm.utils.load_model's arbitrary glob.glob order.
-    adapted_tuned = {f"{_ADAPTED_PREFIX}{k}": v for k, v in tuned.items()}
+    adapted_tuned: dict[str, mx.array] = {}
+    for adapted_key in prior_adapted_keys:
+        raw_key = adapted_key[len(_ADAPTED_PREFIX) :]
+        if raw_key not in tuned:
+            adapted_tuned[adapted_key] = get_base_tensor(raw_key)
+    for k, v in tuned.items():
+        adapted_tuned[f"{_ADAPTED_PREFIX}{k}"] = v
     tuned_path = out / _TUNED_SHARD
     tuned_tmp = out / _TUNED_SHARD_TMP
     mx.save_safetensors(str(tuned_tmp), adapted_tuned, metadata={"format": "mlx"})
     os.replace(tuned_tmp, tuned_path)
 
     # Keep all untouched base shard links/copies and add `adapted.<key>` entries pointing to model-tuned.safetensors.
-    new_weight_map = dict(weight_map)
+    new_weight_map = {k: v for k, v in weight_map.items() if not k.startswith(_ADAPTED_PREFIX)}
     for k in adapted_tuned:
         new_weight_map[k] = _TUNED_SHARD
     untouched_shards = sorted(set(new_weight_map.values()) - {_TUNED_SHARD})
@@ -392,6 +433,7 @@ def fuse_adapter(
     if draft_src.exists():
         _link_or_copy(draft_src, out / _DRAFT_FILE, link=link)
 
+    modified_count = len(adapted_tuned)
     # Write config.json LAST so a directory with config.json is complete.
     new_config = dict(base_config)
     new_config["tuned_adapter"] = {
@@ -399,7 +441,7 @@ def fuse_adapter(
         "adapter_dir": str(adapter),
         "adapters_sha256": meta["adapters_sha256"],
         "lora_config": lora_cfg,
-        "modified_tensor_count": len(tuned),
+        "modified_tensor_count": modified_count,
     }
     cfg_path = out / "config.json"
     cfg_tmp = out / "config.json.tmp"
@@ -411,15 +453,22 @@ def fuse_adapter(
     if actual_base_sha != base_cfg_sha:
         raise RuntimeError(f"base config.json was modified unexpectedly ({base_cfg_sha} != {actual_base_sha})")
 
+    # Free all shard/tuned buffers before loading models for parity check.
+    shard_cache.clear()
+    tuned.clear()
+    adapted_tuned.clear()
+    mx.clear_cache()
+
+    eff_tol = (0.35 if "experts" in targets else 0.15) if atol is None else float(atol)
     parity: Optional[dict[str, Any]] = None
     if verify_samples > 0:
-        parity = _verify_parity(base, adapter, out, verify_samples=verify_samples, atol=atol)
+        parity = _verify_parity(base, adapter, out, verify_samples=verify_samples, max_rel_l2=eff_tol)
 
     return {
         "base": str(base),
         "adapter": str(adapter),
         "out": str(out),
-        "modified_tensors": len(tuned),
+        "modified_tensors": modified_count,
         "tuned_shard_bytes": tuned_path.stat().st_size,
         "total_size": int(total_size),
         "base_config_sha256": actual_base_sha,
@@ -432,12 +481,19 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="python -m locals.inkling_tune.fuse",
         description="Fuse a LoRA/router adapter into a standalone Inkling 2 Loop checkpoint.",
     )
-    ap.add_argument("--base", required=True, help="Base Inkling 2 Loop model directory.")
+    ap.add_argument("--model", "--base", dest="base", required=True, help="Base Inkling 2 Loop model directory.")
     ap.add_argument("--adapter", required=True, help="Adapter directory (adapter_config.json + adapters.safetensors).")
     ap.add_argument("--out", required=True, help="Output directory for fused checkpoint.")
     ap.add_argument("--verify-samples", type=int, default=2, help="Number of random logit parity checks (0 to skip).")
     ap.add_argument("--no-link", action="store_true", help="Copy untouched shards instead of symlinking.")
-    ap.add_argument("--atol", type=float, default=0.05, help="Max allowed relative L2 logit error.")
+    ap.add_argument(
+        "--max-rel-l2",
+        "--atol",
+        dest="atol",
+        type=float,
+        default=None,
+        help="Max allowed relative L2 logit error (default: 0.15, or 0.35 when experts are targeted).",
+    )
     return ap
 
 

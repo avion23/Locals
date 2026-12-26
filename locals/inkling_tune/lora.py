@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import mlx.core as mx
+import mlx.nn as nn
 import mlx_lm.utils as mlx_utils
-from mlx.utils import tree_flatten
+import numpy as np
+from mlx.utils import tree_flatten, tree_map, tree_unflatten
 from mlx_lm.tuner.lora import LoRALinear, LoRASwitchLinear
 
 from ..models import register as register_models
@@ -22,6 +25,9 @@ _ATTN_PROJS = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "r_proj")
 _MSG_GATE_NAMES = ("q_message_gate", "k_message_gate", "v_message_gate", "mlp_message_gate")
 _MSG_GATE_PROJS = ("down_proj", "forget_gate_proj", "message_gate_proj")
 _EXPERT_PROJS = ("gate_up_proj", "down_proj")
+
+LEN_BUCKETS: tuple[int, ...] = (64, 128, 256, 384, 512, 768, 1024, 1536, 2048)
+ACT_BUCKETS: tuple[int, ...] = (32, 64, 128, 256, 512, 1024, 1536, 2048)
 
 
 @dataclass
@@ -34,7 +40,7 @@ class LoraConfig:
     expert_rank: int = 8
     expert_alpha: float = 16.0
     grad_checkpoint: bool = True
-    vocab_chunk_tokens: int = 256
+    vocab_chunk_tokens: int = 512
 
     def __post_init__(self) -> None:
         self.targets = tuple(self.targets)
@@ -112,7 +118,25 @@ def load_inkling_for_training(model_path: str | Path) -> tuple[ink.Model, Any, d
     return model, tokenizer, config
 
 
-class _MessageGateLoRALinear(LoRALinear):
+class _FastLoRALinear(LoRALinear):
+    """LoRALinear keeping FP32 master weights while running low-rank matmuls in activation dtype."""
+
+    def __call__(self, x: mx.array) -> mx.array:
+        y = self.linear(x)
+        x_d = self.dropout(x)
+        la = self.lora_a.astype(x_d.dtype) if self.lora_a.dtype != x_d.dtype else self.lora_a
+        lb = self.lora_b.astype(x_d.dtype) if self.lora_b.dtype != x_d.dtype else self.lora_b
+        z = (x_d @ la) @ lb
+        return y + (self.scale * z).astype(y.dtype)
+
+    @classmethod
+    def from_base(cls, linear: Any, r: int = 8, dropout: float = 0.0, scale: float = 20.0) -> "_FastLoRALinear":
+        base = LoRALinear.from_base(linear, r=r, dropout=dropout, scale=scale)
+        base.__class__ = cls
+        return base
+
+
+class _MessageGateLoRALinear(_FastLoRALinear):
     """LoRALinear exposing ``.weight`` so Inkling's MessageGate.down_proj dtype lookup works unmodified."""
 
     @property
@@ -126,12 +150,53 @@ class _MessageGateLoRALinear(LoRALinear):
         return base
 
 
+class _LoRARouter(nn.Module):
+    """FP32 LoRA adapter on Inkling's MoE router; keeps weight and e_score_correction_bias frozen."""
+
+    def __init__(self, router: ink.Router, r: int, scale: float) -> None:
+        super().__init__()
+        out_dims, in_dims = router.weight.shape
+        self.top_k = router.top_k
+        self.route_scale = router.route_scale
+        self.scale = float(scale)
+        self.weight = router.weight.astype(mx.float32)
+        self.e_score_correction_bias = router.e_score_correction_bias.astype(mx.float32)
+        init_scale = 1.0 / math.sqrt(in_dims)
+        self.lora_a = mx.random.uniform(low=-init_scale, high=init_scale, shape=(in_dims, r)).astype(mx.float32)
+        self.lora_b = mx.zeros(shape=(r, out_dims), dtype=mx.float32)
+        self.freeze(keys=["weight", "e_score_correction_bias"])
+
+    def __call__(self, x: mx.array):
+        x_f32 = x.astype(mx.float32)
+        logits = x_f32 @ self.weight.T + self.scale * ((x_f32 @ self.lora_a) @ self.lora_b)
+        scores = mx.sigmoid(logits)
+        k = self.top_k
+        inds = mx.stop_gradient(
+            mx.argpartition(-(scores + self.e_score_correction_bias), kth=k - 1, axis=-1)[..., :k]
+        )
+        weights = mx.take_along_axis(scores, inds, axis=-1)
+        return inds, weights / (weights.sum(axis=-1, keepdims=True) + ink.ROUTER_EPS) * self.route_scale
+
+
 def _wrap_linear(parent: Any, attr: str, cfg: LoraConfig, *, expose_weight: bool = False) -> bool:
     mod = getattr(parent, attr)
     if isinstance(mod, LoRALinear):
         return False
-    cls = _MessageGateLoRALinear if expose_weight else LoRALinear
+    cls = _MessageGateLoRALinear if expose_weight else _FastLoRALinear
     wrapped = cls.from_base(mod, r=cfg.rank, dropout=cfg.dropout, scale=cfg.alpha / cfg.rank)
+    setattr(parent, attr, wrapped)
+    return True
+
+
+def _wrap_router(parent: Any, attr: str, cfg: LoraConfig) -> bool:
+    mod = getattr(parent, attr)
+    if isinstance(mod, _LoRARouter):
+        return False
+    if mod.weight.dtype != mx.float32 or mod.e_score_correction_bias.dtype != mx.float32:
+        raise ValueError(
+            f"router must stay float32 (weight={mod.weight.dtype}, bias={mod.e_score_correction_bias.dtype})"
+        )
+    wrapped = _LoRARouter(mod, r=cfg.rank, scale=cfg.alpha / cfg.rank)
     setattr(parent, attr, wrapped)
     return True
 
@@ -176,14 +241,8 @@ def apply_lora(model: ink.Model, cfg: LoraConfig) -> dict[str, int]:
                     if _wrap_linear(gate, proj, cfg, expose_weight=(proj == "down_proj")):
                         lora_scale_modules += 1
         if "router" in targets:
-            router = layer.mlp.gate
-            if router.weight.dtype != mx.float32 or router.e_score_correction_bias.dtype != mx.float32:
-                raise ValueError(
-                    f"layer {layer_idx} router must stay float32 "
-                    f"(weight={router.weight.dtype}, bias={router.e_score_correction_bias.dtype})"
-                )
-            router.unfreeze(keys=["weight", "e_score_correction_bias"])
-            router_modules += 1
+            if _wrap_router(layer.mlp, "gate", cfg):
+                router_modules += 1
         if "experts" in targets:
             for proj in _EXPERT_PROJS:
                 if _wrap_switch_linear(layer.mlp.experts, proj, cfg):
@@ -202,6 +261,81 @@ def apply_lora(model: ink.Model, cfg: LoraConfig) -> dict[str, int]:
     }
 
 
+def pick_bucket(length: int, buckets: Sequence[int]) -> int:
+    for b in buckets:
+        if length <= b:
+            return b
+    # Round past buckets[-1] to 512-token multiples to bound mx.compile shape churn.
+    return ((int(length) + 511) // 512) * 512
+
+
+def resolve_checkpoint_every(spec: str | int, total_tokens: int, default_on: bool = True) -> int:
+    if isinstance(spec, int) and not isinstance(spec, bool):
+        if spec < 0:
+            raise ValueError(f"checkpoint_every must be >= 0, got {spec}")
+        return spec
+    text = str(spec).strip().lower()
+    if text == "auto":
+        if not default_on:
+            return 0
+        if total_tokens <= 512:
+            return 0
+        if total_tokens <= 1024:
+            return 2
+        return 1
+    val = int(text)
+    if val < 0:
+        raise ValueError(f"checkpoint_every must be >= 0 or 'auto', got {spec!r}")
+    return val
+
+
+def pad_sequence_batch(
+    examples: Sequence[tuple[list[int], list[int]]],
+    *,
+    len_bucket: Optional[int] = None,
+    act_bucket: Optional[int] = None,
+) -> tuple[mx.array, mx.array, mx.array, mx.array, int]:
+    """Right-pad a batch of (input_ids, loss_mask) examples and pack supervised positions."""
+    batch_size = len(examples)
+    if batch_size <= 0:
+        raise ValueError("examples must not be empty")
+    raw_max_len = max(len(ids) for ids, _ in examples)
+    pad_len = len_bucket if len_bucket is not None else raw_max_len
+    if pad_len < raw_max_len:
+        raise ValueError(f"len_bucket={pad_len} < max example length={raw_max_len}")
+
+    ids_np = np.zeros((batch_size, pad_len), dtype=np.int32)
+    mask_np = np.zeros((batch_size, pad_len), dtype=np.float32)
+    active_positions: list[int] = []
+    shift_len = pad_len - 1
+    for row, (ids, mask) in enumerate(examples):
+        n = len(ids)
+        ids_np[row, :n] = ids
+        mask_np[row, :n] = mask
+        base = row * shift_len
+        for pos in range(1, n):
+            if mask[pos]:
+                active_positions.append(base + (pos - 1))
+
+    n_active = len(active_positions)
+    pad_act = act_bucket if act_bucket is not None else max(1, n_active)
+    if pad_act < n_active:
+        raise ValueError(f"act_bucket={pad_act} < active token count={n_active}")
+
+    act_idx_np = np.zeros((pad_act,), dtype=np.int32)
+    act_mask_np = np.zeros((pad_act,), dtype=np.float32)
+    if n_active > 0:
+        act_idx_np[:n_active] = active_positions
+        act_mask_np[:n_active] = 1.0
+    return (
+        mx.array(ids_np, dtype=mx.int32),
+        mx.array(mask_np, dtype=mx.float32),
+        mx.array(act_idx_np, dtype=mx.int32),
+        mx.array(act_mask_np, dtype=mx.float32),
+        n_active,
+    )
+
+
 def _call_layer(
     layer: ink.DecoderLayer,
     h: mx.array,
@@ -209,10 +343,24 @@ def _call_layer(
     messages: Optional[mx.array],
     grad_checkpoint: bool,
 ) -> tuple[mx.array, mx.array]:
-    if not grad_checkpoint or blocks is None:
+    if not grad_checkpoint:
         return layer(h, blocks, None, None, None, messages)
     # mx.checkpoint only differentiates explicit arguments, so pass trainable params in (like mlx_lm.tuner.trainer.grad_checkpoint).
     params = layer.trainable_parameters()
+    if blocks is None:
+        if messages is None:
+            def fn_nb(p: dict[str, Any], x: mx.array) -> tuple[mx.array, mx.array]:
+                if p:
+                    layer.update(p)
+                return layer(x, None, None, None, None, None)
+            return mx.checkpoint(fn_nb)(params, h)
+
+        def fn_nb_msg(p: dict[str, Any], x: mx.array, m: mx.array) -> tuple[mx.array, mx.array]:
+            if p:
+                layer.update(p)
+            return layer(x, None, None, None, None, m)
+        return mx.checkpoint(fn_nb_msg)(params, h, messages)
+
     if messages is None:
         def fn(p: dict[str, Any], x: mx.array, b: mx.array) -> tuple[mx.array, mx.array]:
             if p:
@@ -231,12 +379,15 @@ def forward_checkpointed(
     model: ink.Model,
     input_ids: mx.array,
     grad_checkpoint: bool = True,
+    checkpoint_every: Optional[int] = None,
 ) -> mx.array:
     """Run Inkling TextModel forward returning final normalized hidden states [B, L, D] before lm_head."""
+    ckpt_every = checkpoint_every if checkpoint_every is not None else (1 if grad_checkpoint else 0)
     text = model.model.language_model
     h = text.embed(input_ids)
     dtype = h.dtype
     core = text.args.loop_core
+    visit = [0]
 
     def run_layers(
         layers: list[ink.DecoderLayer],
@@ -246,7 +397,9 @@ def forward_checkpointed(
     ) -> tuple[mx.array, Optional[mx.array]]:
         for i, layer in enumerate(layers):
             messages = None if bank is None else ink.depth_attention(*bank, text.message_input.query[i])
-            cur_h, cur_blocks = _call_layer(layer, cur_h, cur_blocks, messages, grad_checkpoint)
+            do_ckpt = ckpt_every > 0 and (visit[0] % ckpt_every == 0)
+            visit[0] += 1
+            cur_h, cur_blocks = _call_layer(layer, cur_h, cur_blocks, messages, do_ckpt)
         return cur_h, cur_blocks
 
     # BF16 start_h fan-out across loop passes rounds per checkpoint boundary (~1 BF16 ULP).
@@ -264,12 +417,23 @@ def forward_checkpointed(
     return text.norm(h).astype(dtype)
 
 
+def _softcap_logits_unpadded(args: ink.ModelArgs, raw_logits: mx.array) -> mx.array:
+    cap = args.text.final_logit_softcapping
+    unpadded = args.text.unpadded_vocab_size
+    logits = raw_logits[..., :unpadded].astype(mx.float32)
+    return mx.tanh(logits / cap) * cap
+
+
 def chunked_sequence_logprobs(
     model: ink.Model,
     input_ids: mx.array,
     loss_mask: mx.array,
     grad_checkpoint: bool = True,
-    chunk_tokens: int = 256,
+    chunk_tokens: int = 512,
+    *,
+    checkpoint_every: Optional[int] = None,
+    active_idx: Optional[mx.array] = None,
+    active_mask: Optional[mx.array] = None,
 ) -> tuple[mx.array, mx.array]:
     """Compute (masked_logprob_sum, masked_token_count) with chunked FP32 lm_head + softcap."""
     if chunk_tokens <= 0:
@@ -279,8 +443,31 @@ def chunked_sequence_logprobs(
     if input_ids.shape[1] < 2:
         raise ValueError(f"sequence length must be >= 2 for next-token logprobs, got {input_ids.shape[1]}")
 
-    h = forward_checkpointed(model, input_ids[:, :-1], grad_checkpoint=grad_checkpoint)
+    h = forward_checkpointed(
+        model,
+        input_ids[:, :-1],
+        grad_checkpoint=grad_checkpoint,
+        checkpoint_every=checkpoint_every,
+    )
     targets = input_ids[:, 1:]
+
+    if active_idx is not None:
+        h_act = h.reshape(-1, h.shape[-1])[active_idx]
+        t_act = targets.reshape(-1)[active_idx]
+        m_act = active_mask.astype(mx.float32) if active_mask is not None else mx.ones((t_act.shape[0],), dtype=mx.float32)
+        n_act = h_act.shape[0]
+        logp_sum = mx.array(0.0, dtype=mx.float32)
+        tok_count = mx.array(0.0, dtype=mx.float32)
+        for start in range(0, n_act, chunk_tokens):
+            end = min(start + chunk_tokens, n_act)
+            logits = _softcap_logits_unpadded(model.args, model.lm_head(h_act[start:end]))
+            lse = mx.logsumexp(logits, axis=-1)
+            tgt_logits = mx.take_along_axis(logits, t_act[start:end, None], axis=-1).squeeze(-1)
+            m = m_act[start:end]
+            logp_sum = logp_sum + ((tgt_logits - lse) * m).sum()
+            tok_count = tok_count + m.sum()
+        return logp_sum, tok_count
+
     mask = loss_mask[:, 1:].astype(mx.float32)
     seq_len = h.shape[1]
 
@@ -288,7 +475,7 @@ def chunked_sequence_logprobs(
     tok_count = mx.array(0.0, dtype=mx.float32)
     for start in range(0, seq_len, chunk_tokens):
         end = min(start + chunk_tokens, seq_len)
-        logits = ink.post_logits(model.args, model.lm_head(h[:, start:end]))
+        logits = _softcap_logits_unpadded(model.args, model.lm_head(h[:, start:end]))
         lse = mx.logsumexp(logits, axis=-1)
         tgt_logits = mx.take_along_axis(logits, targets[:, start:end, None], axis=-1).squeeze(-1)
         m = mask[:, start:end]
@@ -297,7 +484,7 @@ def chunked_sequence_logprobs(
     return logp_sum, tok_count
 
 
-def _sha256_file(path: Path) -> str:
+def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -305,9 +492,79 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _fsync_file(path: Path) -> None:
+def _sha256_file(path: Path) -> str:
+    return sha256_file(path)
+
+
+def fsync_file(path: Path) -> None:
     with path.open("rb") as f:
         os.fsync(f.fileno())
+
+
+def append_jsonl(path: Path, row: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row, sort_keys=True) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def cast_tree_fp32(tree: Any) -> Any:
+    return tree_map(
+        lambda x: (x.astype(mx.float32) if isinstance(x, mx.array) and x.dtype != mx.float32 else x),
+        tree,
+    )
+
+
+def save_optimizer_state(dest: Path, optimizer: Any) -> Optional[str]:
+    """Atomically write optimizer.safetensors and return its SHA-256 (or None if uninitialized)."""
+    dest.mkdir(parents=True, exist_ok=True)
+    items = tree_flatten(optimizer.state)
+    tensors = {k: v for k, v in items if isinstance(v, mx.array)}
+    if not tensors or set(tensors) <= {"step", "learning_rate"}:
+        return None
+    opt_path = dest / "optimizer.safetensors"
+    opt_tmp = dest / "optimizer.tmp.safetensors"
+    mx.save_safetensors(str(opt_tmp), tensors)
+    fsync_file(opt_tmp)
+    os.replace(opt_tmp, opt_path)
+    return sha256_file(opt_path)
+
+
+def load_optimizer_state(
+    resume_dir: Path,
+    optimizer: Any,
+    model: ink.Model,
+    *,
+    expected_sha256: Optional[str] = None,
+) -> bool:
+    opt_path = resume_dir / "optimizer.safetensors"
+    if not opt_path.is_file():
+        if expected_sha256:
+            raise FileNotFoundError(f"missing optimizer state expected by adapter_config.json: {opt_path}")
+        return False
+    if expected_sha256:
+        actual_sha = sha256_file(opt_path)
+        if actual_sha != expected_sha256:
+            raise ValueError(
+                f"{opt_path}: optimizer SHA-256 mismatch (expected {expected_sha256}, got {actual_sha})"
+            )
+    loaded = mx.load(str(opt_path))
+    if not isinstance(loaded, dict) or not loaded:
+        raise ValueError(f"{opt_path}: expected non-empty optimizer tensor dict")
+    optimizer.init(model.trainable_parameters())
+    expected_keys = {k for k, v in tree_flatten(optimizer.state) if isinstance(v, mx.array)}
+    actual_keys = set(loaded.keys())
+    if expected_keys != actual_keys:
+        missing = sorted(expected_keys - actual_keys)
+        extra = sorted(actual_keys - expected_keys)
+        raise ValueError(
+            f"{opt_path}: optimizer state key mismatch "
+            f"(missing={missing[:5]} ({len(missing)}), extra={extra[:5]} ({len(extra)}))"
+        )
+    optimizer.state = tree_unflatten(list(loaded.items()))
+    mx.eval(optimizer.state)
+    return True
 
 
 def save_adapter(
@@ -315,8 +572,10 @@ def save_adapter(
     model: ink.Model,
     cfg: LoraConfig,
     extra_meta: Optional[dict[str, Any]] = None,
+    *,
+    optimizer: Any = None,
 ) -> dict[str, Any]:
-    """Atomically write trainable adapter weights and SHA-256 verified adapter_config.json."""
+    """Atomically write optional optimizer state, adapter weights, and SHA-256 verified adapter_config.json."""
     dest = Path(out_dir)
     dest.mkdir(parents=True, exist_ok=True)
     items = tree_flatten(model.trainable_parameters())
@@ -325,18 +584,24 @@ def save_adapter(
     tensors = {k: v for k, v in items}
     param_count = int(sum(v.size for v in tensors.values()))
 
+    merged_extra: dict[str, Any] = dict(extra_meta or {})
+    if optimizer is not None:
+        opt_sha = save_optimizer_state(dest, optimizer)
+        if opt_sha is not None:
+            merged_extra["optimizer_sha256"] = opt_sha
+
     weights_path = dest / "adapters.safetensors"
     weights_tmp = dest / "adapters.tmp.safetensors"
     mx.save_safetensors(str(weights_tmp), tensors)
-    _fsync_file(weights_tmp)
+    fsync_file(weights_tmp)
     os.replace(weights_tmp, weights_path)
 
-    sha = _sha256_file(weights_path)
+    sha = sha256_file(weights_path)
     meta: dict[str, Any] = {
         "lora_config": asdict(cfg),
         "adapters_sha256": sha,
         "param_count": param_count,
-        "extra": extra_meta or {},
+        "extra": merged_extra,
     }
     cfg_path = dest / "adapter_config.json"
     cfg_tmp = dest / "adapter_config.json.tmp"
@@ -423,7 +688,7 @@ def load_adapter_into_model(model: ink.Model, adapter_dir: str | Path) -> dict[s
     """Apply the adapter's LoraConfig (if not yet applied) and load its SHA-256 verified weights."""
     meta, weights_path = _read_adapter_meta(Path(adapter_dir))
     cfg = lora_config_from_meta(meta, adapter_dir)
-    has_lora = any(isinstance(m, (LoRALinear, LoRASwitchLinear)) for _, m in model.named_modules())
+    has_lora = any(isinstance(m, (LoRALinear, LoRASwitchLinear, _LoRARouter)) for _, m in model.named_modules())
     if not has_lora:
         apply_lora(model, cfg)
     weights = mx.load(str(weights_path))

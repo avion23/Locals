@@ -21,30 +21,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-
-def _parse_layers(spec: str, num_layers: int) -> List[int]:
-    out: List[int] = []
-    seen: set[int] = set()
-    for part in spec.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "-" in part:
-            lo_s, hi_s = part.split("-", 1)
-            lo, hi = int(lo_s.strip()), int(hi_s.strip())
-            if lo > hi:
-                raise ValueError(f"Invalid layer range {part!r}")
-            rng = range(lo, hi + 1)
-        else:
-            rng = [int(part)]
-        for i in rng:
-            if not (0 <= i < num_layers):
-                raise ValueError(f"Layer index {i} out of range [0, {num_layers})")
-            if i not in seen:
-                seen.add(i)
-                out.append(i)
-    return sorted(out)
-
+from .lora import parse_layer_spec
 
 _MGS_DROP_NORM = 1e-6
 
@@ -86,7 +63,7 @@ def _mgs_orthonormalize(rows: Sequence[np.ndarray]) -> np.ndarray:
 
 
 class _CaptureMoe(nn.Module):
-    """Wraps SparseMoeBlock to record last-token post-MoE output and routed expert IDs."""
+    """Wraps SparseMoeBlock to record per-row last-token post-MoE output and routed expert IDs."""
 
     def __init__(self, inner: nn.Module, records: List[Tuple[mx.array, mx.array]]):
         super().__init__()
@@ -100,18 +77,26 @@ class _CaptureMoe(nn.Module):
         inds, weights = inner.gate(x)
         y = (inner.experts(x, inds).astype(mx.float32) * weights[..., None]).sum(axis=-2)
         y = without(y, getattr(inner, "ablate", None))
-        # Record lazy arrays; caller evaluates after each prompt forward pass.
-        self._records.append((inds, y[:, -1, :]))
+        # Record lazy arrays; caller extracts exact per-row last-token slice and masked route counts.
+        self._records.append((inds, y))
         return y.astype(x.dtype)
 
 
-def _encode_prompt(tokenizer, text: str, max_seq_len: int) -> mx.array:
-    ids = tokenizer.encode(text, add_special_tokens=False)
+def _encode_prompt_ids(tokenizer, text: str, max_seq_len: int) -> List[int]:
+    if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+        rendered = tokenizer.apply_chat_template(
+            [{"role": "user", "content": text}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        ids = list(tokenizer.encode(rendered, add_special_tokens=False))
+    else:
+        ids = list(tokenizer.encode(text, add_special_tokens=False))
     if not ids:
         raise ValueError(f"Tokenizer produced empty ids for prompt: {text[:80]!r}")
     if len(ids) > max_seq_len:
         ids = ids[:max_seq_len]
-    return mx.array([ids], dtype=mx.int32)
+    return ids
 
 
 def _collect_stats(
@@ -123,44 +108,59 @@ def _collect_stats(
     hidden_size: int,
     n_experts: int,
     max_seq_len: int,
+    batch_size: int = 4,
 ) -> Tuple[Dict[int, np.ndarray], Dict[int, np.ndarray], Dict[int, np.ndarray]]:
-    """Run prompts through ``model`` and collect per-layer last-token vectors & routing counts."""
+    """Run prompts through ``model`` and collect last-pass last-token vectors & per-prompt normalized routing freqs."""
     layers = model.model.language_model.layers
     originals: Dict[int, nn.Module] = {i: layers[i].mlp for i in layer_ids}
     buffers: Dict[int, List[Tuple[mx.array, mx.array]]] = {i: [] for i in layer_ids}
 
     per_prompt_vecs: Dict[int, List[np.ndarray]] = {i: [] for i in layer_ids}
-    counts: Dict[int, np.ndarray] = {i: np.zeros((n_experts,), dtype=np.float64) for i in layer_ids}
-    token_visits: Dict[int, float] = {i: 0.0 for i in layer_ids}
+    freq_sum: Dict[int, np.ndarray] = {i: np.zeros((n_experts,), dtype=np.float64) for i in layer_ids}
+    counts_total: Dict[int, np.ndarray] = {i: np.zeros((n_experts,), dtype=np.float64) for i in layer_ids}
+    prompt_count: Dict[int, int] = {i: 0 for i in layer_ids}
+    bs = max(1, int(batch_size))
 
     try:
         for i in layer_ids:
             layers[i].mlp = _CaptureMoe(originals[i], buffers[i])
 
-        for prompt in prompts:
+        encoded = [_encode_prompt_ids(tokenizer, p, max_seq_len) for p in prompts]
+        for start in range(0, len(encoded), bs):
+            chunk = encoded[start : start + bs]
+            lengths = [len(seq) for seq in chunk]
+            max_len = max(lengths)
+            batch_np = np.zeros((len(chunk), max_len), dtype=np.int32)
+            for row_idx, seq in enumerate(chunk):
+                batch_np[row_idx, : len(seq)] = seq
+
             for i in layer_ids:
                 buffers[i].clear()
-            inp = _encode_prompt(tokenizer, prompt, max_seq_len)
-            _ = model(inp)
+            _ = model(mx.array(batch_np, dtype=mx.int32))
             eval_list = []
             for i in layer_ids:
-                for inds, y_last in buffers[i]:
-                    eval_list.append(inds)
-                    eval_list.append(y_last)
+                if not buffers[i]:
+                    continue
+                # Capture the LAST loop pass only so distinct loop-pass spaces are never averaged together.
+                inds, y_all = buffers[i][-1]
+                eval_list.append(inds)
+                eval_list.append(y_all)
             mx.eval(eval_list)
 
             for i in layer_ids:
-                visits = buffers[i]
-                if not visits:
+                if not buffers[i]:
                     continue
-                vec_acc = np.zeros((hidden_size,), dtype=np.float64)
-                for inds, y_last in visits:
-                    y_np = np.asarray(y_last.astype(mx.float32), dtype=np.float64).reshape(hidden_size)
-                    vec_acc += y_np
-                    inds_np = np.asarray(inds, dtype=np.int64).reshape(-1)
-                    counts[i] += np.bincount(inds_np, minlength=n_experts)[:n_experts]
-                    token_visits[i] += float(inds_np.size)
-                per_prompt_vecs[i].append(vec_acc / float(len(visits)))
+                inds, y_all = buffers[i][-1]
+                y_np = np.asarray(y_all.astype(mx.float32), dtype=np.float64)
+                inds_np = np.asarray(inds, dtype=np.int64)
+                for row_idx, seq_len in enumerate(lengths):
+                    per_prompt_vecs[i].append(y_np[row_idx, seq_len - 1, :].copy())
+                    row_inds = inds_np[row_idx, :seq_len, :].reshape(-1)
+                    bc = np.bincount(row_inds, minlength=n_experts)[:n_experts].astype(np.float64)
+                    counts_total[i] += bc
+                    # Divide by prompt token length L (not top_k * L) and weight every prompt equally.
+                    freq_sum[i] += bc / float(max(seq_len, 1))
+                    prompt_count[i] += 1
     finally:
         for i, orig in originals.items():
             layers[i].mlp = orig
@@ -171,10 +171,10 @@ def _collect_stats(
             raise ValueError(f"Layer {i} produced no captured activations across {len(prompts)} prompt(s)")
         vecs[i] = np.stack(per_prompt_vecs[i], axis=0)
     freqs = {
-        i: counts[i] / max(token_visits[i], 1.0)
+        i: freq_sum[i] / float(max(prompt_count[i], 1))
         for i in layer_ids
     }
-    return vecs, freqs, counts
+    return vecs, freqs, counts_total
 
 
 def _save_safetensors(tensors: Dict[str, np.ndarray], metadata: Dict[str, str], out_path: Path) -> None:
@@ -215,14 +215,14 @@ def extract_overlay(args: argparse.Namespace) -> Path:
     num_layers = len(text.layers)
     hidden_size = text.args.hidden_size
     n_experts = text.args.n_routed_experts
-    layer_ids = _parse_layers(args.layers, num_layers)
+    layer_ids = parse_layer_spec(args.layers, num_layers)
 
     if args.rank < 1:
         raise ValueError(f"--rank must be >= 1 (got {args.rank})")
     if args.max_bias_delta < 0.0:
         raise ValueError(f"--max-bias-delta must be >= 0 (got {args.max_bias_delta})")
     if args.police_k < 0:
-        raise ValueError(f"--police-k must be >= 0 (got {args.police_k})")
+        raise ValueError(f"--top-police/--police-k must be >= 0 (got {args.police_k})")
 
     t_vecs, t_freqs, _ = _collect_stats(
         model,
@@ -232,6 +232,7 @@ def extract_overlay(args: argparse.Namespace) -> Path:
         hidden_size=hidden_size,
         n_experts=n_experts,
         max_seq_len=args.max_seq_len,
+        batch_size=args.batch_size,
     )
     b_vecs, b_freqs, _ = _collect_stats(
         model,
@@ -241,18 +242,19 @@ def extract_overlay(args: argparse.Namespace) -> Path:
         hidden_size=hidden_size,
         n_experts=n_experts,
         max_seq_len=args.max_seq_len,
+        batch_size=args.batch_size,
     )
 
     tensors: Dict[str, np.ndarray] = {}
     cap_slots = min(n_experts, max(args.police_k, 64))
     for i in layer_ids:
-        mean_t = t_vecs[i].mean(axis=0)
-        mean_b = b_vecs[i].mean(axis=0)
-        delta_mu = mean_t - mean_b
+        diffs = t_vecs[i] - b_vecs[i]
+        delta_mu = diffs.mean(axis=0)
 
         candidates: List[np.ndarray] = [delta_mu]
-        if args.rank > 1 and t_vecs[i].shape[0] > 1:
-            centered = t_vecs[i] - mean_t[None, :]
+        if args.rank > 1 and diffs.shape[0] > 1:
+            # Paired residual SVD: cancels matched domain variance so directions 2..r isolate style/hesitation.
+            centered = diffs - delta_mu[None, :]
             mu_norm = float(np.linalg.norm(delta_mu))
             if mu_norm >= 1e-8:
                 u0 = delta_mu / mu_norm
@@ -307,10 +309,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--layers", default="6-23", help="Layer range/list, e.g. 6-23 (default: 6-23).")
     p.add_argument("--bias-scale", type=float, default=0.25, help="Scale for -delta_freq gate bias delta.")
     p.add_argument("--max-bias-delta", type=float, default=0.4, help="Magnitude cap for negative gate bias delta.")
-    p.add_argument("--police-k", type=int, default=16, help="Target police slot count (stored >= min(E, max(k, 64))).")
+    p.add_argument("--top-police", "--police-k", dest="police_k", type=int, default=64, help="Stored ranked police slot count (runtime suppression uses LOCALS_INKLING_OVERLAY_POLICE_K).")
     p.add_argument("--strength", type=float, default=1.0, help="Default L{i}.s_mlp projection strength.")
     p.add_argument("--attn-strength", type=float, default=0.0, help="Optional L{i}.s_attn projection strength.")
     p.add_argument("--max-seq-len", type=int, default=512, help="Max prompt tokens per forward pass.")
+    p.add_argument("--batch-size", type=int, default=4, help="Prompt batch size for extraction (default: 4).")
     return p
 
 

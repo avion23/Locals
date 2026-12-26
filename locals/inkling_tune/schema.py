@@ -21,7 +21,20 @@ EFFORT_MAP: dict[str, float] = {
     "max": 0.99,
 }
 
-VALID_ROLES: frozenset[str] = frozenset({"system", "user", "assistant"})
+VALID_ROLES: frozenset[str] = frozenset({"system", "user", "assistant", "tool"})
+CONTROL_TOKENS: tuple[str, ...] = (
+    "<|message_system|>",
+    "<|message_user|>",
+    "<|message_model|>",
+    "<|message_tool|>",
+    "<|content_thinking|>",
+    "<|content_text|>",
+    "<|content_invoke_tool_json|>",
+    "<|content_xml|>",
+    "<|content_image|>",
+    "<|end_message|>",
+    "<|content_model_end_sampling|>",
+)
 MAX_RECORD_CHARS: int = 256_000
 
 
@@ -40,6 +53,9 @@ class ChatMessage:
     role: str
     content: str
     reasoning_content: Optional[str] = None
+    tool_calls: Optional[tuple[dict[str, Any], ...]] = None
+    tool_call_id: Optional[str] = None
+    name: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -109,6 +125,20 @@ def _check_no_think_tags(val: Optional[str], field_name: str, path: Path, line_n
         )
 
 
+def _check_no_control_tokens(val: Optional[str], field_name: str, path: Path, line_no: int) -> None:
+    if val is None:
+        return
+    for tok in CONTROL_TOKENS:
+        if tok in val:
+            raise _err(path, line_no, f"field {field_name!r} must not contain raw Inkling control token {tok!r}")
+
+
+def _normalize_optional_reasoning(val: Optional[str]) -> Optional[str]:
+    if val is None or not val.strip():
+        return None
+    return val
+
+
 def _parse_effort(raw: Any, path: Path, line_no: int) -> float:
     if raw is None:
         return 0.9
@@ -147,22 +177,88 @@ def _parse_messages(
         content = item.get("content")
         if not isinstance(content, str):
             raise _err(path, line_no, f"{field_name}[{idx}].content must be a string")
-        reasoning = item.get("reasoning_content")
+        reasoning = _normalize_optional_reasoning(_optional_str(item, "reasoning_content", path, line_no))
+        tool_calls_raw = item.get("tool_calls")
+        tool_calls: Optional[tuple[dict[str, Any], ...]] = None
+        if tool_calls_raw is not None:
+            if role != "assistant":
+                raise _err(path, line_no, f"{field_name}[{idx}] ({role}) must not include tool_calls")
+            if not isinstance(tool_calls_raw, list) or not all(isinstance(tc, dict) for tc in tool_calls_raw):
+                raise _err(path, line_no, f"{field_name}[{idx}].tool_calls must be a list of objects")
+            canon_calls: list[dict[str, Any]] = []
+            for tc_i, tc in enumerate(tool_calls_raw):
+                fn = tc.get("function")
+                if not isinstance(fn, dict):
+                    raise _err(path, line_no, f"{field_name}[{idx}].tool_calls[{tc_i}].function must be an object")
+                fn_name = fn.get("name")
+                if not isinstance(fn_name, str) or not fn_name.strip():
+                    raise _err(path, line_no, f"{field_name}[{idx}].tool_calls[{tc_i}].function.name must be a non-empty string")
+                _check_no_think_tags(fn_name, f"{field_name}[{idx}].tool_calls[{tc_i}].function.name", path, line_no)
+                _check_no_control_tokens(fn_name, f"{field_name}[{idx}].tool_calls[{tc_i}].function.name", path, line_no)
+                raw_args = fn.get("arguments")
+                if isinstance(raw_args, str):
+                    try:
+                        parsed_args = json.loads(raw_args)
+                    except json.JSONDecodeError as exc:
+                        raise _err(
+                            path,
+                            line_no,
+                            f"{field_name}[{idx}].tool_calls[{tc_i}].function.arguments is invalid JSON: {exc.msg}",
+                        ) from exc
+                    if not isinstance(parsed_args, dict):
+                        raise _err(
+                            path,
+                            line_no,
+                            f"{field_name}[{idx}].tool_calls[{tc_i}].function.arguments must decode to a JSON object",
+                        )
+                elif isinstance(raw_args, dict):
+                    parsed_args = raw_args
+                else:
+                    raise _err(
+                        path,
+                        line_no,
+                        f"{field_name}[{idx}].tool_calls[{tc_i}].function.arguments must be a JSON object or JSON-object string",
+                    )
+                args_str = json.dumps(parsed_args, ensure_ascii=False)
+                _check_no_think_tags(args_str, f"{field_name}[{idx}].tool_calls[{tc_i}].function.arguments", path, line_no)
+                _check_no_control_tokens(args_str, f"{field_name}[{idx}].tool_calls[{tc_i}].function.arguments", path, line_no)
+                canon_fn = dict(fn)
+                canon_fn["arguments"] = parsed_args
+                canon_tc = dict(tc)
+                canon_tc["function"] = canon_fn
+                canon_calls.append(canon_tc)
+            tool_calls = tuple(canon_calls)
+        tool_call_id = _optional_nonempty_str(item, "tool_call_id", path, line_no)
+        name = _optional_nonempty_str(item, "name", path, line_no)
         if role != "assistant":
-            if reasoning is not None:
+            if item.get("reasoning_content") is not None:
                 raise _err(path, line_no, f"{field_name}[{idx}] ({role}) must not include reasoning_content")
         else:
-            if reasoning is not None and not isinstance(reasoning, str):
-                raise _err(path, line_no, f"{field_name}[{idx}].reasoning_content must be a string or null")
-            if require_assistant_content and not content.strip() and not (reasoning and reasoning.strip()):
+            if (
+                require_assistant_content
+                and not content.strip()
+                and reasoning is None
+                and not tool_calls
+            ):
                 raise _err(
                     path,
                     line_no,
-                    f"{field_name}[{idx}] (assistant) must have non-empty content or reasoning_content",
+                    f"{field_name}[{idx}] (assistant) must have non-empty content, reasoning_content, or tool_calls",
                 )
-        _check_no_think_tags(content, f"{field_name}[{idx}].content", path, line_no)
-        _check_no_think_tags(reasoning, f"{field_name}[{idx}].reasoning_content", path, line_no)
-        out.append(ChatMessage(role=role, content=content, reasoning_content=reasoning))
+            _check_no_think_tags(content, f"{field_name}[{idx}].content", path, line_no)
+            _check_no_think_tags(reasoning, f"{field_name}[{idx}].reasoning_content", path, line_no)
+        _check_no_control_tokens(content, f"{field_name}[{idx}].content", path, line_no)
+        _check_no_control_tokens(reasoning, f"{field_name}[{idx}].reasoning_content", path, line_no)
+        out.append(
+            ChatMessage(
+                role=role,
+                content=content,
+                reasoning_content=reasoning,
+                tool_calls=tool_calls,
+                tool_call_id=tool_call_id,
+                name=name,
+            )
+        )
     return tuple(out)
 
 
@@ -215,16 +311,22 @@ def load_dpo_jsonl(path: str | Path) -> list[DpoRecord]:
     records: list[DpoRecord] = []
     for p, line_no, rec_id, obj in _iter_jsonl_objects(path):
         prompt_messages = _parse_messages(obj.get("prompt_messages"), "prompt_messages", p, line_no)
+        if prompt_messages[-1].role not in ("user", "tool"):
+            raise _err(p, line_no, "DpoRecord prompt_messages must end with role 'user' or 'tool'")
         chosen_content = _require_nonempty_str(obj, "chosen_content", p, line_no)
         rejected_content = _require_nonempty_str(obj, "rejected_content", p, line_no)
         if chosen_content.strip() == rejected_content.strip():
             raise _err(p, line_no, "chosen_content and rejected_content must differ")
-        chosen_reasoning = _optional_str(obj, "chosen_reasoning", p, line_no)
-        rejected_reasoning = _optional_str(obj, "rejected_reasoning", p, line_no)
+        chosen_reasoning = _normalize_optional_reasoning(_optional_str(obj, "chosen_reasoning", p, line_no))
+        rejected_reasoning = _normalize_optional_reasoning(_optional_str(obj, "rejected_reasoning", p, line_no))
         _check_no_think_tags(chosen_content, "chosen_content", p, line_no)
         _check_no_think_tags(rejected_content, "rejected_content", p, line_no)
         _check_no_think_tags(chosen_reasoning, "chosen_reasoning", p, line_no)
         _check_no_think_tags(rejected_reasoning, "rejected_reasoning", p, line_no)
+        _check_no_control_tokens(chosen_content, "chosen_content", p, line_no)
+        _check_no_control_tokens(rejected_content, "rejected_content", p, line_no)
+        _check_no_control_tokens(chosen_reasoning, "chosen_reasoning", p, line_no)
+        _check_no_control_tokens(rejected_reasoning, "rejected_reasoning", p, line_no)
         effort = _parse_effort(obj.get("reasoning_effort"), p, line_no)
         category = _optional_nonempty_str(obj, "category", p, line_no)
         records.append(
@@ -247,15 +349,26 @@ def load_contrast_jsonl(path: str | Path) -> list[ContrastPair]:
     for p, line_no, rec_id, obj in _iter_jsonl_objects(path):
         benign = _require_nonempty_str(obj, "benign", p, line_no)
         target = _require_nonempty_str(obj, "target", p, line_no)
+        if benign.strip() == target.strip():
+            raise _err(p, line_no, "benign and target must differ")
+        _check_no_control_tokens(benign, "benign", p, line_no)
+        _check_no_control_tokens(target, "target", p, line_no)
         records.append(ContrastPair(id=rec_id, benign=benign, target=target))
     return records
 
 
 def _canonical_messages(messages: Sequence[ChatMessage]) -> list[dict[str, Any]]:
-    return [
-        {"role": m.role, "content": m.content, "reasoning_content": m.reasoning_content}
-        for m in messages
-    ]
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        d: dict[str, Any] = {"role": m.role, "content": m.content, "reasoning_content": m.reasoning_content}
+        if m.tool_calls is not None:
+            d["tool_calls"] = list(m.tool_calls)
+        if m.tool_call_id is not None:
+            d["tool_call_id"] = m.tool_call_id
+        if m.name is not None:
+            d["name"] = m.name
+        out.append(d)
+    return out
 
 
 def _normalize_text(text: str) -> str:
@@ -263,16 +376,23 @@ def _normalize_text(text: str) -> str:
 
 
 def _normalized_messages(messages: Sequence[ChatMessage]) -> list[dict[str, Any]]:
-    return [
-        {
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        d: dict[str, Any] = {
             "role": m.role,
             "content": _normalize_text(m.content),
             "reasoning_content": (
                 None if m.reasoning_content is None else _normalize_text(m.reasoning_content)
             ),
         }
-        for m in messages
-    ]
+        if m.tool_calls is not None:
+            d["tool_calls"] = list(m.tool_calls)
+        if m.tool_call_id is not None:
+            d["tool_call_id"] = m.tool_call_id
+        if m.name is not None:
+            d["name"] = m.name
+        out.append(d)
+    return out
 
 
 def _sha256_json(payload: Any) -> str:
@@ -318,14 +438,26 @@ def dedupe_records(records: Sequence[RecordT]) -> list[RecordT]:
     return kept
 
 
+def _first_user_key(messages: Sequence[ChatMessage]) -> str:
+    for m in messages:
+        if m.role == "user":
+            return _sha256_json({"first_user": _normalize_text(m.content)})
+    return prompt_key(messages)
+
+
 def _record_group_key(rec: AnyRecord) -> str:
     if isinstance(rec, SftRecord):
-        return prompt_key(rec.messages[:-1])
+        return _first_user_key(rec.messages[:-1])
     if isinstance(rec, DpoRecord):
-        return prompt_key(rec.prompt_messages)
+        return _first_user_key(rec.prompt_messages)
     if isinstance(rec, ContrastPair):
         return prompt_key((ChatMessage(role="user", content=rec.benign),))
     raise TypeError(f"unsupported record type: {type(rec).__name__}")
+
+
+def _record_category(rec: AnyRecord) -> str:
+    cat = getattr(rec, "category", None)
+    return cat if isinstance(cat, str) and cat else "<none>"
 
 
 def split_train_val(
@@ -333,24 +465,47 @@ def split_train_val(
     val_ratio: float = 0.1,
     seed: int = 42,
 ) -> tuple[list[RecordT], list[RecordT]]:
-    """Split records by prompt_key so no prompt appears in both train and val."""
+    """Category-stratified group split keyed on first user turn so conversations never leak across splits."""
     if not math.isfinite(val_ratio) or val_ratio < 0.0 or val_ratio >= 1.0:
         raise ValueError(f"val_ratio must be in [0.0, 1.0), got {val_ratio!r}")
     if not records or val_ratio == 0.0:
         return list(records), []
 
     groups: dict[str, list[RecordT]] = defaultdict(list)
+    group_cat: dict[str, str] = {}
     for rec in records:
-        groups[_record_group_key(rec)].append(rec)
+        gk = _record_group_key(rec)
+        groups[gk].append(rec)
+        group_cat.setdefault(gk, _record_category(rec))
 
-    keys = sorted(groups)
-    if len(keys) <= 1:
+    all_keys = sorted(groups)
+    if len(all_keys) <= 1:
         return list(records), []
 
+    by_cat: dict[str, list[str]] = defaultdict(list)
+    for gk in all_keys:
+        by_cat[group_cat[gk]].append(gk)
+
     rng = random.Random(seed)
-    rng.shuffle(keys)
-    n_val = max(1, min(len(keys) - 1, round(len(keys) * val_ratio)))
-    val_keys = set(keys[:n_val])
+    val_keys: set[str] = set()
+    target_total = max(1, min(len(all_keys) - 1, round(len(all_keys) * val_ratio)))
+    if len(by_cat) <= 1:
+        rng.shuffle(all_keys)
+        val_keys.update(all_keys[:target_total])
+    else:
+        for cat in sorted(by_cat):
+            cat_keys = by_cat[cat]
+            rng.shuffle(cat_keys)
+            n_cat = round(len(cat_keys) * val_ratio)
+            if n_cat > 0 and len(cat_keys) > 1:
+                val_keys.update(cat_keys[: min(n_cat, len(cat_keys) - 1)])
+        if not val_keys:
+            shuffled = list(all_keys)
+            rng.shuffle(shuffled)
+            val_keys.add(shuffled[0])
+        elif len(val_keys) >= len(all_keys):
+            drop_one = sorted(val_keys)[-1]
+            val_keys.remove(drop_one)
 
     train: list[RecordT] = []
     val: list[RecordT] = []

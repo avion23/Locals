@@ -702,8 +702,10 @@ def test_forward_checkpointed_mixed_bf16_quantized_nonzero_looped_grads():
         assert float(mx.max(mx.abs(gc)).item()) > 0.0, f"zero grad on {k}"
         nonzero_lora_and_router += 1
 
-    # 4 layers * 6 attn projs (48 A/B) + 2 core layers * 4 gates * 3 projs (48 A/B) + 4 router weights = 100
-    assert nonzero_lora_and_router == 100
+    # 4 layers * 6 attn projs (48 A/B) + 2 core layers * 4 gates * 3 projs (48 A/B) + 4 LoRA routers (8 A/B) = 104
+    assert nonzero_lora_and_router == 104
+    # Router base weight and e_score_correction_bias must stay frozen (never decay under AdamW).
+    assert not any(k.endswith(("e_score_correction_bias", "mlp.gate.weight")) for k in flat_ckpt)
 
 
 # ---------------------------------------------------------------------------
@@ -765,8 +767,11 @@ def test_sft_positive_control(tmp_path: Path):
     assert res["steps"] == 12
     assert res["skipped_steps"] == 0
     rows = _read_metrics_jsonl(out_dir)
-    losses = [float(r["train_nll"]) for r in rows]
+    losses = [float(r["train_nll"]) for r in rows if "train_nll" in r]
     assert len(losses) == 12
+    assert any(r.get("event") == "init_eval" and math.isfinite(float(r["val_nll"])) for r in rows)
+    final_meta = json.loads((out_dir / "final" / "adapter_config.json").read_text(encoding="utf-8"))
+    assert math.isfinite(float(final_meta["extra"]["init_val_nll"]))
     assert all(math.isfinite(x) for x in losses)
     assert losses[-1] < 0.5 * losses[0], f"loss did not drop >50%: {losses[0]:.4f} -> {losses[-1]:.4f}"
 
@@ -1337,10 +1342,13 @@ def test_dataset_truncation_header_only_dpo_identical_and_zero_width_offsets():
     stok = _SpecialTok()
     rec = SftRecord(id="hdr", messages=(ChatMessage("user", "hi"), ChatMessage("assistant", "answer")), reasoning_effort=0.1)
     # Truncating to 5 leaves: <|message_user|> h i <|message_model|> <|content_text|> (only frame tokens masked).
-    kept, dropped = ds_mod.render_sft_batch(stok, [rec], max_seq_len=5)
+    kept, dropped = ds_mod.render_sft_batch(stok, [rec], max_seq_len=5, drop_overlong=False)
     assert kept == [] and dropped == 1
+    # With drop_overlong=True (default), over-length rows are dropped before supervision.
+    with pytest.raises(ValueError, match="sequence exceeds max_seq_len"):
+        render_sft_tokens(stok, rec, max_seq_len=5)
 
-    # DPO identical post-truncation raises ValueError.
+    # DPO identical post-truncation raises ValueError when drop_overlong=False.
     dpo_rec = DpoRecord(
         id="dup_trunc",
         prompt_messages=(ChatMessage("user", "q"),),
@@ -1349,7 +1357,7 @@ def test_dataset_truncation_header_only_dpo_identical_and_zero_width_offsets():
         reasoning_effort=0.1,
     )
     with pytest.raises(ValueError, match="identical sequences"):
-        render_dpo_tokens(stok, dpo_rec, max_seq_len=10)
+        render_dpo_tokens(stok, dpo_rec, max_seq_len=10, drop_overlong=False)
 
     # Zero-width offset token is skipped cleanly.
     class _OffsetTok:
@@ -1613,3 +1621,434 @@ def test_dpo_total_steps_final_eval_and_ref_cache_fail_closed(tmp_path: Path):
     rows = _read_metrics_jsonl(out_dir)
     assert rows[-1]["lr"] == pytest.approx(1e-4, rel=1e-5)
     assert "val_loss" in rows[-1]
+
+
+# ---------------------------------------------------------------------------
+# 8. First-principles audit regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_lora_router_freezes_bias_and_weight_under_weight_decay(tmp_path: Path):
+    sft = pytest.importorskip("locals.inkling_tune.sft")
+    model = _make_tiny_model(seed=111, dtype=mx.float32, quantized=False)
+    orig_biases = [mx.array(l.mlp.gate.e_score_correction_bias) for l in model.layers]
+    orig_weights = [mx.array(l.mlp.gate.weight) for l in model.layers]
+    mx.eval(orig_biases, orig_weights)
+
+    toks = mx.random.randint(0, TINY_TEXT["unpadded_vocab_size"], (1, 10), key=mx.random.key(112))
+    ref_out = model(toks)
+    mx.eval(ref_out)
+
+    cfg = LoraConfig(rank=4, alpha=8.0, layers="all", targets=("router",))
+    apply_lora(model, cfg)
+    # Step-0 LoRA router (lora_b=0) must be bit-identical to base Router.
+    step0_out = model(toks)
+    mx.eval(step0_out)
+    assert float(mx.max(mx.abs(step0_out - ref_out)).item()) < 1e-6
+
+    sft.train_sft(
+        model,
+        _TinyTokenizer(),
+        _synthetic_sft_examples(4),
+        [],
+        out_dir=tmp_path / "router_wd",
+        lora_cfg=cfg,
+        apply_adapters=False,
+        epochs=3,
+        max_steps=3,
+        grad_accum=2,
+        lr=1e-2,
+        weight_decay=0.5,
+        compile_step=False,
+        vocab_chunk=32,
+    )
+    for i, layer in enumerate(model.layers):
+        assert bool(mx.array_equal(layer.mlp.gate.e_score_correction_bias, orig_biases[i]).item())
+        assert bool(mx.array_equal(layer.mlp.gate.weight, orig_weights[i]).item())
+
+
+def test_attention_no_eval_inside_autograd_when_over_max_scores(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(ink, "MAX_SCORES", 32)
+    model = _make_tiny_model(seed=115, dtype=mx.float32, quantized=False)
+    cfg = LoraConfig(rank=4, alpha=8.0, layers="all", targets=("attn", "router"))
+    apply_lora(model, cfg)
+    _randomize_lora_b(model, seed=116)
+
+    toks = mx.random.randint(0, TINY_TEXT["unpadded_vocab_size"], (1, 16), key=mx.random.key(117))
+    mask = mx.array([[0] * 4 + [1] * 12], dtype=mx.float32)
+    orig_eval = mx.eval
+    eval_calls = [0]
+
+    def guarded_eval(*args: Any, **kwargs: Any):
+        eval_calls[0] += 1
+        return orig_eval(*args, **kwargs)
+
+    monkeypatch.setattr(mx, "eval", guarded_eval)
+    vg = nn.value_and_grad(
+        model,
+        lambda m, x, mk: -chunked_sequence_logprobs(m, x, mk, checkpoint_every=1, chunk_tokens=8)[0],
+    )
+    loss, grads = vg(model, toks, mask)
+    assert eval_calls[0] == 0, f"mx.eval was called {eval_calls[0]} time(s) inside autograd!"
+    monkeypatch.setattr(mx, "eval", orig_eval)
+    mx.eval(loss, grads)
+    assert math.isfinite(float(loss.item()))
+
+
+def test_chained_fuse_preserves_prior_layers(tmp_path: Path):
+    fuse_mod = pytest.importorskip("locals.inkling_tune.fuse")
+    base_model = _make_tiny_model(seed=121, dtype=mx.bfloat16, quantized=True)
+    base_dir = _save_tiny_model(base_model, tmp_path / "base", quantized=True)
+
+    # Round 1: tune all layers (specifically check layer 0 survives round 2).
+    m1 = _load_tiny_model(base_dir)
+    cfg1 = LoraConfig(rank=4, alpha=8.0, layers="all", targets=("attn", "router"))
+    apply_lora(m1, cfg1)
+    _randomize_lora_b(m1, seed=122, scale=0.04)
+    ad1 = tmp_path / "ad1"
+    save_adapter(ad1, m1, cfg1)
+    fused1 = tmp_path / "fused1"
+    fuse_mod.fuse_adapter(base_dir, ad1, fused1, verify_samples=0, link=True)
+
+    f1_loaded = _load_tiny_model(fused1)
+    l0_after_r1 = mx.array(f1_loaded.layers[0].mlp.gate.weight)
+    mx.eval(l0_after_r1)
+
+    # Round 2: tune ONLY layers 1-2 on top of fused1.
+    m2 = _load_tiny_model(fused1)
+    cfg2 = LoraConfig(rank=4, alpha=8.0, layers="1-2", targets=("attn", "router"))
+    apply_lora(m2, cfg2)
+    _randomize_lora_b(m2, seed=123, scale=0.04)
+    ad2 = tmp_path / "ad2"
+    save_adapter(ad2, m2, cfg2)
+    fused2 = tmp_path / "fused2"
+    fuse_mod.fuse_adapter(fused1, ad2, fused2, verify_samples=2, link=True, atol=0.10)
+
+    f2_loaded = _load_tiny_model(fused2)
+    l0_after_r2 = f2_loaded.layers[0].mlp.gate.weight
+    l1_after_r1 = f1_loaded.layers[1].mlp.gate.weight
+    l1_after_r2 = f2_loaded.layers[1].mlp.gate.weight
+    mx.eval(l0_after_r2, l1_after_r1, l1_after_r2)
+    assert bool(mx.array_equal(l0_after_r1, l0_after_r2).item()), "round 2 wiped layer 0 from round 1!"
+    assert not bool(mx.array_equal(l1_after_r1, l1_after_r2).item()), "round 2 did not update layer 1!"
+
+
+def test_atomic_resume_optimizer_sha_tamper_and_best_preservation(tmp_path: Path):
+    sft = pytest.importorskip("locals.inkling_tune.sft")
+    dpo = pytest.importorskip("locals.inkling_tune.dpo")
+    import mlx.optimizers as optim
+
+    model = _make_tiny_model(seed=131, dtype=mx.float32, quantized=False)
+    cfg = LoraConfig(rank=4, alpha=8.0, layers="all", targets=("attn", "router"))
+    out_dir = tmp_path / "sft_res"
+    sft.train_sft(
+        model,
+        _TinyTokenizer(),
+        _synthetic_sft_examples(4),
+        _synthetic_sft_examples(2),
+        out_dir=out_dir,
+        lora_cfg=cfg,
+        epochs=2,
+        max_steps=2,
+        grad_accum=2,
+        lr=1e-3,
+        eval_every=1,
+        save_every=2,
+        compile_step=False,
+        vocab_chunk=32,
+    )
+    meta = json.loads((out_dir / "latest" / "adapter_config.json").read_text(encoding="utf-8"))
+    opt_sha = meta["extra"]["optimizer_sha256"]
+    assert isinstance(opt_sha, str) and len(opt_sha) == 64
+
+    # Tampering optimizer.safetensors must fail closed.
+    from locals.inkling_tune.lora import load_optimizer_state
+
+    opt = optim.AdamW(learning_rate=1e-3, bias_correction=True)
+    opt_path = out_dir / "latest" / "optimizer.safetensors"
+    orig_bytes = opt_path.read_bytes()
+    opt_path.write_bytes(orig_bytes[:-1] + bytes([orig_bytes[-1] ^ 0xFF]))
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        load_optimizer_state(out_dir / "latest", opt, model, expected_sha256=opt_sha)
+    opt_path.write_bytes(orig_bytes)
+    assert load_optimizer_state(out_dir / "latest", opt, model, expected_sha256=opt_sha) is True
+
+    # DPO resume smoke & optimizer_sha256 check.
+    dpo_model = _make_tiny_model(seed=132, dtype=mx.float32, quantized=False)
+    dpo_ex = _synthetic_dpo_examples(4)
+    k = dpo.compute_ref_cache_key(_make_config(), None, "res", 128, "t")
+    rw, rl, _, _, _ = dpo.compute_ref_cache(dpo_model, dpo_ex, tmp_path / "r.npz", cache_key=k, vocab_chunk=32)
+    dpo_out = tmp_path / "dpo_res"
+    dpo.train_dpo(
+        dpo_model,
+        _TinyTokenizer(),
+        dpo_ex,
+        [],
+        out_dir=dpo_out,
+        lora_cfg=cfg,
+        ref_chosen=rw,
+        ref_rejected=rl,
+        loss_type="dpo_norm",
+        beta=1.0,
+        epochs=2,
+        max_steps=2,
+        grad_accum=2,
+        lr=1e-3,
+        save_every=2,
+        compile_step=False,
+        vocab_chunk=32,
+    )
+    dmeta = json.loads((dpo_out / "final" / "adapter_config.json").read_text(encoding="utf-8"))
+    assert len(dmeta["extra"]["optimizer_sha256"]) == 64
+
+
+def test_schema_tool_role_think_in_user_control_tokens_and_stratified_split(tmp_path: Path, real_tokenizer):
+    # Tool role + OpenAI JSON-string tool_calls + <think> in user prompt accepted and rendered via real Jinja template.
+    p_ok = _write_jsonl(
+        tmp_path / "ok.jsonl",
+        [
+            json.dumps(
+                {
+                    "id": "t1",
+                    "category": "tools",
+                    "messages": [
+                        {"role": "user", "content": "Why do models emit <think> tags?"},
+                        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "search", "arguments": "{\"q\":\"tags\"}"}}]},
+                        {"role": "tool", "tool_call_id": "c1", "name": "search", "content": "ok"},
+                        {"role": "assistant", "content": "Because of chat templates.", "reasoning_content": "   "},
+                    ],
+                }
+            )
+        ],
+    )
+    recs = load_sft_jsonl(p_ok)
+    assert recs[0].messages[1].tool_calls[0]["function"]["arguments"] == {"q": "tags"}
+    assert recs[0].messages[2].role == "tool"
+    assert recs[0].messages[3].reasoning_content is None
+    ids, mask = render_sft_tokens(real_tokenizer, recs[0], max_seq_len=512)
+    assert len(ids) == len(mask) and sum(mask) > 0
+
+    # Bad JSON in tool_calls arguments rejected.
+    p_bad_tc = _write_jsonl(
+        tmp_path / "bad_tc.jsonl",
+        [
+            json.dumps(
+                {
+                    "id": "t2",
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "s", "arguments": "[1,2]"}}]},
+                    ],
+                }
+            )
+        ],
+    )
+    with pytest.raises(SchemaError, match="JSON object"):
+        load_sft_jsonl(p_bad_tc)
+
+    # Assistant-ending DPO prompt rejected.
+    p_bad_dpo = _write_jsonl(
+        tmp_path / "bad_dpo.jsonl",
+        [
+            json.dumps(
+                {
+                    "id": "d_asst",
+                    "prompt_messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}],
+                    "chosen_content": "c",
+                    "rejected_content": "r",
+                }
+            )
+        ],
+    )
+    with pytest.raises(SchemaError, match="end with role"):
+        load_dpo_jsonl(p_bad_dpo)
+
+    # Raw Inkling control tokens rejected (including tool/xml/image tokens).
+    for tok in ("<|end_message|>", "<|message_tool|>", "<|content_invoke_tool_json|>"):
+        p_ctrl = _write_jsonl(
+            tmp_path / "ctrl.jsonl",
+            [json.dumps({"id": "x1", "messages": [{"role": "user", "content": f"hi {tok}"}, {"role": "assistant", "content": "yo"}]})],
+        )
+        with pytest.raises(SchemaError, match="control token"):
+            load_sft_jsonl(p_ctrl)
+
+    # benign == target rejected in contrast.
+    p_con = _write_jsonl(
+        tmp_path / "con.jsonl",
+        [json.dumps({"id": "c1", "benign": "same text", "target": "  same text  "})],
+    )
+    with pytest.raises(SchemaError, match="must differ"):
+        load_contrast_jsonl(p_con)
+
+    # Multi-turn conversations sharing turn-1 user message never split across train/val,
+    # and categories are represented across train/val.
+    mt_recs = [
+        SftRecord(
+            id="mt_a",
+            category="code",
+            messages=(
+                ChatMessage("user", "shared first turn"),
+                ChatMessage("assistant", "reply 1"),
+            ),
+        ),
+        SftRecord(
+            id="mt_b",
+            category="code",
+            messages=(
+                ChatMessage("user", "shared first turn"),
+                ChatMessage("assistant", "reply 1"),
+                ChatMessage("user", "follow up"),
+                ChatMessage("assistant", "reply 2"),
+            ),
+        ),
+    ] + [
+        SftRecord(
+            id=f"{cat}_{i}",
+            category=cat,
+            messages=(ChatMessage("user", f"{cat} unique prompt {i}"), ChatMessage("assistant", "ans")),
+        )
+        for cat in ("code", "math")
+        for i in range(6)
+    ]
+    tr, va = split_train_val(mt_recs, val_ratio=0.33, seed=7)
+    tr_ids = {r.id for r in tr}
+    va_ids = {r.id for r in va}
+    assert ("mt_a" in tr_ids) == ("mt_b" in tr_ids), "multi-turn shared turn-1 leaked across train/val!"
+    assert {r.category for r in va} == {"code", "math"}
+
+
+def test_dpo_norm_length_symmetry():
+    dpo = pytest.importorskip("locals.inkling_tune.dpo")
+    short = dpo.compute_pair_loss_and_grads(-10.0, -10.0, 10, 10, ref_w=-10.0, ref_l=-10.0, loss_type="dpo_norm", beta=1.0, nll_weight=0.1)
+    long = dpo.compute_pair_loss_and_grads(-1000.0, -1000.0, 1000, 1000, ref_w=-1000.0, ref_l=-1000.0, loss_type="dpo_norm", beta=1.0, nll_weight=0.1)
+    assert short["loss"] == pytest.approx(long["loss"], rel=1e-6)
+    assert short["dw"] * 10 == pytest.approx(long["dw"] * 1000, rel=1e-6)
+
+
+def test_extract_overlay_batched_vs_single_and_paired_svd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    model = _make_tiny_model(seed=141, dtype=mx.float32, quantized=False)
+    tok = _TinyTokenizer()
+    contrast_path = _write_jsonl(
+        tmp_path / "contrast.jsonl",
+        [
+            json.dumps({"id": f"c{i}", "benign": f"Short #{i}.", "target": f"A noticeably longer prompt #{i}."})
+            for i in range(4)
+        ],
+    )
+    import mlx_lm
+
+    monkeypatch.setattr(mlx_lm, "load", lambda _path: (model, tok))
+    out_b1 = tmp_path / "ov_b1.safetensors"
+    out_b4 = tmp_path / "ov_b4.safetensors"
+    extract_overlay_mod.main(["--model", str(tmp_path), "--contrast", str(contrast_path), "--out", str(out_b1), "--layers", "all", "--batch-size", "1", "--max-seq-len", "64"])
+    extract_overlay_mod.main(["--model", str(tmp_path), "--contrast", str(contrast_path), "--out", str(out_b4), "--layers", "all", "--batch-size", "4", "--max-seq-len", "64"])
+    t1 = dict(mx.load(str(out_b1)))
+    t4 = dict(mx.load(str(out_b4)))
+    assert set(t1) == set(t4)
+    for k in t1:
+        if k.endswith(".B"):
+            d = float(mx.max(mx.abs(t1[k].astype(mx.float32) - t4[k].astype(mx.float32))).item())
+            assert d < 1e-4, f"{k} batched vs B=1 mismatch: {d}"
+        elif k.endswith(".gate_bias_delta"):
+            d = float(mx.max(mx.abs(t1[k].astype(mx.float32) - t4[k].astype(mx.float32))).item())
+            assert d < 1e-5, f"{k} batched vs B=1 mismatch: {d}"
+
+
+def test_compiled_bucketed_step_matches_eager_fp32():
+    from locals.inkling_tune.lora import pad_sequence_batch
+
+    model = _make_tiny_model(seed=151, dtype=mx.float32, quantized=False)
+    apply_lora(model, LoraConfig(rank=4, alpha=8.0, layers="all", targets=("attn", "message_gate", "router")))
+    _randomize_lora_b(model, seed=152)
+
+    ex = [([10 + (i % 50) for i in range(17)], [0] * 6 + [1] * 11)]
+    inp_e, msk_e, _, _, _ = pad_sequence_batch(ex)
+    inp_p, msk_p, ai_p, am_p, n_act = pad_sequence_batch(ex, len_bucket=32, act_bucket=16)
+    assert n_act == 11
+
+    vg_e = nn.value_and_grad(model, lambda m, x, mk: -chunked_sequence_logprobs(m, x, mk, checkpoint_every=1, chunk_tokens=8)[0])
+    vg_p_raw = nn.value_and_grad(model, lambda m, x, mk, a, am: -chunked_sequence_logprobs(m, x, mk, checkpoint_every=0, chunk_tokens=8, active_idx=a, active_mask=am)[0])
+    vg_p = mx.compile(lambda x, mk, a, am: vg_p_raw(model, x, mk, a, am), inputs=model.state, outputs=model.state)
+
+    le, ge = vg_e(model, inp_e, msk_e)
+    lp, gp = vg_p(inp_p, msk_p, ai_p, am_p)
+    mx.eval(le, ge, lp, gp)
+    assert abs(float(le.item()) - float(lp.item())) < 1e-4
+    fe, fp = dict(tree_flatten(ge)), dict(tree_flatten(gp))
+    for k in fe:
+        diff = float(mx.max(mx.abs(fe[k] - fp[k])).item())
+        assert diff < 1e-4, f"{k}: max_abs_diff={diff:.3e}"
+
+
+def test_fuse_idempotent_rerun_and_lora_edge_guards(tmp_path: Path):
+    import mlx.optimizers as optim
+    from locals.inkling_tune import fuse as fuse_mod
+    from locals.inkling_tune.lora import LEN_BUCKETS, pick_bucket, save_optimizer_state
+
+    # pick_bucket rounds past buckets[-1] to 512-token multiples.
+    assert pick_bucket(2100, LEN_BUCKETS) == 2560
+    assert pick_bucket(2048, LEN_BUCKETS) == 2048
+
+    # Uninitialized AdamW optimizer (only step/learning_rate) must NOT write a broken 2-key file.
+    opt = optim.AdamW(learning_rate=1e-3, bias_correction=True)
+    assert save_optimizer_state(tmp_path / "opt_empty", opt) is None
+    assert not (tmp_path / "opt_empty" / "optimizer.safetensors").exists()
+
+    # Re-fusing into an existing fused output directory succeeds (idempotent).
+    base_model = _make_tiny_model(seed=161, dtype=mx.bfloat16, quantized=True)
+    base_dir = _save_tiny_model(base_model, tmp_path / "base", quantized=True)
+    lora_model = _load_tiny_model(base_dir)
+    cfg = LoraConfig(rank=4, alpha=8.0, layers="all", targets=("attn", "router"))
+    apply_lora(lora_model, cfg)
+    _randomize_lora_b(lora_model, seed=162, scale=0.04)
+    ad = tmp_path / "ad"
+    save_adapter(ad, lora_model, cfg)
+    out = tmp_path / "fused_idem"
+    rep1 = fuse_mod.fuse_adapter(base_dir, ad, out, verify_samples=1, link=True)
+    rep2 = fuse_mod.fuse_adapter(base_dir, ad, out, verify_samples=1, link=True)
+    assert rep1["parity"]["rel_l2"] < 0.15
+    assert rep2["parity"]["rel_l2"] < 0.15
+
+    # Un-fused dir containing non-symlink base files is still rejected.
+    bad_out = tmp_path / "bad_out"
+    bad_out.mkdir()
+    (bad_out / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="non-symlink files matching base"):
+        fuse_mod.fuse_adapter(base_dir, ad, bad_out, verify_samples=0, link=True)
+
+
+def test_resume_run_fingerprint_mismatch_fails_closed(tmp_path: Path):
+    sft = pytest.importorskip("locals.inkling_tune.sft")
+    dpo = pytest.importorskip("locals.inkling_tune.dpo")
+
+    base_model = _make_tiny_model(seed=171, dtype=mx.bfloat16, quantized=True)
+    base_dir = _save_tiny_model(base_model, tmp_path / "base", quantized=True)
+    (base_dir / "chat_template.jinja").write_text(
+        "{% for m in messages %}{{ m.role }}: {{ m.content }} {% endfor %}",
+        encoding="utf-8",
+    )
+    tok_cfg_path = base_dir / "tokenizer_config.json"
+    tok_cfg = json.loads(tok_cfg_path.read_text(encoding="utf-8"))
+    tok_cfg["chat_template"] = (base_dir / "chat_template.jinja").read_text(encoding="utf-8")
+    tok_cfg_path.write_text(json.dumps(tok_cfg) + "\n", encoding="utf-8")
+    d1 = _write_jsonl(
+        tmp_path / "sft1.jsonl",
+        [json.dumps({"id": f"s{i}", "messages": [{"role": "user", "content": f"t{i}"}, {"role": "assistant", "content": f"t{i+1}"}]}) for i in range(4)],
+    )
+    d2 = _write_jsonl(
+        tmp_path / "sft2.jsonl",
+        [json.dumps({"id": f"s{i}", "messages": [{"role": "user", "content": f"t{i+10}"}, {"role": "assistant", "content": f"t{i+11}"}]}) for i in range(4)],
+    )
+    sft_out = tmp_path / "sft_fp"
+    assert sft.main(["--model", str(base_dir), "--data", str(d1), "--out", str(sft_out), "--rank", "4", "--alpha", "8", "--targets", "attn,router", "--max-steps", "1", "--grad-accum", "2", "--no-compile"]) == 0
+    with pytest.raises(ValueError, match="run_fingerprint mismatch"):
+        sft.main(["--model", str(base_dir), "--data", str(d2), "--out", str(sft_out), "--max-steps", "2", "--grad-accum", "2", "--no-compile", "--resume"])
+
+    dd = _write_jsonl(
+        tmp_path / "dpo1.jsonl",
+        [json.dumps({"id": f"d{i}", "prompt_messages": [{"role": "user", "content": f"t{i}"}], "chosen_content": f"t{i+1}", "rejected_content": f"t{i+2}"}) for i in range(4)],
+    )
+    dpo_out = tmp_path / "dpo_fp"
+    assert dpo.main(["--model", str(base_dir), "--data", str(dd), "--out", str(dpo_out), "--loss-type", "dpo_norm", "--beta", "1.0", "--rank", "4", "--alpha", "8", "--targets", "attn,router", "--max-steps", "1", "--grad-accum", "2", "--no-compile"]) == 0
+    with pytest.raises(ValueError, match="loss_type mismatch"):
+        dpo.main(["--model", str(base_dir), "--data", str(dd), "--out", str(dpo_out), "--loss-type", "dpo", "--max-steps", "2", "--grad-accum", "2", "--no-compile", "--resume"])

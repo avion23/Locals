@@ -16,11 +16,13 @@ from typing import Any, Optional, Sequence
 
 import mlx_lm.utils as mlx_utils
 
-from .dataset import render_dpo_tokens, render_sft_tokens
+from .dataset import DROP_REASONS, render_dpo_tokens, render_sft_tokens
 from .schema import (
+    ChatMessage,
     ContrastPair,
     DpoRecord,
     SftRecord,
+    _first_user_key,
     dedupe_records,
     load_contrast_jsonl,
     load_dpo_jsonl,
@@ -66,7 +68,7 @@ def _validate_sft(tokenizer: Any, path: str | Path, max_seq_len: int) -> dict[st
         try:
             ids, mask = render_sft_tokens(tokenizer, rec, max_seq_len)
         except ValueError as exc:
-            if str(exc) == "assistant tokens truncated to 0":
+            if str(exc) in DROP_REASONS:
                 dropped += 1
                 continue
             raise
@@ -86,10 +88,10 @@ def _validate_sft(tokenizer: Any, path: str | Path, max_seq_len: int) -> dict[st
         "total_tokens": total_tokens,
         "assistant_tokens": assistant_tokens,
         "assistant_mask_ratio": (assistant_tokens / total_tokens) if total_tokens else 0.0,
-    }
+    }, {_first_user_key(r.messages[:-1]) for r in deduped}
 
 
-def _validate_dpo(tokenizer: Any, path: str | Path, max_seq_len: int) -> dict[str, Any]:
+def _validate_dpo(tokenizer: Any, path: str | Path, max_seq_len: int) -> tuple[dict[str, Any], set[str]]:
     records = load_dpo_jsonl(path)
     deduped = dedupe_records(records)
     dup_count = len(records) - len(deduped)
@@ -104,7 +106,7 @@ def _validate_dpo(tokenizer: Any, path: str | Path, max_seq_len: int) -> dict[st
         try:
             c_ids, c_mask, r_ids, r_mask = render_dpo_tokens(tokenizer, rec, max_seq_len)
         except ValueError as exc:
-            if str(exc) == "assistant tokens truncated to 0":
+            if str(exc) in DROP_REASONS:
                 dropped += 1
                 continue
             raise
@@ -128,7 +130,18 @@ def _validate_dpo(tokenizer: Any, path: str | Path, max_seq_len: int) -> dict[st
         "total_tokens": total_tokens,
         "assistant_tokens": assistant_tokens,
         "assistant_mask_ratio": (assistant_tokens / total_tokens) if total_tokens else 0.0,
-    }
+    }, {_first_user_key(r.prompt_messages) for r in deduped}
+
+
+def _encode_contrast_prompt(tokenizer: Any, text: str) -> list[int]:
+    if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+        rendered = tokenizer.apply_chat_template(
+            [{"role": "user", "content": text}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        return list(tokenizer.encode(rendered, add_special_tokens=False))
+    return list(tokenizer.encode(text, add_special_tokens=False))
 
 
 def _validate_contrast(tokenizer: Any, path: str | Path) -> dict[str, Any]:
@@ -139,8 +152,8 @@ def _validate_contrast(tokenizer: Any, path: str | Path) -> dict[str, Any]:
     benign_lengths: list[int] = []
     target_lengths: list[int] = []
     for rec in deduped:
-        b_ids = list(tokenizer.encode(rec.benign, add_special_tokens=False))
-        t_ids = list(tokenizer.encode(rec.target, add_special_tokens=False))
+        b_ids = _encode_contrast_prompt(tokenizer, rec.benign)
+        t_ids = _encode_contrast_prompt(tokenizer, rec.target)
         if not b_ids:
             raise ValueError(f"contrast record {rec.id!r}: benign tokenized to empty sequence")
         if not t_ids:
@@ -178,10 +191,14 @@ def validate_files(
         "model": str(Path(model_path).expanduser()),
         "max_seq_len": max_seq_len,
     }
+    sft_keys: set[str] = set()
+    dpo_keys: set[str] = set()
     if sft is not None:
-        report["sft"] = _validate_sft(tokenizer, Path(sft).expanduser(), max_seq_len)
+        report["sft"], sft_keys = _validate_sft(tokenizer, Path(sft).expanduser(), max_seq_len)
     if dpo is not None:
-        report["dpo"] = _validate_dpo(tokenizer, Path(dpo).expanduser(), max_seq_len)
+        report["dpo"], dpo_keys = _validate_dpo(tokenizer, Path(dpo).expanduser(), max_seq_len)
+    if sft is not None and dpo is not None:
+        report["cross_sft_dpo_prompt_overlap"] = len(sft_keys & dpo_keys)
     if contrast is not None:
         report["contrast"] = _validate_contrast(tokenizer, Path(contrast).expanduser())
     return report
