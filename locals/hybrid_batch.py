@@ -23,12 +23,26 @@ import mlx.core as mx
 from mlx_lm.models.cache import ArraysCache, BatchKVCache, BatchRotatingKVCache, KVCache, make_prompt_cache
 
 from .engine import LocalsController, row_key, sample_each, sample_logits
-from .kernels import head_logits, packed_rows, text_model
+from .kernels import head_logits, head_module, packed_rows, text_model
+from .multipole_kv import (
+    extract_multipole_row,
+    extend_batch_multipole,
+    filter_batch_multipole,
+    multipole_row_pins,
+    multipole_row_states,
+    place_batch_multipole,
+    set_batch_multipole,
+)
 from .packed import NEG_INF, BatchEngine, BatchStats, Request, _common
 
 
 def _merge(caches):
     return [caches[0][i].merge([c[i] for c in caches]) for i in range(len(caches[0]))]
+
+
+def _model_family(lm) -> str:
+    fam = type(getattr(lm, "model", lm)).__module__.rsplit(".", 1)[-1]
+    return "qwen4_moe" if fam == "qwen4_fast" else fam
 
 
 def _prepare_ragged(cache, lens: List[int]) -> None:
@@ -99,7 +113,9 @@ def _reserve(cache, upto: int) -> None:
         if k is None or not isinstance(c, (BatchKVCache, KVCache)):
             continue
         step = getattr(c, "step", 256)
-        need = -(-upto // step) * step
+        mp = getattr(c, "_mp", None)
+        phys_upto = max(0, upto - mp.delta) if mp is not None else upto
+        need = -(-phys_upto // step) * step
         have = k.shape[2]
         if have >= need:
             continue
@@ -196,6 +212,9 @@ def _wrap_one(kv):
         b.keys, b.values = kv.keys, kv.values
         b.offset = b.offset + kv.offset
         b._idx = kv.offset
+    mp = getattr(kv, "_mp", None)
+    if mp is not None:
+        set_batch_multipole(b, (mp,), (getattr(kv, "pinned_prefix", 0),), type(kv))
     return b
 
 
@@ -203,7 +222,15 @@ def _only_row(c):
     """A batch-of-one cache layer as a single-stream one, sharing its buffers."""
     if isinstance(c, BatchKVCache) and c.keys is not None:
         pad = int(c.left_padding.tolist()[0])
-        k = KVCache()
+        mp = getattr(c, "_mp", None)
+        if mp is not None:
+            from .multipole_kv import MultipoleKVCache
+
+            cls = getattr(c, "_mp_cls", MultipoleKVCache)
+            k = cls(getattr(c, "pinned_prefix", 0))
+            k._mp = mp
+        else:
+            k = KVCache()
         k.keys, k.values = c.keys[..., pad:c._idx, :], c.values[..., pad:c._idx, :]
         k.offset = c._idx - pad
         return k
@@ -219,11 +246,19 @@ def _replies(r) -> int:
     return sum(1 for _, kind in getattr(r, "checkpoints", None) or [] if kind == "reply")
 
 
-def _keep_reply_state(r, n: int, cache) -> None:
+def _keep_reply_state(r, n: int, cache, *, compress: bool = True) -> None:
     """At a "reply" checkpoint (``n``: where the reply starts as the next request renders the
-    conversation): keep a copy of the cache layers that cannot be cut back to a prefix (recurrent
-    state, a few MB per layer); _reply_entry adds the KV prefix of the finished row to them."""
-    r.reply_state = (n, [copy.deepcopy(c) if not isinstance(c, (KVCache, BatchKVCache)) else None for c in cache])
+    conversation): keep a copy of the cache layers that cannot be cut back to a prefix
+    (recurrent state, optionally compressed 3.76x via state_codec); _reply_entry adds the KV prefix to them."""
+    from . import state_codec
+
+    kept = [copy.deepcopy(c) if not isinstance(c, (KVCache, BatchKVCache)) else None for c in cache]
+    rec_idx = [i for i, c in enumerate(kept) if c is not None]
+    if rec_idx and compress:
+        packed, _ = state_codec.encode_prompt_cache([kept[i] for i in rec_idx])
+        for i, p in zip(rec_idx, packed):
+            kept[i] = p
+    r.reply_state = (n, kept)
 
 
 def _reply_entry(r, row):
@@ -285,6 +320,8 @@ def _filter(cache, idx) -> None:
     for it each time an agent's turn ended)."""
     for c in cache:
         c.filter(idx)
+        if isinstance(c, BatchKVCache):
+            filter_batch_multipole(c, idx)
         _eval_layer(c)
 
 
@@ -292,7 +329,14 @@ def _append_rows(cache, merged) -> None:
     """Append newly prefilled rows to the batch cache, one layer at a time (as _filter), each of ``merged``'s
     layers released once copied."""
     for i, a in enumerate(cache):
-        a.extend(merged[i])
+        m = merged[i]
+        is_kv = isinstance(a, BatchKVCache)
+        if is_kv:
+            dst_st, dst_pn, dst_cl = multipole_row_states(a), multipole_row_pins(a), getattr(a, "_mp_cls", None)
+            src_st, src_pn, src_cl = multipole_row_states(m), multipole_row_pins(m), getattr(m, "_mp_cls", None)
+        a.extend(m)
+        if is_kv:
+            extend_batch_multipole(a, src_st, src_pn, src_cl, dst_st, dst_pn, dst_cl)
         _eval_layer(a)
         merged[i] = None
 
@@ -382,8 +426,10 @@ class DiskPromptCache:
             return
         tmps = []
         try:
-            size = sum(a.nbytes for c in cache for a in (c.state if isinstance(c.state, (list, tuple)) else [c.state])
-                       if isinstance(a, mx.array))
+            from . import state_codec
+
+            packed_cache, codec_spec = state_codec.encode_prompt_cache(cache)
+            size = sum(c.nbytes for c in packed_cache)
             if size > self.max_bytes:  # (it would push out every snapshot, itself too: LOCALS_DISK_CACHE_GB=0 did)
                 return
             self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -392,7 +438,10 @@ class DiskPromptCache:
             tmps = [self.dir / f".{name}.{os.getpid()}.tmp.safetensors", self.dir / f".{name}.{os.getpid()}.tmp.json"]
             # written under temporary names, flushed to the disk and renamed: a crash or a power cut leaves no half
             # file under the real name, and a second server sharing the folder none either
-            save_prompt_cache(str(tmps[0]), cache)
+            if codec_spec:
+                save_prompt_cache(str(tmps[0]), packed_cache, metadata={state_codec.META_KEY: codec_spec})
+            else:
+                save_prompt_cache(str(tmps[0]), packed_cache)
             _fsync(tmps[0])
             os.chmod(tmps[0], 0o600)
             os.replace(tmps[0], self.dir / f"{name}.safetensors")
@@ -454,8 +503,13 @@ class DiskPromptCache:
             pass
         try:
             from mlx_lm.models.cache import load_prompt_cache
+            from . import state_codec
 
-            cache = load_prompt_cache(str(self.dir / f"{best}.safetensors"))
+            cache, meta = load_prompt_cache(str(self.dir / f"{best}.safetensors"), return_metadata=True)
+            if getattr(lru, "_compress_states", False):
+                state_codec.tag_loaded_prompt_cache(cache, meta)
+            else:
+                state_codec.decode_prompt_cache(cache, meta, sync=True)
             lru.insert_cache(key, list(prompt[:n]), cache, cache_type=kind.read_text() if kind.exists() else "system")
             (self.dir / f"{best}.safetensors").touch()
             return n
@@ -478,8 +532,10 @@ class DiskPromptCache:
             return None
         try:
             from mlx_lm.models.cache import load_prompt_cache
+            from . import state_codec
 
-            cache = load_prompt_cache(str(self.dir / f"{best}.safetensors"))
+            cache, meta = load_prompt_cache(str(self.dir / f"{best}.safetensors"), return_metadata=True)
+            state_codec.decode_prompt_cache(cache, meta)
             (self.dir / f"{best}.safetensors").touch()
             return cache, n
         except Exception:  # noqa: BLE001
@@ -526,7 +582,7 @@ def _outgrows(lru, cache) -> bool:
     return bool(limit) and sum(getattr(c, "nbytes", 0) for c in cache) > limit
 
 
-def chain_cache(max_size: int, max_bytes: int):
+def chain_cache(max_size: int, max_bytes: int, *, compress_states: bool = True):
     """mlx-lm's LRUPromptCache, without the stale copies of a conversation where the cache cannot be
     cut back (a recurrent state; mlx-lm drops the prefixes a new entry extends only for trimmable
     caches). With Qwen3.5 every agent step left another copy of the agent's whole history (9k
@@ -541,8 +597,22 @@ def chain_cache(max_size: int, max_bytes: int):
     * never a system-prompt entry: every new session starts from it."""
     from mlx_lm.models.cache import LRUPromptCache, can_trim_prompt_cache
 
+    from . import state_codec
+
     class ChainCache(LRUPromptCache):
+        def __init__(self, *, max_size: int, max_bytes: int, compress_states: bool = True):
+            super().__init__(max_size=max_size, max_bytes=max_bytes)
+            self._compress_states = bool(compress_states)
+
+        def fetch_nearest_cache(self, model, tokens):
+            cache, rest = super().fetch_nearest_cache(model, tokens)
+            if cache is not None:
+                state_codec.decode_prompt_cache(cache)
+            return cache, rest
+
         def insert_cache(self, model, tokens, prompt_cache, *, cache_type="assistant"):
+            if self._compress_states:
+                prompt_cache, _ = state_codec.encode_prompt_cache(prompt_cache)
             super().insert_cache(model, tokens, prompt_cache, cache_type=cache_type)
             if cache_type == "system" or can_trim_prompt_cache(prompt_cache):
                 return
@@ -559,7 +629,7 @@ def chain_cache(max_size: int, max_bytes: int):
                 self._n_bytes_by_type[entry.cache_type] -= entry.nbytes
                 self._lru.remove(model, tokens[:n])
 
-    return ChainCache(max_size=max_size, max_bytes=max_bytes)
+    return ChainCache(max_size=max_size, max_bytes=max_bytes, compress_states=compress_states)
 
 
 _SLOT_WAIT = 4  # steps a finished row's slot waits for a request (its client's next one comes about a step later)
@@ -820,7 +890,8 @@ class HybridBatchEngine(BatchEngine):
             self._trim_for(lru, n_rows * positions * self._kv_bytes_per_token())
 
     def _keep_reply(self, r, n: int, cache) -> None:
-        _keep_reply_state(r, n, cache)
+        compress = getattr(getattr(self, "_serve_lru", None), "_compress_states", True)
+        _keep_reply_state(r, n, cache, compress=compress)
         self._reply_bytes = max(self._reply_bytes, sum(c.nbytes for c in r.reply_state[1] if c is not None))
 
     def _room_for_copy(self, lru, positions: int) -> bool:
@@ -914,7 +985,8 @@ class HybridBatchEngine(BatchEngine):
             sub = self._prefill_batch([prompts[i] for i in busy], others, chunk, starts=[(caches[i], rests[i]) for i in busy], stop=stop)
             if sub is None:
                 return None
-            done_rows = {i: [c.extract(j) for c in sub] for j, i in enumerate(busy)}
+            done_rows = {i: [extract_multipole_row(c, j) if isinstance(c, BatchKVCache) else c.extract(j) for c in sub]
+                         for j, i in enumerate(busy)}
             del sub
             cache = _merge_layerwise([done_rows.get(i, caches[i]) for i in range(len(caches))])
             if given is not None:
@@ -1144,11 +1216,11 @@ class HybridBatchEngine(BatchEngine):
     def _solo_ok(self, r, cache) -> bool:
         if not _SOLO or cache is None or getattr(r.controller, "parked", False):
             return False
-        family = type(getattr(self.lm, "model", None)).__module__.rsplit(".", 1)[-1]
+        family = _model_family(self.lm)
         name = type(r.controller).__name__
         if getattr(self, "_walk", None) is not None or name == "WalkController":
-            # (Inkling 2's grammars are walked, and their forced spans and drafts still go in one pass)
-            if family != "inkling2_loop" or getattr(self, "_walk", None) is None:
+            # (Inkling 2's and Qwen4's grammars are walked, and their forced spans and drafts still go in one pass)
+            if family not in ("inkling2_loop", "qwen4_moe") or getattr(self, "_walk", None) is None:
                 return False
             from .qkv import BatchQuantizedKVCache as Q8  # (its full layers' keys and values in 8 bits, LOCALS_KV_BITS=8)
 
@@ -1178,11 +1250,17 @@ class HybridBatchEngine(BatchEngine):
         padding from the GPU (one read for every layer), so it is asked only where a span is about to go in one pass,
         never after every token (_solo_ok is: there it took 5.3 ms a token of Flint's on an M5 Pro, 35 reads that
         waited for the step in flight, 138 tokens/s down to 89)."""
-        rings = [c.left_padding for c in cache if type(c) is BatchRotatingKVCache and c.left_padding is not None]
-        return not rings or int(mx.max(mx.concatenate([mx.reshape(p, (-1,)) for p in rings])).item()) <= 0
+        rings = [c for c in cache if type(c) is BatchRotatingKVCache and c.left_padding is not None and not getattr(c, "_solo_live", False)]
+        if not rings:
+            return True
+        if int(mx.max(mx.concatenate([mx.reshape(c.left_padding, (-1,)) for c in rings])).item()) <= 0:
+            for c in rings:
+                c._solo_live = True
+            return True
+        return False
 
     def _inkling(self) -> bool:
-        return type(getattr(self.lm, "model", None)).__module__.rsplit(".", 1)[-1] == "inkling2_loop"
+        return _model_family(self.lm) == "inkling2_loop"
 
     def _solo_drafts_ok(self, cache) -> bool:
         """Drafts need the per-token recurrent states the fused Gated DeltaNet kernel records (to rewind)."""
@@ -1192,7 +1270,7 @@ class HybridBatchEngine(BatchEngine):
             from . import inkling
 
             return inkling.drafts_ok(cache)
-        if type(getattr(self.lm, "model", None)).__module__.rsplit(".", 1)[-1] == "qwen4_moe":
+        if _model_family(self.lm) == "qwen4_moe":
             # (Qwen4 only: its n-gram layer and its drafting head keep states a pass records per token too)
             from . import qwen4_fast
 
@@ -1216,42 +1294,94 @@ class HybridBatchEngine(BatchEngine):
         return all(len(c.cache) >= 2 and c.cache[1] is not None and c.cache[1].dtype == mx.float32 and c.left_padding is None
                    and c.lengths is None for c in rec)
 
+    def _ensure_spec_fsm(self, r):
+        """Return ``r``'s single-owner ``SpecFsm``, seeding it once from ``r.prompt`` and syncing to live ``StepCosts``."""
+        from .spec.policy import PromptSeeded, SpecFsm, StepCosts, VocabSubsetSpec
+
+        mtp = getattr(self.lm, "mtp", None)
+        costs = getattr(self.lm, "_step_costs", None)
+        least = float(getattr(self.lm, "draft_min_p", 0.7))
+        min_cum_attr = getattr(self.lm, "draft_min_cum", None)
+        min_cum = least if min_cum_attr is None else float(min_cum_attr)
+        v_row = float(getattr(self.lm, "draft_token_cost", None) or 0.0)
+        made = float(getattr(self.lm, "draft_model_cost", None) or 0.0)
+        vp0 = getattr(self.lm, "draft_verify_p0", None)
+        if (
+            costs is None
+            or costs.min_p_more != least
+            or costs.min_cum != min_cum
+            or costs.verify_row != v_row
+            or (vp0 is not None and abs(costs.verify_p0 - float(vp0)) > 1e-6)
+        ):
+            ovh = max(0.0, (float(vp0) - v_row)) if vp0 is not None else 0.07
+            costs = StepCosts(
+                draft_step_0=made * 0.5,
+                draft_step_more=made * 0.5,
+                verify_row=v_row,
+                verify_overhead=ovh,
+                min_p_more=least,
+                min_cum=min_cum,
+                verify_p0_floor=float(vp0) if vp0 is not None else 0.0,
+            )
+        subset = getattr(mtp, "_subset_spec", None) if mtp is not None else None
+        if subset is None and mtp is not None and getattr(mtp, "_sub_heads", None) is not None:
+            h_lo, h_hi, v_lead, v_trail = mtp._sub_heads
+            subset = VocabSubsetSpec(v_lead, v_trail, v_trail + h_hi["weight"].shape[0], 64)
+        fsm = getattr(r, "_spec_fsm", None)
+        if fsm is None or fsm.costs != costs or fsm.subset != subset:
+            fsm = SpecFsm(costs, subset)
+            win = subset.history_window if subset is not None else 64
+            if r.prompt:
+                fsm.dispatch(PromptSeeded(tuple(r.prompt[-win:])))
+            r._spec_fsm = fsm
+        return fsm
+
     def _solo_draft(self, r, cache) -> List[int]:
-        """The draft to verify in the row's next pass: a prompt-lookup draft (free to make), else the model's own
-        draft model's where it has one (Inkling 2's: locals/inkling_draft.py)."""
+        """The draft to verify in the row's next pass, governed by ``r``'s deterministic ``SpecFsm``."""
+        from .spec.policy import RoundRequested
+
         r.draft_src = None
         if getattr(r, "draft_q", None) is not None:  # (ZAYA only: the logits its last drafts were drawn from)
             r.draft_q = None
-        draft = self._solo_lookup_draft(r, cache)
-        if self._model_drafts(r, cache):
-            # Both at hand: the one whose recent tries gained more steps (``_draft_gain``), and the other one time in
-            # 16, so neither estimate goes stale. A tool call that writes a file keeps half of its lookup drafts (its
-            # text is the prompt's with JSON's escapes) and 97% of the draft model's; a plain reply that copies its
-            # prompt keeps lookup drafts, which cost nothing to make.
-            use_model = not draft
-            if draft:
-                r.src_n = getattr(r, "src_n", 0) + 1
-                use_model = (self._draft_gain(r, "model") > self._draft_gain(r, "lookup")) != (r.src_n % 16 == 0)
-            if use_model:
-                draft, r.draft_src = self._solo_model_draft(r, cache), "model"
-        return draft
-
-    @staticmethod
-    def _draft_gain(r, src: str, add: Optional[float] = None) -> float:
-        """The mean gain in steps of the request's last tries of drafts from ``src`` (1 before it has two: tried
-        first); ``add``: a try's gain."""
-        gains = getattr(r, "src_gain", None)
-        if gains is None:
-            gains = r.src_gain = {}
-        g = gains.setdefault(src, [])
-        if add is not None:
-            g.append(add)
-            del g[:-6]
-        return sum(g) / len(g) if len(g) >= 2 else 1.0
+        allowed, _ = self._drafts_allowed(r, cache)
+        if not allowed:
+            return []
+        mtp = getattr(self.lm, "mtp", None)
+        if getattr(mtp, "single_forward", False):
+            draft = self._solo_lookup_draft(r, cache)
+            if self._model_drafts(r, cache) and not draft:
+                draft = self._solo_model_draft(r, cache)
+                if draft:
+                    r.draft_src = "model"
+            return draft
+        has_mtp = (
+            mtp is not None
+            and not getattr(self.lm, "draft_off", False)
+            and getattr(mtp, "_fold", None) is not None
+        )
+        fsm = self._ensure_spec_fsm(r)
+        plan = fsm.dispatch(
+            RoundRequested(tuple(r.out), r.out[-1] if r.out else 0, r.max_tokens - len(r.out), has_mtp)
+        ).plan
+        if plan is None or not plan.try_model:
+            return self._solo_lookup_draft(r, cache)
+        if plan.prefer_model:
+            md = self._solo_model_draft(r, cache, plan)
+            if md:
+                r.draft_src = "model"
+                return md
+            return self._solo_lookup_draft(r, cache)
+        lk = self._solo_lookup_draft(r, cache)
+        if lk:
+            return lk
+        md = self._solo_model_draft(r, cache, plan)
+        if md:
+            r.draft_src = "model"
+        return md
 
     def _drafts_allowed(self, r, cache):
         """(whether the row may get drafts at all, whether a grammar holds it)"""
-        walked = getattr(self, "_walk", None) is not None and self._inkling()  # (drafts under walked grammars: Inkling 2's)
+        walked = getattr(self, "_walk", None) is not None and _model_family(self.lm) in ("inkling2_loop", "qwen4_moe")
         constrained = isinstance(r.controller, LocalsController) or (walked and type(r.controller).__name__ == "WalkController")
         if walked and not constrained:
             return False, constrained
@@ -1259,29 +1389,25 @@ class HybridBatchEngine(BatchEngine):
             return False, constrained
         if not getattr(r.controller, "drafts", True):  # (a controller that takes no drafts: Qwenputer's)
             return False, constrained
-        if len(r.out) < getattr(r, "solo_resume", 0):  # recent drafts were rejected: plain pipelined steps for a while
-            return False, constrained
         return True, constrained
 
     def _model_drafts(self, r, cache) -> bool:
-        """Whether the row's next step should try the draft model: the model has one, the row may get drafts, and
-        its recent ones paid (``_model_draft_seen``). Costs nothing: the draft itself is made in ``_solo``, once the
-        token it starts from is known."""
+        """Whether ``r``'s FSM currently permits a model draft step."""
         mtp = getattr(self.lm, "mtp", None)
         if mtp is None or getattr(self.lm, "draft_off", False) or getattr(mtp, "_fold", None) is None:
             return False
-        if not r.out or len(r.out) < getattr(r, "md_resume", 0) or r.max_tokens - len(r.out) < 3:
+        if not r.out or r.max_tokens - len(r.out) < 3 or not self._drafts_allowed(r, cache)[0]:
             return False
-        if getattr(mtp, "single_forward", False) and not mtp.due(r):  # (ZAYA only: its own count of when drafting pays)
-            return False
-        return self._drafts_allowed(r, cache)[0]
+        if getattr(mtp, "single_forward", False):
+            return mtp.due(r)
+        fsm = self._ensure_spec_fsm(r)
+        st = fsm.state
+        return st.phase.value != "paused" or len(r.out) >= st.pause_until
 
-    def _solo_model_draft(self, r, cache) -> List[int]:
-        """The draft model's tokens after the row's last one, as far as it is sure of them (each token's probability
-        over ``draft_min_p``: a token it gives 0.9 is the target's nine times in ten, one it gives 0.3 seldom) and
-        as far as the row's grammar allows them."""
+    def _solo_model_draft(self, r, cache, plan=None) -> List[int]:
+        """Run the neural draft head under ``plan`` (``DraftPlan``) and filter proposals via ``StepCosts``."""
         mtp = self.lm.mtp
-        # (``cache_entries``: Qwen4's head only, which keeps three entries for its one layer)
+        eos = set(r.controller.eos_ids) or set(self.tokenizer.eos_token_ids)
         if getattr(mtp, "single_forward", False):
             # (ZAYA only: drafts from the canvas its last pass ran, drawn at the request's temperature; the logits
             # they were drawn from are kept for the verification)
@@ -1290,22 +1416,65 @@ class HybridBatchEngine(BatchEngine):
                 key = row_key(r.seed, r.draws)
                 r.draws += 1
             got = mtp.draft_for(r, cache, r.out[-1], getattr(self, "_solo_temp", 0.0), key)
-            if got is not None and getattr(self, "_solo_temp", 0.0):
+            if got is None:
+                return []
+            if getattr(self, "_solo_temp", 0.0):
                 r.draft_q = got[2]
+            toks, probs = (got[0], got[1]) if isinstance(got[0], list) else (got[0].tolist(), got[1].tolist())
+            least = getattr(self.lm, "draft_min_p", 0.7)
+            filtered = []
+            for tok, p in zip(toks, probs):
+                if p <= least:
+                    break
+                filtered.append(tok)
         else:
-            got = mtp.draft(r.out[-1], cache[len(cache) - getattr(mtp, "cache_entries", len(mtp.layers)):])
-        if got is None:
-            return []
-        if isinstance(got[0], list):
-            toks, probs = got[0], got[1]
-        else:
-            mx.eval(*got)
-            toks, probs = got[0].tolist(), got[1].tolist()
-        least = getattr(self.lm, "draft_min_p", 0.7)
+            fsm = self._ensure_spec_fsm(r)
+            costs = fsm.costs
+            least = costs.min_p_more
+            min_cum = getattr(self.lm, "draft_min_cum", None)
+            tail = cache[len(cache) - getattr(mtp, "cache_entries", len(mtp.layers)):]
+            is_markov = hasattr(mtp, "markov_head")
+            if is_markov:
+                if min_cum is not None:
+                    got = mtp.draft(r.out[-1], tail, min_p1=least, min_cum=costs.min_cum)
+                else:
+                    got = mtp.draft(r.out[-1], tail, per_step_min_p=least)
+                if got is None:
+                    return []
+                mx.eval(*got)
+                toks, probs = got[0].tolist(), got[1].tolist()
+                steps_run = sum(1 for p in probs if p > 0.0) or 1
+            else:
+                use_sub = True if plan is None else plan.use_subset
+                unroll = False if plan is None else plan.unroll
+                got = mtp.draft(
+                    r.out[-1],
+                    tail,
+                    min_p1=least,
+                    min_cum=costs.min_cum if min_cum is not None else None,
+                    return_lists=True,
+                    unroll=unroll,
+                    use_subset=use_sub,
+                )
+                if got is None:
+                    return []
+                toks, probs = got
+                steps_run = max(1, len(toks))
+            p0 = float(probs[0]) if probs else 0.0
+            r._last_md_meta = (steps_run, p0)
+            if min_cum is not None:
+                filtered = list(costs.filter_proposals(tuple(toks), tuple(probs), probs_are_cumulative=not is_markov))
+            else:
+                p0_gate = min(least, costs.verify_p0)
+                filtered = []
+                for i, (tok, p) in enumerate(zip(toks, probs)):
+                    if not (p > (p0_gate if i == 0 else least)):
+                        break
+                    filtered.append(tok)
         eos = set(r.controller.eos_ids) or set(self.tokenizer.eos_token_ids)
         draft = []
-        for tok, p in zip(toks, probs):
-            if p <= least or tok in eos:
+        for tok in filtered:
+            if tok in eos:
                 break
             draft.append(tok)
         constrained = self._drafts_allowed(r, cache)[1]
@@ -1327,37 +1496,38 @@ class HybridBatchEngine(BatchEngine):
         return draft
 
     def _model_draft_seen(self, r, width: int, kept: int) -> None:
-        """What a try of the draft model gained, in steps: the tokens kept, less the draft (6.5 ms of a 28 ms step on
-        Inkling 2, measured with every draft refused), less the pass's own cost over a step's (a pass of n tokens is
-        25 + 6 n ms, kept or not). While the last tries lose, the row goes without, for 32
-        tokens and twice as long each time in a row, up to 256: prose keeps a first drafted token half the time, a
-        tool call that writes a file 6 of 7. (On recorded drafts: prose 0.99 of its speed without, code 1.1, a
-        file rewritten 1.2, a file written through a tool 1.6.)"""
-        per, made = getattr(self.lm, "draft_token_cost", None) or 0.0, getattr(self.lm, "draft_model_cost", None) or 0.0
-        gain = (kept - 0.11 - per * width if width else 0.0) - made
-        r.md_gain = (getattr(r, "md_gain", None) or [])[-7:] + [gain]
-        self._draft_gain(r, "model", gain)
-        t = getattr(r, "md_tries", None) or (0, 0, 0)  # (tries, those with no token sure enough, pauses)
-        losing = len(r.md_gain) >= 4 and sum(r.md_gain) < 0
-        r.md_tries = (t[0] + 1, t[1] + (not width), t[2] + losing)
-        if losing:
-            pause = getattr(r, "md_pause", 32)
-            r.md_resume, r.md_gain, r.md_pause = len(r.out) + pause, [], min(256, 2 * pause)
-        elif sum(r.md_gain) > 0:
-            r.md_pause = 32
+        """Record a model-draft round outcome into ``r``'s ``SpecFsm`` using sunk-cost ``StepCosts`` accounting."""
+        from .spec.policy import ModelRecord
+
+        fsm = self._ensure_spec_fsm(r)
+        steps_run, p0 = getattr(r, "_last_md_meta", (max(1, width), 0.0))
+        fsm.dispatch(ModelRecord(len(r.out), steps_run, width, kept, p0))
+        intro = fsm.introspect()
+        r.md_tries = (intro.tries, intro.abstained, intro.pauses)
 
     def _solo_lookup_draft(self, r, cache) -> List[int]:
         """A prompt-lookup draft for an unconstrained row: what followed the most recent earlier occurrence of its
         last 3 tokens (locals/lookup.py's rule, from an index kept on the request instead of a scan of the whole
         prompt every step); its width follows the recent acceptance."""
+        if len(r.out) < getattr(r, "solo_resume", 0):  # recent lookup drafts were rejected: backoff lookup tries
+            return []
         ok, constrained = self._drafts_allowed(r, cache)
         if not ok:
             return []
-        stream = list(r.prompt) + r.out
+        stream = getattr(r, "_lk_stream", None)
+        p_len = len(r.prompt)
+        if stream is None or len(stream) < p_len:
+            stream = r._lk_stream = list(r.prompt) + list(r.out)
+        else:
+            added = p_len + len(r.out) - len(stream)
+            if added > 0:
+                stream.extend(r.out[len(r.out) - added:])
+            elif added < 0:
+                del stream[p_len + len(r.out):]
         idx = getattr(r, "lk_index", None)
         if idx is None:
-            idx, r.lk_index, r.lk_done = {}, {}, 2
-            idx = r.lk_index
+            idx = r.lk_index = {}
+            r.lk_done = max(2, len(stream) - 16384)
         for i in range(r.lk_done, len(stream) - 1):  # keys ending before the last token: earlier occurrences only
             idx[(stream[i - 2], stream[i - 1], stream[i])] = i + 1
         r.lk_done = max(r.lk_done, len(stream) - 1)
@@ -1497,10 +1667,11 @@ class HybridBatchEngine(BatchEngine):
                 ts = getattr(c, "token_states", None)
                 if ts is None:
                     raise RuntimeError("a recurrent layer recorded no per-token states to rewind to")
-                keep = ts.shape[0] - drop
                 old, qkv = c.token_conv
+                keep = qkv.shape[1] - drop
                 n_keep = old.shape[1]
-                c.cache[1] = ts[keep - 1]
+                s_keep = ts[keep - 1]
+                c.cache[1] = s_keep.astype(mx.float32) if s_keep.dtype != mx.float32 else s_keep
                 c.cache[0] = mx.contiguous(mx.concatenate([old, qkv[:, :keep]], axis=1)[:, -n_keep:])
             else:
                 c.trim(drop)
@@ -1509,7 +1680,9 @@ class HybridBatchEngine(BatchEngine):
         """Steps for the only running row while it has a forced span or a draft to feed. Returns (requests that
         arrived meanwhile, the next token to feed, its constraint state); x None: the row is done."""
         t_r = temp if getattr(r, "temp", None) is None else r.temp
-        constrained = isinstance(r.controller, LocalsController) or (self._inkling() and type(r.controller).__name__ == "WalkController")
+        constrained = isinstance(r.controller, LocalsController) or (
+            _model_family(self.lm) in ("inkling2_loop", "qwen4_moe") and type(r.controller).__name__ == "WalkController"
+        )
         # (ZAYA only: its drafts come from a canvas of mask tokens a pass runs after its last certain token)
         sf = getattr(self.lm, "mtp", None)
         sf = sf if getattr(sf, "single_forward", False) else None
@@ -1556,18 +1729,48 @@ class HybridBatchEngine(BatchEngine):
             self.counters["rows"] += 1
             self.counters["solo_steps"] = self.counters.get("solo_steps", 0) + 1
             self._growth_trim(1, 64)  # (a pass feeds up to 33 tokens)
-            logits = head_logits(self.lm, h[:, len(span):, :])[0]  # the last certain token, then each draft token
+            h_tail = h[:, len(span):, :]
             gs = g
             if constrained and span:
                 for tok in span:
                     gs = self._advance([r], mx.array([tok], dtype=mx.int32), gs)
             r.fed.extend(span)
-            if draft:
-                picked = self._solo_verify(self._solo_masked(r, logits, gs, draft) if constrained else logits, draft, t_r, r)
+            # Greedy unconstrained verify: post_logits (tanh softcap, scaling, padding mask) is strictly monotone,
+            # so argmax over raw lm_head[:, :unpadded] is exact while avoiding f32 casts and elementwise softcaps.
+            if draft and not t_r and not constrained:
+                mod = head_module(self.lm)
+                raw = (mod.as_linear(h_tail) if mod is self.lm.model.embed_tokens else mod(h_tail))[0]
+                unpadded = getattr(getattr(self.lm, "args", None), "text", None)
+                unpadded = getattr(unpadded, "unpadded_vocab_size", None)
+                if unpadded and unpadded < raw.shape[-1]:
+                    raw = raw[:, :unpadded]
+                preds_arr = mx.argmax(raw, axis=-1)
+                mx.async_eval(preds_arr)
+                mtp_mod = getattr(self.lm, "mtp", None)
+                if mtp_mod is not None:
+                    n_dc = getattr(mtp_mod, "cache_entries", len(getattr(mtp_mod, "layers", ())))
+                    if n_dc and len(cache) >= n_dc:
+                        dkeys = [c.keys for c in cache[len(cache) - n_dc:] if getattr(c, "keys", None) is not None]
+                        if dkeys:
+                            mx.async_eval(*dkeys)
+                preds = preds_arr.tolist()
+                picked = []
+                for j, d in enumerate(draft):
+                    if preds[j] != d:
+                        picked.append(preds[j])
+                        break
+                    picked.append(d)
+                else:
+                    picked.append(preds[len(draft)])
                 a = len(picked) - 1
             else:
-                y = self._pick(logits[-1:], gs if constrained else None, t_r, ([r], [r.max_tokens - len(r.out)]))
-                picked, a = [int(y.item())], 0
+                logits = head_logits(self.lm, h_tail)[0]  # the last certain token, then each draft token
+                if draft:
+                    picked = self._solo_verify(self._solo_masked(r, logits, gs, draft) if constrained else logits, draft, t_r, r)
+                    a = len(picked) - 1
+                else:
+                    y = self._pick(logits[-1:], gs if constrained else None, t_r, ([r], [r.max_tokens - len(r.out)]))
+                    picked, a = [int(y.item())], 0
             n0 = len(r.out)
             kept = a  # draft tokens that stay in the cache
             nxt = None  # the next token to feed
@@ -1590,14 +1793,18 @@ class HybridBatchEngine(BatchEngine):
                         c.token_states = c.token_conv = None
                 r.fed.extend(draft[:kept])
                 if getattr(r, "draft_src", None) == "model":
-                    self._model_draft_seen(r, len(draft), kept)
                     if sf is not None:  # (ZAYA only: its own count of what its drafts gain)
                         sf.seen(r, len(draft), kept, canvas)
+                    else:
+                        self._model_draft_seen(r, len(draft), kept)
                 else:
+                    from .spec.policy import LookupRecord
+
                     r.solo_acc = (getattr(r, "solo_acc", None) or []) + [kept]
                     r.solo_tried = (getattr(r, "solo_tried", None) or []) + [len(draft)]
-                    self._draft_gain(r, "lookup", kept - 0.11 - (getattr(self.lm, "draft_token_cost", None) or 0.0) * len(draft))
-                if self._inkling() or sf is not None:  # (Inkling 2's usage says what its drafts did: locals.drafts; ZAYA's too)
+                    if sf is None:
+                        self._ensure_spec_fsm(r).dispatch(LookupRecord(len(draft), kept))
+                if self._inkling() or _model_family(self.lm) == "qwen4_moe" or sf is not None:  # (draft stats: locals.drafts)
                     r.drafted = (getattr(r, "drafted", None) or (0, 0, 0))  # (tokens kept, tokens drafted, draft passes)
                     r.drafted = (r.drafted[0] + kept, r.drafted[1] + len(draft), r.drafted[2] + 1)
                     if getattr(r, "draft_src", None) == "model":  # (of those, the draft model's)
@@ -1775,6 +1982,7 @@ class HybridBatchEngine(BatchEngine):
                 one = mx.arange(c.left_padding.shape[0]) == i
                 c.left_padding = mx.where(one, e - n, c.left_padding).astype(c.left_padding.dtype)
                 c.offset = mx.where(one, n, c.offset).astype(c.offset.dtype)
+                place_batch_multipole(c, i, m, j)
             else:
                 for k, a in enumerate(m.cache):
                     if a is not None:
@@ -1867,7 +2075,18 @@ class HybridBatchEngine(BatchEngine):
 
     def _launch1(self, cache, x: mx.array, g, temp: float, budget=None) -> mx.array:
         h = self.lm.model(x[:, None], cache)
-        return self._pick(self._head(h[:, -1:, :]), g, temp, budget)
+        hl = h[:, -1:, :]
+        if g is None:
+            eff_t = self._specs(budget[0], temp) if budget is not None else temp
+            if eff_t == 0:
+                mod = head_module(self.lm)
+                raw = (mod.as_linear(hl) if mod is self.lm.model.embed_tokens else mod(hl))[:, 0]
+                unpadded = getattr(getattr(self.lm, "args", None), "text", None)
+                unpadded = getattr(unpadded, "unpadded_vocab_size", None)
+                if unpadded and unpadded < raw.shape[-1]:
+                    raw = raw[:, :unpadded]
+                return mx.argmax(raw, axis=-1)
+        return self._pick(self._head(hl), g, temp, budget)
 
     def _launch(self, cache, x: mx.array, g, temp: float, budget, filling: List[dict], lru, lru_key) -> mx.array:
         """The next step: a plain decode step, or, while a prompt is being prefilled (``filling``), a
@@ -1919,9 +2138,14 @@ class HybridBatchEngine(BatchEngine):
             return
         if not self._room_for_copy(lru, len(r.prompt)):
             return
-        lru.insert_cache(lru_key, list(r.prompt[:cp]), copy.deepcopy(c), cache_type=kind)
+        from . import state_codec
+
+        # Encode recurrent states once and share across memory LRU and DiskPromptCache (avoids double encode + 60 MB deepcopy).
+        packed, _ = state_codec.encode_prompt_cache(c)
+        lru_copy = [x if getattr(x, "_int8_g32_slots", None) else copy.deepcopy(x) for x in packed]
+        lru.insert_cache(lru_key, list(r.prompt[:cp]), lru_copy, cache_type=kind)
         if kind == "system" and self.disk is not None:
-            self.disk.save(list(r.prompt[:cp]), c)
+            self.disk.save(list(r.prompt[:cp]), packed)
         if os.environ.get("LOCALS_PREFILL_LOG"):
             print(f"[checkpoint] {kind} at {cp} (mixed; disk {'on' if self.disk is not None else 'off'})", flush=True)
 
@@ -2114,7 +2338,7 @@ class HybridBatchEngine(BatchEngine):
                     longest = max(len(q.prompt) + len(q.out) for q in rows)
                     kv = self._kv_bytes_per_token()
                     self._trim_for(lru, (len(r.prompt) + len(r.out)) * kv + len(rows) * longest * kv // self._kv_layers + (512 << 20))
-                    row = [c.extract(i) for c in cache]
+                    row = [extract_multipole_row(c, i) if isinstance(c, BatchKVCache) else c.extract(i) for c in cache]
                 for c in row:  # own copies: a row view would pin the whole batch buffer
                     if isinstance(c, ArraysCache):
                         c.cache = [None if a is None else a + 0 for a in c.cache]
@@ -2520,8 +2744,8 @@ class HybridBatchEngine(BatchEngine):
                 # padding read, which waits for the GPU, only with a span: the pipeline drains for it anyway)
                 # (Inkling 2 from 2 tokens: a pass over two is 45 ms where two steps are 60)
                 span = 2 if self._inkling() else 3
-                solo_next = ((len(rows[0].pend) >= span and self._solo_unpadded(cache)) or bool(self._solo_lookup_draft(rows[0], cache))
-                             or self._model_drafts(rows[0], cache))
+                solo_next = ((len(rows[0].pend) >= span and self._solo_unpadded(cache)) or self._model_drafts(rows[0], cache)
+                             or bool(self._solo_lookup_draft(rows[0], cache)))
         mx.synchronize()
         self.active = 0
         return BatchStats(time.perf_counter() - t0, prefill_s, steps, nrows, self.tokens_out)

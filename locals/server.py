@@ -337,8 +337,26 @@ class Server:
 
         mem = {"gpu_active_mb": mx.get_active_memory() / 1e6, "gpu_peak_mb": peak_memory() / 1e6,
                "gpu_cache_mb": mx.get_cache_memory() / 1e6, "rss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6}
-        out = {"model": self.model_id, "uptime_s": time.time() - self.t_start, "requests": self.requests, "errors": self.errors,
-               "active": list(self._active.values()), "memory": mem, "engines": {}}
+        style = efforts = tool_fmt = None
+        for e, svc in self._svc.items():
+            from . import formats
+
+            tok = getattr(svc, "tokenizer", None)
+            if e in self._fmt:
+                fmt, style = self._fmt[e]
+                tool_fmt = fmt.name
+            elif tok is not None:
+                style = formats.thinking_style(tok)
+                tool_fmt = formats.detect(tok).name
+            if tok is not None:
+                efforts = formats.reasoning_efforts(formats.chat_template(tok))
+                if efforts == [] and style == "effort":
+                    efforts = ["none", "low", "medium", "high"]
+            break
+        out = {"model": self.model_id, "short": self.short, "uptime_s": time.time() - self.t_start,
+               "requests": self.requests, "errors": self.errors,
+               "thinking_default": self.thinking, "thinking_style": style, "reasoning_efforts": efforts,
+               "tool_call_format": tool_fmt, "active": list(self._active.values()), "memory": mem, "engines": {}}
         for e in self.engines:
             d = dict(self.per_engine[e])
             svc = self._svc.get(e)
@@ -986,13 +1004,19 @@ class Server:
         d["completion_tokens"] += out_tokens
         d["forced_tokens"] += getattr(r, "forced", 0) or 0
         d["passes"] += getattr(r, "passes", 0) or 0
-        d["decode_s"] += max(0.0, job.t_done - job.t_submit)
+        wall_dt = max(1e-9, job.t_done - job.t_submit)
+        t_first = getattr(job, "t_first", 0.0) or 0.0
+        has_ttft = t_first > 0.0 and t_first >= job.t_submit
+        ttft = (t_first - job.t_submit) if has_ttft else 0.0
+        dec_dt = max(1e-9, job.t_done - t_first) if (has_ttft and out_tokens > 1) else wall_dt
+        dec_tps = ((out_tokens - 1) / dec_dt) if (has_ttft and out_tokens > 1) else (out_tokens / wall_dt)
+        d["decode_s"] += dec_dt
         d["tool_calls"] += calls
-        dt = max(1e-9, job.t_done - job.t_submit)
         usage = {"prompt_tokens": len(p["prompt"]), "completion_tokens": out_tokens, "total_tokens": len(p["prompt"]) + out_tokens,
                  "prompt_tokens_details": {"cached_tokens": job.cached},
                  "locals": {"engine": p["engine"], "forced_tokens": getattr(r, "forced", 0) or 0, "passes": getattr(r, "passes", 0) or 0,
-                           "constrained": p["regex"] is not None or p["schema"] is not None, "wall_s": time.perf_counter() - t0}}
+                           "constrained": p["regex"] is not None or p["schema"] is not None, "wall_s": time.perf_counter() - t0,
+                           "ttft_s": ttft, "decode_tok_s": dec_tps}}
         drafted = getattr(r, "drafted", None)  # (one request alone: tokens kept of those drafted, and the passes)
         if drafted:
             usage["locals"]["drafts"] = {"kept": drafted[0], "drafted": drafted[1], "passes": drafted[2]}
@@ -1002,8 +1026,9 @@ class Server:
         tries = getattr(r, "md_tries", None)
         if tries:  # (the draft model asked, the times it was sure of no token, the times it was set aside for a while)
             usage["locals"].setdefault("drafts", {}).setdefault("model", {}).update({"tries": tries[0], "unsure": tries[1], "pauses": tries[2]})
-        self.log(f"[{p['engine']}] prompt {len(p['prompt'])} ({job.cached} cached)  out {out_tokens} tok"
-                 f"{'  forced ' + str(getattr(r, 'forced', 0)) if getattr(r, 'forced', 0) else ''}  {out_tokens / dt:.0f} tok/s"
+        ttft_str = f"  ttft {ttft:.2f}s" if has_ttft else ""
+        self.log(f"[{p['engine']}] prompt {len(p['prompt'])} ({job.cached} cached){ttft_str}  out {out_tokens} tok"
+                 f"{'  forced ' + str(getattr(r, 'forced', 0)) if getattr(r, 'forced', 0) else ''}  {dec_tps:.0f} tok/s"
                  f"  {calls} call(s)  finish={job.finish}" + (f"  stopped={stopped}" if stopped else "")
                  + (f"  drafts {drafted[0]}/{drafted[1]} in {drafted[2]} passes" if drafted else ""))
         return usage
@@ -1697,8 +1722,10 @@ def make_handler(server: Server, ollama_root: bool = False):
                                    "version": __version__, "build": BUILD_ID})
             if path in ("/stats", "/v1/stats"):
                 return self._json(server.stats())
-            if path == "/":
-                body = STATUS_HTML.encode()
+            if path in ("/", "/ui", "/chat", "/status"):
+                from .web_ui import WEB_UI_HTML
+
+                body = (STATUS_HTML if path == "/status" else WEB_UI_HTML).encode()
                 self.send_response(200)
                 self._cors()
                 self.send_header("Content-Type", "text/html; charset=utf-8")

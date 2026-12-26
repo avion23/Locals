@@ -93,3 +93,48 @@ def test_a_system_prompts_snapshot_comes_back_as_before(tmp_path):
     disk.save([1, 2, 3, 4, 5, 6], _state())
     small = chain_cache(max_size=10, max_bytes=8)
     assert disk.restore(small, "m", [1, 2, 3, 4, 5, 6, 7]) == 6
+
+
+
+def test_int8_recurrent_state_codec_in_chain_cache_and_disk_cache(tmp_path):
+    import mlx.core as mx
+    from locals import state_codec
+    from locals.hybrid_batch import DiskPromptCache
+
+    gdn = ArraysCache(2)
+    gdn[0] = mx.zeros((1, 3, 64), dtype=mx.bfloat16)
+    gdn[1] = mx.random.normal((1, 4, 64, 64), key=mx.random.key(91)).astype(mx.float32) * 0.5
+    mx.eval(gdn.state)
+    raw_bytes = gdn[1].nbytes  # 65,536 bytes
+
+    lru = chain_cache(max_size=10, max_bytes=1 << 30)
+    lru.insert_cache("m", [10, 20, 30], [gdn], cache_type="system")
+    # Caller live tensor stays float32; stored entry is 3.765x compressed (34 bytes per 32 floats)
+    assert gdn[1].dtype == mx.float32
+    expected_packed = (gdn[1].size // 32) * 34
+    assert lru.nbytes == gdn[0].nbytes + expected_packed and expected_packed < raw_bytes // 3
+
+    restored, tail = lru.fetch_nearest_cache("m", [10, 20, 30, 40])
+    assert tail == [40] and restored[0][1].dtype == mx.float32 and restored[0][1].shape == (1, 4, 64, 64)
+    assert float(mx.max(mx.abs(restored[0][1] - gdn[1])).item()) < 0.02
+
+    # DiskPromptCache round-trip via restore() and load(), plus zero & NaN block invariants
+    disk = DiskPromptCache(tmp_path / "prompts", 1.0)
+    disk.save([10, 20, 30], [gdn], kind="user")
+    loaded_c, n_tok = disk.load([10, 20, 30, 40])
+    assert n_tok == 3 and loaded_c[0][1].dtype == mx.float32
+    assert float(mx.max(mx.abs(loaded_c[0][1] - gdn[1])).item()) < 0.02
+
+    lru2 = chain_cache(max_size=10, max_bytes=1 << 30)
+    assert disk.restore(lru2, "m", [10, 20, 30, 40]) == 3
+    assert lru2.nbytes == gdn[0].nbytes + expected_packed
+    fetched2, _ = lru2.fetch_nearest_cache("m", [10, 20, 30, 40])
+    assert fetched2[0][1].dtype == mx.float32 and float(mx.max(mx.abs(fetched2[0][1] - gdn[1])).item()) < 0.02
+
+    z_rt = state_codec.decode_array(state_codec.encode_array(mx.zeros((1, 1024), dtype=mx.float32)))
+    nan_blk = mx.concatenate([mx.ones((1, 31), dtype=mx.float32), mx.array([[float("nan")]], dtype=mx.float32),
+                              mx.ones((1, 992), dtype=mx.float32)], axis=-1)
+    nan_rt = state_codec.decode_array(state_codec.encode_array(nan_blk))
+    mx.eval(z_rt, nan_rt)
+    assert float(mx.max(mx.abs(z_rt)).item()) == 0.0
+    assert bool(mx.all(mx.isnan(nan_rt[0, :32])).item()) and mx.allclose(nan_rt[0, 32:], mx.ones((992,)), atol=1e-2)
