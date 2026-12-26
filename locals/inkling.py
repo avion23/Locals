@@ -2468,14 +2468,15 @@ class FusedText(ink.TextModel):
                 keys, values = _kv_update_ring(kv, ko, vo)
             else:
                 keys, values = kv.update_and_fetch(ko, vo)
-        is_q8 = not is_split and isinstance(keys, tuple)
-        S = (P_len + tail_len) if is_split else (0 if is_q8 else keys.shape[2])
+        is_dyadic = not is_split and getattr(kv, "_is_dyadic", False)
+        is_q8 = not is_split and not is_dyadic and isinstance(keys, tuple)
+        S = (P_len + tail_len) if is_split else (0 if (is_q8 or is_dyadic) else keys.shape[2])
         mma_hd, mma_max_m, mma_max_g = 128, 8, 4
-        use_seq_mma = (not is_split and not is_q8 and ATTEND_MMA and seq and 2 <= M <= mma_max_m and S >= M and qo.shape[-1] == mma_hd
+        use_seq_mma = (not is_split and not is_q8 and not is_dyadic and ATTEND_MMA and seq and 2 <= M <= mma_max_m and S >= M and qo.shape[-1] == mma_hd
                        and qo.dtype in (mx.bfloat16, mx.float16)
                        and A.n_heads % A.n_kv_heads == 0 and 1 <= A.n_heads // A.n_kv_heads <= mma_max_g
                        and _mma_layout_ok())
-        use_tiled_mma = (not is_split and not is_q8 and _tiled_enabled() and seq and 2 <= M <= SEQ_MAX and qo.shape[-1] >= 32
+        use_tiled_mma = (not is_split and not is_q8 and not is_dyadic and _tiled_enabled() and seq and 2 <= M <= SEQ_MAX and qo.shape[-1] >= 32
                          and qo.shape[-1] % 8 == 0 and qo.shape[-1] <= 256
                          and qo.dtype in (mx.bfloat16, mx.float16, mx.float32)
                          and A.n_heads % A.n_kv_heads == 0 and _mma_layout_ok())
@@ -2483,6 +2484,10 @@ class FusedText(ink.TextModel):
         full_coalesced = qo.shape[-1] >= 128
         if is_split:
             pass
+        elif is_dyadic:
+            g = gate[:, gate_at : gate_at + qo.shape[1] * qo.shape[2]]
+            a = kv.attend(qo, bias, sinks, scale=A.scale, seq=seq)
+            a = (a.reshape(M, -1).astype(_F32) * mx.sigmoid(g.astype(_F32))).astype(g.dtype)
         elif is_q8:
             # A full layer's keys and values in 8 bits (locals/qkv.py): a token a row is attended to in place, the
             # distance's bias and the row's sink in the kernel; a text's few tokens read them unpacked.
@@ -2633,7 +2638,11 @@ def fuse(model) -> int:
     # conversation's state is 0.84 GB where it was 1.26, its prompt is read at 270 tokens/s where it was 244, a step
     # takes 35.9 ms where it took 36.7, and the next token is the same at 48 of 48 places (mean KL 0.0012); 110,592
     # tokens fit beside the weights on a 24 GB Mac where 64,512 did. LOCALS_KV_BITS=16 keeps bfloat16.
-    if os.environ.get("LOCALS_KV_BITS", "8") != "16" and text.args.head_dim == 128:
+    if os.environ.get("LOCALS_DYADIC_KV", "0") == "1" and text.args.head_dim == 128:
+        from .dyadic_kv import DyadicConfig
+
+        object.__setattr__(model, "dyadic_kv_cfg", DyadicConfig.from_env(l_ctx=1048576, window_blocks=16, hadamard_v=True))
+    elif os.environ.get("LOCALS_KV_BITS", "8") != "16" and text.args.head_dim == 128:
         object.__setattr__(model, "kv8", True)
     object.__setattr__(model, "prefill_chunk_tokens", PREFILL_CHUNK)
     object.__setattr__(model, "prefill_scores", None)

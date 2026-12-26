@@ -317,13 +317,16 @@ class Attention(nn.Module):
         gate, sinks = self.gate_proj(xq), self.sink_proj(xq)
 
         q, k, v = q.transpose(0, 2, 1, 3), k.transpose(0, 2, 1, 3), v.transpose(0, 2, 1, 3)
-        if kv_cache is not None:
-            k, v = kv_cache.update_and_fetch(k, v)
-            if isinstance(k, tuple):  # (8-bit keys and values, locals/qkv.py: a pass over a prompt reads them unpacked)
-                from ..qkv import dequantized
+        if kv_cache is not None and getattr(kv_cache, "_is_dyadic", False):
+            out = kv_cache.update_and_attend(q, k, v, bias, sinks, scale=self.scale)
+        else:
+            if kv_cache is not None:
+                k, v = kv_cache.update_and_fetch(k, v)
+                if isinstance(k, tuple):  # (8-bit keys and values, locals/qkv.py: a pass over a prompt reads them unpacked)
+                    from ..qkv import dequantized
 
-                k, v = dequantized(k).astype(q.dtype), dequantized(v).astype(q.dtype)
-        out = self._attend(q, k, v, bias, sinks, kv_cache)
+                    k, v = dequantized(k).astype(q.dtype), dequantized(v).astype(q.dtype)
+            out = self._attend(q, k, v, bias, sinks, kv_cache)
         out = out.reshape(B, L, -1).astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))
         out = self.o_proj(out.astype(gate.dtype))
         overlay_B = getattr(self, "overlay_B", None)
@@ -878,6 +881,16 @@ class Model(nn.Module):
         every entry is of a kind Locals's batches already merge, pad and trim.)"""
         window = self.args.text.sliding_window_size
         full = KVCache
+        dyadic_cfg = getattr(self, "dyadic_kv_cfg", None)
+        if dyadic_cfg is not None:
+            from ..dyadic_kv import DyadicKVCache
+
+            ring_size = window + RING_SLACK if window >= RING_MIN_WINDOW else window
+            own = []
+            for v_idx, layer in enumerate(self.model.language_model.visits):
+                own.append(RotatingKVCache(max_size=ring_size) if layer.sliding else DyadicKVCache(dyadic_cfg, visit_idx=v_idx))
+                own.append(ArraysCache(4))
+            return own + (self.mtp.make_cache() if "mtp" in self and not getattr(self, "draft_off", False) else [])
         if getattr(self, "kv8", False):  # (the full layers' keys and values in 8 bits: locals/qkv.py, LOCALS_KV_BITS=8)
             from ..qkv import QuantizedKVCache8 as full
         ring_size = window + RING_SLACK if window >= RING_MIN_WINDOW else window

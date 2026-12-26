@@ -14,6 +14,7 @@ and settings involved.
 | [Prompt cache](prompt-cache/README.md) | How conversations are kept between requests: checkpoints, the reply checkpoint, eviction, the disk cache, memory sizing |
 | [Constrained decoding](decoding/README.md) | JSON schemas and regular expressions as token automata on the GPU, forced spans, budgets, tool-call formats of each model family, thinking modes, the library API |
 | [Runtime and kernels](runtime/README.md) | Loading models, compute precision, fused layers, the Metal kernels for small batches, autotuning, model names and checks |
+| [Dyadic-Compensated Sparse KV](runtime/dyadic-sparse-kv.md) | First-principles v2 specification and Inkling-2-Mini / Absorbed-MLA implementation (`locals/dyadic_kv.py`) |
 | [Inkling 2 Mini](runtime/README.md#inkling-2-mini-modelsinkling2_looppy-inklingpy) | Thinking Machines' looped mixture of experts on a 24 GB Mac: the build, its kernels, experts read once for the rows that share them, the draft model, walked grammars, long conversations, numbers |
 | [Qwen4-35B-A3B](runtime/README.md#qwen4-35b-a3b-modelsqwen4_moepy-qwen4_fastpy) | Alibaba's 35B mixture of experts on a 24 GB Mac: the build, the n-gram table on the SSD, its kernels, batches, the drafting head, numbers |
 | [ZAYA1.5-8B-Diffusion](runtime/README.md#zaya15-8b-diffusion-modelszayapy-zaya_fastpy) | Zyphra's model that drafts its own tokens: the build, the canvas, its kernels, when drafting pays on a Mac, numbers |

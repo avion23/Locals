@@ -1861,13 +1861,15 @@ class HybridBatchEngine(BatchEngine):
             # (Inkling 2's and Qwen4's grammars are walked, and their forced spans and drafts still go in one pass)
             if family not in ("inkling2_loop", "qwen4_moe") or getattr(self, "_walk", None) is None:
                 return False
+            from .dyadic_kv import BatchDyadicKVCache as DyB
             from .qkv import BatchQuantizedKVCache as Q8  # (its full layers' keys and values in 8 bits, LOCALS_KV_BITS=8)
 
-            return all(type(c) in (BatchKVCache, SharedBatchSplitKVCache, ArraysCache, BatchRotatingKVCache, Q8) for c in cache)
+            return all(type(c) in (BatchKVCache, SharedBatchSplitKVCache, ArraysCache, BatchRotatingKVCache, Q8, DyB) for c in cache)
         if family == "inkling2_loop":  # (its windows are rewound: locals/inkling.py)
+            from .dyadic_kv import BatchDyadicKVCache as DyB
             from .qkv import BatchQuantizedKVCache as Q8
 
-            if any(type(c) not in (BatchKVCache, SharedBatchSplitKVCache, ArraysCache, BatchRotatingKVCache, Q8) for c in cache):
+            if any(type(c) not in (BatchKVCache, SharedBatchSplitKVCache, ArraysCache, BatchRotatingKVCache, Q8, DyB) for c in cache):
                 return False
         elif any(type(c) not in (BatchKVCache, SharedBatchSplitKVCache, ArraysCache) for c in cache):
             # sliding-window layers (Gemma, Flint) and 8-bit ones (locals/qkv.py) are not rewound, which a draft needs
