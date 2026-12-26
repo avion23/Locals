@@ -325,7 +325,13 @@ class Attention(nn.Module):
                 k, v = dequantized(k).astype(q.dtype), dequantized(v).astype(q.dtype)
         out = self._attend(q, k, v, bias, sinks, kv_cache)
         out = out.reshape(B, L, -1).astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))
-        return self.o_proj(out.astype(gate.dtype))
+        out = self.o_proj(out.astype(gate.dtype))
+        overlay_B = getattr(self, "overlay_B", None)
+        if overlay_B is not None:
+            from ..inkling_overlay import project_out_rank_k
+
+            out = project_out_rank_k(out.astype(mx.float32), overlay_B, getattr(self, "overlay_s", 0.0)).astype(out.dtype)
+        return out
 
     def _attend(self, q, k, v, bias, sinks, cache) -> mx.array:
         B, _, L, _ = q.shape
@@ -457,7 +463,13 @@ class SparseMoeBlock(nn.Module):
         inds, weights = self.gate(x)
         y = (self.experts(x, inds).astype(mx.float32) * weights[..., None]).sum(axis=-2)
         # (a build with an adapter has ``ablate``: the direction the experts' output is cleared of, Model.__init__)
-        return without(y, getattr(self, "ablate", None)).astype(x.dtype)
+        y = without(y, getattr(self, "ablate", None))
+        overlay_B = getattr(self, "overlay_B", None)
+        if overlay_B is not None:
+            from ..inkling_overlay import project_out_rank_k
+
+            y = project_out_rank_k(y, overlay_B, getattr(self, "overlay_s", 0.0))
+        return y.astype(x.dtype)
 
 
 class DepthInput(nn.Module):

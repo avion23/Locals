@@ -2530,6 +2530,11 @@ class FusedText(ink.TextModel):
                 a = A._attend(qo[:, :, None, :], keys, values, bias[:, None], sinks[:, None], kv)
             a = (a.reshape(M, -1).astype(_F32) * mx.sigmoid(g.astype(_F32))).astype(g.dtype)
         a = A.o_proj(a)
+        overlay_B = getattr(A, "overlay_B", None)
+        if overlay_B is not None:
+            from .inkling_overlay import project_out_rank_k
+
+            a = project_out_rank_k(a.astype(_F32), overlay_B, getattr(A, "overlay_s", 0.0)).astype(a.dtype)
 
         boundary = layer.is_block_boundary
         if boundary:
@@ -2557,8 +2562,29 @@ class FusedText(ink.TextModel):
             ys = _scatter_unsort(E.down_proj(hidden, by, sorted_indices=True), back, inds.shape)
         else:
             ys = E.down_proj(act(E.gate_up_proj(mlp_in, inds), E.gate_softcap, E.up_softcap), inds)
-        # (a build with an adapter: the experts' sum without its layer's direction, ``mlp.ablate``)
-        x, ms = combine(ys, weights, st[3], c.mlp_taps, resid, seq, getattr(layer.mlp, "ablate", None))
+        mlp_overlay_B = getattr(layer.mlp, "overlay_B", None)
+        if mlp_overlay_B is not None:
+            from .inkling_overlay import project_out_rank_k
+
+            y_sum = (ys.reshape(M, weights.shape[-1], D).astype(_F32) * weights[..., None]).sum(axis=-2)
+            ablate = getattr(layer.mlp, "ablate", None)
+            if ablate is not None:
+                y_sum = ink.without(y_sum, ablate)
+            y_sum = project_out_rank_k(y_sum, mlp_overlay_B, getattr(layer.mlp, "overlay_s", 0.0))
+            y_sum = y_sum.astype(ys.dtype).astype(_F32)
+            if seq:
+                win = mx.concatenate([st[3], y_sum[None]], axis=1)[0]
+                r_idx = mx.arange(M)
+                lags = win[r_idx[:, None] + mx.arange(4)[None, :]]
+                ms = win[r_idx[:, None] + mx.arange(1, 4)[None, :]]
+            else:
+                lags = mx.concatenate([st[3], y_sum[:, None, :]], axis=1)
+                ms = lags[:, 1:, :]
+            h = ((lags * c.mlp_taps.T[None]).sum(axis=1) + y_sum) * 0.4472135955
+            x = (resid + h.astype(ys.dtype).astype(_F32)).astype(ys.dtype)
+        else:
+            # (a build with an adapter: the experts' sum without its layer's direction, ``mlp.ablate``)
+            x, ms = combine(ys, weights, st[3], c.mlp_taps, resid, seq, getattr(layer.mlp, "ablate", None))
         states = (ks, vs, cs, ms)
         for i, a in enumerate(states):  # (of a text's tokens: the state after each; the last is the cache's)
             conv[i] = a[M - 1 :] if seq else a
@@ -2587,6 +2613,10 @@ def fuse(model) -> int:
     text = getattr(getattr(model, "model", None), "language_model", None)
     if not isinstance(text, ink.TextModel) or isinstance(text, FusedText):
         return 0
+    if os.environ.get("LOCALS_INKLING_OVERLAY"):
+        from .inkling_overlay import apply_overlay_from_env
+
+        apply_overlay_from_env(model)
     text.__class__ = FusedText
     for layer in text.layers:  # (the reference's passes over a prompt's chunks: attention's weights in one kernel)
         layer.self_attn.soft = soft
