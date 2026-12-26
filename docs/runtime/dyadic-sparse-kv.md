@@ -157,7 +157,12 @@ Disabled by default (zero change to stock `kv8` / `bf16` behavior). Enable with 
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `LOCALS_DYADIC_KV` | `0` | Enable `DyadicKVCache` on Inkling global visits (`1` = on) |
+| `LOCALS_DYADIC_KV` | `0` | `0` = off; `1`/`v2` = `DyadicKVCache` (v2); `qjl` = `QjlFenwickKVCache` |
+| `LOCALS_QJL_FENWICK` | `0` | Alternate opt-in toggle for `QjlFenwickKVCache` (`1` = on) |
+| `LOCALS_QJL_SKETCH_BITS` | `1` | QJL micro-tile sketch width: `1` (18 B/tile) or `2` (34 B/tile Lloyd-Max) |
+| `LOCALS_QJL_W` | `16` | Hot tail window in 64-token chunks (`16 * 64 = 1024` for Inkling) |
+| `LOCALS_QJL_P` | `32` | Sub-block retrieval budget per KV head |
+| `LOCALS_QJL_ETA` | `1.0` | Fenwick residual bucket inclusion weight (`0.0` or `1.0`) |
 | `LOCALS_DYADIC_BITS` | `4` | Evicted block quantization bit width (`4` or `8`) |
 | `LOCALS_DYADIC_GROUP` | `32` | Quantization group size (`16` or `32`) |
 | `LOCALS_DYADIC_SINK` | `16` | Exact sink prefix tokens `S` |
@@ -168,10 +173,24 @@ Disabled by default (zero change to stock `kv8` / `bf16` behavior). Enable with 
 | `LOCALS_DYADIC_DELTA_MAX` | `3.0` | Padé saturation ceiling `Delta_max` |
 | `LOCALS_DYADIC_HADAMARD` | `1` | Online self-inverse `H_32` on cached values (`1` = on, `0` = off) |
 
-## 4. Verification
+## 4. QJL-Fenwick (`locals/qjl_fenwick.py`)
+
+Opt-in alternative activated with `LOCALS_DYADIC_KV=qjl`, `LOCALS_QJL_FENWICK=1`, or `start-locals.sh --qjl-fenwick [--qjl-bits 1|2]`:
+
+- **Step 0 (Init):** Deterministic Rademacher signs per `(visit_idx, layer_idx)`, exact orthonormal `Q(u) = (1/sqrt(128)) FWHT_128(eps * u)`, low-drift RoPE mask `J_sig = {m : 3 * theta_m < pi/2}` (identity on NoPE Inkling), and MLA SVD subspace `V_64` with cosine virtual groups `G_v`.
+- **Step 1 (Hot Ring):** Pre-allocated circular ring buffer for `[S + M*C, n)` (capacity `W*C + C`) giving O(1) in-place decode appends with zero `mx.concatenate`. `M = max(0, ceil((n - S) / C) - W)`.
+- **Step 2 (Chunk Finalization, `C=64, B=16, a=4`):**
+  - Compact KIVI asymmetric 3-bit packing (`32` values -> `3` `uint32` words, zero wasted bits): per-channel keys `(B, H_kv, M, D, 6)` + per-token group-32 values `(B, H_kv, M, 64, D/32 * 3)` with FP16 `(l, alpha)` and constant-vector `h == l` guard.
+  - SoA QJL micro-tile sketches (`16` tiles/chunk): 1-bit `18 B/tile` (`uint4` sign + FP16 `gamma`) or 2-bit Lloyd-Max `34 B/tile` (`+ uint4` mag, `tau_2 = 0.9816 * sqrt(L2_sq / 128)`, unbiased `gamma_2`).
+  - Contiguous GPU FP32 Fenwick carry-stack (`MAX_BITS = 24` roots).
+- **Step 3 (POPCNT Router):** 4-bit bit-sliced query planes scored by native hardware `popcount(uint)` Metal kernel `locals_qjl_popcnt_scan` (`SKETCH_BITS = 1 | 2`), followed by shared `Top_{k_s}` + per-head `Top_{k_g}` + rotating round-robin `order_RR^t = ((t + h) mod G)` (and union dedup for MLA).
+- **Step 4 (Fused GQA-Shared Split-K Decode):** Unique enclosing Fenwick root `r = 31 - clz32(i ^ M)`, exact subtraction with `count_D > 0` guard (`Delta_D = 0`), and `locals_qjl_fenwick_decode` reading each BF16 ring row and KIVI-3 retrieved row once per KV head with in-register 3-bit unpacking, arithmetic `R_bias` on both hot and retrieved tokens, Fenwick residual streaming (`eta_g in {0, 1}`), Inkling `sinks`, `fast::exp`, and optional fused `* sigmoid(gate)`.
+- **Step 5 (Integration):** Independent `visit_idx` isolation in `inkling2_loop.py`, `BatchQjlFenwickCache` registered in `mlx_lm.models.cache` and `hybrid_batch._solo_ok`, and `QjlFenwickMLACache` for absorbed MLA.
+
+## 5. Verification
 
 ```bash
-/Users/avion/.local/share/uv/tools/locals/bin/python -m pytest tests/test_dyadic_kv.py -v
+/Users/avion/.local/share/uv/tools/locals/bin/python -m pytest tests/test_qjl_fenwick.py tests/test_dyadic_kv.py -v
 ```
 
-Covers partition conservation, Hadamard orthogonality & offline conjugation helpers, affine `Q_4`/`Q_8`, `psi(Delta)` $C^1$ continuity, Dirichlet positivity, SO(2) variance limits, UCB routing, dyadic carry-tree overflow-free merges & zero-DRAM subtraction, Padé gradients, `DyadicKVCache` multi-visit isolation & `trim()` safety, `DyadicMLACache` (Step 8B), `locals_dyadic_flash_decode` Metal kernel parity (`< 1e-4`), and Step 8A `g` calibration KL reduction.
+`dyadic_kv.py` v2 also uses Chan's parallel Welford monoid `(m, mean, M2)` in `DyadicCarryTree` (eliminating `E[X^2] - E[X]^2` catastrophic cancellation), batched per-query bucket logits in `_attend_subchunk_evicted`, and no dead `_QuantBlock` / `tune_gamma` code.

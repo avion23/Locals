@@ -881,6 +881,20 @@ class Model(nn.Module):
         every entry is of a kind Locals's batches already merge, pad and trim.)"""
         window = self.args.text.sliding_window_size
         full = KVCache
+        qjl_cfg = getattr(self, "qjl_fenwick_cfg", None)
+        if qjl_cfg is not None:
+            from ..qjl_fenwick import QjlFenwickKVCache
+
+            ring_size = window + RING_SLACK if window >= RING_MIN_WINDOW else window
+            own = []
+            for v_idx, layer in enumerate(self.model.language_model.visits):
+                own.append(
+                    RotatingKVCache(max_size=ring_size)
+                    if layer.sliding
+                    else QjlFenwickKVCache(qjl_cfg, visit_idx=v_idx, layer_idx=v_idx)
+                )
+                own.append(ArraysCache(4))
+            return own + (self.mtp.make_cache() if "mtp" in self and not getattr(self, "draft_off", False) else [])
         dyadic_cfg = getattr(self, "dyadic_kv_cfg", None)
         if dyadic_cfg is not None:
             from ..dyadic_kv import DyadicKVCache

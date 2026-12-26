@@ -81,7 +81,8 @@ More in [Constrained decoding](../docs/decoding/README.md).
 | `norm_kernel.py` | Fused residual add and RMS norm |
 | `attention.py` | Ragged batch decode attention: one kernel launch for all rows |
 | `multipole_kv.py` | Causal 1D multipole tree (`O(log T)`) KV compaction for speculative draft heads (Inkling DSpark, Qwen4 MTP), keeping exact sinks, parallel-axis 2nd-cumulant cells, and an exact tail for `O(1)` rewind |
-| `dyadic_kv.py` | Dyadic-compensated sparse RoPE (GQA) & Absorbed-MLA KV cache v2 (`DyadicKVCache`, `BatchDyadicKVCache`, `DyadicMLACache`, online `H_32`, Padé 2nd-order cumulant, `locals_dyadic_flash_decode`) |
+| `dyadic_kv.py` | Dyadic-compensated sparse RoPE (GQA) & Absorbed-MLA KV cache v2 (`DyadicKVCache`, `BatchDyadicKVCache`, `DyadicMLACache`, Chan Welford carry-tree, online `H_32`, Padé 2nd-order cumulant, `locals_dyadic_flash_decode`) |
+| `qjl_fenwick.py` | QJL-Fenwick sparse KV cache (`QjlFenwickKVCache`, `BatchQjlFenwickCache`, `QjlFenwickMLACache`, KIVI-3 compact pack, 18 B/34 B QJL micro-tile sketches, `locals_qjl_popcnt_scan`, fused GQA-shared Split-K `locals_qjl_fenwick_decode`) |
 | `defaults.py` | The tested models, their short names, the default for this Mac's memory, size checks before a download |
 | `presets/` | Kernel tuning results shipped with the package (one preset, for the `applegpu_g14s` GPU architecture), so a first start on such a GPU skips most tuning |
 

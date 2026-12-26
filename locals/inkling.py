@@ -2486,8 +2486,11 @@ class FusedText(ink.TextModel):
             pass
         elif is_dyadic:
             g = gate[:, gate_at : gate_at + qo.shape[1] * qo.shape[2]]
-            a = kv.attend(qo, bias, sinks, scale=A.scale, seq=seq)
-            a = (a.reshape(M, -1).astype(_F32) * mx.sigmoid(g.astype(_F32))).astype(g.dtype)
+            if getattr(kv, "_is_qjl", False):
+                a = kv.attend(qo, bias, sinks, scale=A.scale, seq=seq, gate=g)
+            else:
+                a = kv.attend(qo, bias, sinks, scale=A.scale, seq=seq)
+                a = (a.reshape(M, -1).astype(_F32) * mx.sigmoid(g.astype(_F32))).astype(g.dtype)
         elif is_q8:
             # A full layer's keys and values in 8 bits (locals/qkv.py): a token a row is attended to in place, the
             # distance's bias and the row's sink in the kernel; a text's few tokens read them unpacked.
@@ -2638,7 +2641,12 @@ def fuse(model) -> int:
     # conversation's state is 0.84 GB where it was 1.26, its prompt is read at 270 tokens/s where it was 244, a step
     # takes 35.9 ms where it took 36.7, and the next token is the same at 48 of 48 places (mean KL 0.0012); 110,592
     # tokens fit beside the weights on a 24 GB Mac where 64,512 did. LOCALS_KV_BITS=16 keeps bfloat16.
-    if os.environ.get("LOCALS_DYADIC_KV", "0") == "1" and text.args.head_dim == 128:
+    dyadic_env = os.environ.get("LOCALS_DYADIC_KV", "0").strip().lower()
+    if (dyadic_env == "qjl" or os.environ.get("LOCALS_QJL_FENWICK", "0") == "1") and text.args.head_dim == 128:
+        from .qjl_fenwick import QjlFenwickConfig
+
+        object.__setattr__(model, "qjl_fenwick_cfg", QjlFenwickConfig.from_env(window_chunks=16, sink_tokens=4))
+    elif dyadic_env in ("1", "v2") and text.args.head_dim == 128:
         from .dyadic_kv import DyadicConfig
 
         object.__setattr__(model, "dyadic_kv_cfg", DyadicConfig.from_env(l_ctx=1048576, window_blocks=16, hadamard_v=True))

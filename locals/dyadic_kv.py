@@ -498,19 +498,19 @@ def score_blocks_ucb(
 
 @dataclass
 class DyadicNode:
-    """One dyadic tree node with exact Python-int counts/positions and FP32 vector moments."""
+    """One dyadic tree node with exact Python-int counts/positions and Chan Welford FP32 moments."""
 
     level: int
     m: int
     s_p: int
     a: int
     z: int
-    s_k: mx.array  # (B, H_kv, D) float32
+    mean_k: mx.array  # (B, H_kv, D) float32
     s_v: mx.array  # (B, H_kv, D_v) float32
-    s_k2: mx.array  # (B, H_kv, D) float32
+    m2_k: mx.array  # (B, H_kv, D) float32 (sum of squared deviations around mean_k)
 
     def clone(self) -> "DyadicNode":
-        return DyadicNode(self.level, self.m, self.s_p, self.a, self.z, self.s_k, self.s_v, self.s_k2)
+        return DyadicNode(self.level, self.m, self.s_p, self.a, self.z, self.mean_k, self.s_v, self.m2_k)
 
 
 @dataclass
@@ -524,10 +524,11 @@ class ResidualBucket:
     k_bar: mx.array  # (B, H_kv, D) float32
     v_bar: mx.array  # (B, H_kv, D_v) float32
     d2: mx.array  # (B, H_kv, D) float32
+    var_k: Optional[mx.array] = None  # (B, H_kv, D) float32 cancellation-free variance from Chan M2
 
 
 class DyadicCarryTree:
-    """Binary-carry stack of evicted block moments (<= floor(log2 b_t) + 1 nodes)."""
+    """Binary-carry stack of evicted block moments using Chan's parallel Welford monoid."""
 
     def __init__(self) -> None:
         self.nodes: List[DyadicNode] = []
@@ -543,40 +544,48 @@ class DyadicCarryTree:
 
     @property
     def nbytes(self) -> int:
-        return sum(n.s_k.nbytes + n.s_v.nbytes + n.s_k2.nbytes for n in self.nodes)
+        return sum(n.mean_k.nbytes + n.s_v.nbytes + n.m2_k.nbytes for n in self.nodes)
 
     def push_block(self, k_hat_block: mx.array, v_hat_block: mx.array, a_c: int, z_c: int) -> None:
-        """Push evicted block ``[a_c, z_c]`` (shape ``(B, H_kv, blk, D)``) and carry-merge."""
+        """Push evicted block ``[a_c, z_c]`` (shape ``(B, H_kv, blk, D)``) and Chan carry-merge."""
         blk = int(k_hat_block.shape[2])
         if z_c - a_c + 1 != blk:
             raise ValueError(f"block range [{a_c}, {z_c}] does not match len {blk}")
         kf = k_hat_block.astype(mx.float32)
         vf = v_hat_block.astype(mx.float32)
         s_p = blk * (a_c + z_c) // 2
+        mean_k = mx.mean(kf, axis=2)
+        diff = kf - mean_k[:, :, None, :]
+        m2_k = mx.sum(diff * diff, axis=2)
         node = DyadicNode(
             level=0,
             m=blk,
             s_p=s_p,
             a=a_c,
             z=z_c,
-            s_k=mx.sum(kf, axis=2),
+            mean_k=mean_k,
             s_v=mx.sum(vf, axis=2),
-            s_k2=mx.sum(kf * kf, axis=2),
+            m2_k=m2_k,
         )
         self.nodes.append(node)
         while len(self.nodes) >= 2 and self.nodes[-1].level == self.nodes[-2].level:
             r = self.nodes.pop()
             l = self.nodes.pop()
+            m_tot = l.m + r.m
+            inv_m = 1.0 / float(m_tot)
+            delta = r.mean_k - l.mean_k
+            mean_new = l.mean_k + delta * (float(r.m) * inv_m)
+            m2_new = l.m2_k + r.m2_k + (delta * delta) * (float(l.m) * float(r.m) * inv_m)
             self.nodes.append(
                 DyadicNode(
                     level=l.level + 1,
-                    m=l.m + r.m,
+                    m=m_tot,
                     s_p=l.s_p + r.s_p,
                     a=min(l.a, r.a),
                     z=max(l.z, r.z),
-                    s_k=l.s_k + r.s_k,
+                    mean_k=mean_new,
                     s_v=l.s_v + r.s_v,
-                    s_k2=l.s_k2 + r.s_k2,
+                    m2_k=m2_new,
                 )
             )
 
@@ -588,7 +597,7 @@ class DyadicCarryTree:
         block_size: int,
         sink_tokens: int,
     ) -> List[ResidualBucket]:
-        """Zero-DRAM subtraction ``M_(t,h) (-) B_(t,h)``.
+        """Zero-DRAM Chan-Welford subtraction ``M_(t,h) (-) B_(t,h)``.
 
         Args:
             selected_ids: ``(B, H_kv, k_eff)`` int32 block indices in ``[0, b_t)``.
@@ -601,49 +610,71 @@ class DyadicCarryTree:
             out: List[ResidualBucket] = []
             for nd in self.nodes:
                 inv = 1.0 / float(nd.m)
+                var_k = mx.maximum(nd.m2_k * inv, 0.0)
                 out.append(
                     ResidualBucket(
                         m=mx.full((b_sz, h_kv), float(nd.m), dtype=mx.float32),
                         p_bar=mx.full((b_sz, h_kv), float(nd.s_p) * inv, dtype=mx.float32),
                         a=nd.a,
                         z=nd.z,
-                        k_bar=nd.s_k * inv,
+                        k_bar=nd.mean_k,
                         v_bar=nd.s_v * inv,
-                        d2=nd.s_k2 * inv,
+                        d2=var_k + nd.mean_k * nd.mean_k,
+                        var_k=var_k,
                     )
                 )
             return out
 
         kf = selected_k_hat.astype(mx.float32)
         vf = selected_v_hat.astype(mx.float32)
-        blk_sk = mx.sum(kf, axis=3)  # (B, H_kv, k_eff, D)
+        blk_mean = mx.mean(kf, axis=3)  # (B, H_kv, k_eff, D)
+        blk_diff = kf - blk_mean[:, :, :, None, :]
+        blk_m2 = mx.sum(blk_diff * blk_diff, axis=3)  # (B, H_kv, k_eff, D)
         blk_sv = mx.sum(vf, axis=3)  # (B, H_kv, k_eff, D_v)
-        blk_sk2 = mx.sum(kf * kf, axis=3)  # (B, H_kv, k_eff, D)
         a_c = sink_tokens + selected_ids * block_size
         z_c = a_c + (block_size - 1)
         blk_sp = (block_size * (a_c + z_c) // 2).astype(mx.float32)
+        f_blk = float(block_size)
 
         out = []
         for nd in self.nodes:
             in_node = ((a_c >= nd.a) & (z_c <= nd.z)).astype(mx.float32)  # (B, H_kv, k_eff)
-            sub_cnt = mx.sum(in_node, axis=-1) * float(block_size)
+            n_sub_blk = mx.sum(in_node, axis=-1)
+            sub_cnt = n_sub_blk * f_blk
             m_rem = float(nd.m) - sub_cnt
             sub_sp = mx.sum(in_node * blk_sp, axis=-1)
-            sub_sk = mx.sum(in_node[..., None] * blk_sk, axis=2)
             sub_sv = mx.sum(in_node[..., None] * blk_sv, axis=2)
-            sub_sk2 = mx.sum(in_node[..., None] * blk_sk2, axis=2)
+
+            # Exact parallel Chan merge of the selected blocks inside node nd.
+            has_sub = n_sub_blk > 0.0
+            inv_n_sub = mx.where(has_sub, 1.0 / mx.maximum(n_sub_blk, 1.0), 0.0)
+            mu_sub = mx.sum(in_node[..., None] * blk_mean, axis=2) * inv_n_sub[..., None]
+            diff_sub = blk_mean - mu_sub[:, :, None, :]
+            m2_sub = mx.sum(in_node[..., None] * (blk_m2 + f_blk * (diff_sub * diff_sub)), axis=2)
+
+            # Exact Chan group subtraction from node nd.
             active = m_rem > 0.0
             safe_inv = mx.where(active, 1.0 / mx.maximum(m_rem, 1.0), 0.0)
             inv_d = safe_inv[..., None]
+            delta = mu_sub - nd.mean_k
+            scale_sub = (sub_cnt * safe_inv)[..., None]
+            k_bar = mx.where(active[..., None], nd.mean_k - delta * scale_sub, 0.0)
+            m2_rem = mx.where(
+                active[..., None],
+                mx.maximum(nd.m2_k - m2_sub - (delta * delta) * (float(nd.m) * scale_sub), 0.0),
+                0.0,
+            )
+            var_k = m2_rem * inv_d
             out.append(
                 ResidualBucket(
                     m=mx.maximum(m_rem, 0.0),
                     p_bar=(float(nd.s_p) - sub_sp) * safe_inv,
                     a=nd.a,
                     z=nd.z,
-                    k_bar=(nd.s_k - sub_sk) * inv_d,
+                    k_bar=k_bar,
                     v_bar=(nd.s_v - sub_sv) * inv_d,
-                    d2=mx.maximum((nd.s_k2 - sub_sk2) * inv_d, 0.0),
+                    d2=var_k + k_bar * k_bar,
+                    var_k=var_k,
                 )
             )
         return out
@@ -702,7 +733,7 @@ def compute_bucket_logits_and_values(
             )
         else:
             k_eff = bk.k_bar
-            sig2 = mx.maximum(bk.d2 - bk.k_bar * bk.k_bar, 0.0)
+            sig2 = bk.var_k if bk.var_k is not None else mx.maximum(bk.d2 - bk.k_bar * bk.k_bar, 0.0)
             q_rot = q_grp
         dot = tau * mx.sum(q_rot * k_eff[:, :, None, :], axis=-1)  # (B, H_kv, g_rep)
         var = (tau * tau) * mx.sum((q_rot * q_rot) * sig2[:, :, None, :], axis=-1)
@@ -984,38 +1015,6 @@ def attend_dyadic_reference(
 # ── Step 8A: Per-visit DyadicKVCache & BatchDyadicKVCache ────────────────────────────────
 
 
-@dataclass
-class _QuantBlock:
-    """One evicted quantized block (compact uint8 or packed uint4 + f16 affine params)."""
-
-    a: int
-    z: int
-    k_q: mx.array  # (B, H_kv, blk, D or D/2) uint8
-    k_s: mx.array  # (B, H_kv, blk, D/G) fp16
-    k_m: mx.array  # (B, H_kv, blk, D/G) fp16
-    v_q: mx.array
-    v_s: mx.array
-    v_m: mx.array
-    k_bar: mx.array  # (B, H_kv, D) fp32 router sketch
-    d2: mx.array  # (B, H_kv, D) fp32 router sketch
-    bits: int
-    group_size: int
-
-    def dequant(self) -> Tuple[mx.array, mx.array]:
-        kq = unpack_u4(self.k_q) if self.bits == 4 else self.k_q
-        vq = unpack_u4(self.v_q) if self.bits == 4 else self.v_q
-        kh = dequantize_affine(kq, self.k_s, self.k_m, group_size=self.group_size, dtype=mx.float32)
-        vh = dequantize_affine(vq, self.v_s, self.v_m, group_size=self.group_size, dtype=mx.float32)
-        return kh, vh
-
-    @property
-    def nbytes(self) -> int:
-        return sum(
-            a.nbytes
-            for a in (self.k_q, self.k_s, self.k_m, self.v_q, self.v_s, self.v_m, self.k_bar, self.d2)
-        )
-
-
 _SLAB_GROW_BLOCKS = 32
 
 
@@ -1288,9 +1287,6 @@ class DyadicKVCache(_BaseCache):
             k_ret = sel_k_hat.reshape(b_sz, h_kv, k_eff * blk, d)
             v_ret = sel_v_hat.reshape(b_sz, h_kv, k_eff * blk, d)
             buckets = self._tree.subtract_selected_blocks(top_ids, sel_k_hat, sel_v_hat, blk, self.cfg.sink_tokens)
-            b_logits, b_vals = compute_bucket_logits_and_values(
-                q_mid_0, buckets, t_mid, scale, self.cfg, self.inv_freqs, gain_override=self.gain
-            )
             if self.inv_freqs is not None and k_eff > 0:
                 a_sel = self.cfg.sink_tokens + top_ids * blk
                 rp = (a_sel[..., None] + mx.arange(blk, dtype=mx.int32)).reshape(b_sz, h_kv, k_eff * blk).astype(mx.float32)
@@ -1301,8 +1297,7 @@ class DyadicKVCache(_BaseCache):
         else:
             k_ret_eff = mx.zeros((b_sz, h_kv, 0, d), dtype=mx.float32)
             v_ret = k_ret_eff
-            b_logits = mx.zeros((b_sz, h_q, 0), dtype=mx.float32)
-            b_vals = k_ret_eff
+            buckets = []
 
         if self.inv_freqs is not None:
             k_hot_eff = apply_rope(k_hot, mx.array(hot_pos, dtype=mx.float32), self.inv_freqs, inverse=False, interleaved=self.cfg.rope_interleaved)
@@ -1324,19 +1319,64 @@ class DyadicKVCache(_BaseCache):
 
         l_parts = [l_hot]
         v_parts = [v_hot.astype(mx.float32)]
+        q_ret_grp = (
+            apply_rope(q_chunk, float(t_mid), self.inv_freqs, inverse=True, interleaved=self.cfg.rope_interleaved)
+            .astype(mx.float32)
+            .reshape(b_sz, h_kv, g_rep, l_c, d)
+            if self.inv_freqs is not None
+            else q_grp
+        )
         if k_ret_eff.shape[2] > 0:
-            q_ret_grp = (
-                apply_rope(q_chunk, float(t_mid), self.inv_freqs, inverse=True, interleaved=self.cfg.rope_interleaved)
-                .astype(mx.float32)
-                .reshape(b_sz, h_kv, g_rep, l_c, d)
-                if self.inv_freqs is not None
-                else q_grp
-            )
             l_parts.append(scale * mx.einsum("bhgld,bhkd->bhglk", q_ret_grp, k_ret_eff.astype(mx.float32)))
             v_parts.append(v_ret.astype(mx.float32))
-        if b_logits.shape[2] > 0:
-            bl_exp = mx.broadcast_to(b_logits.reshape(b_sz, h_kv, g_rep, 1, -1), (b_sz, h_kv, g_rep, l_c, b_logits.shape[2]))
-            l_parts.append(bl_exp)
+        if buckets:
+            gain_val = float(self.cfg.gain) if self.gain is None else self.gain
+            gain_grp = (
+                gain_val.astype(mx.float32).reshape(1, h_kv, g_rep, 1, 1)
+                if isinstance(gain_val, mx.array)
+                else float(gain_val)
+            )
+            k_eff_list: List[mx.array] = []
+            sig2_list: List[mx.array] = []
+            val_list: List[mx.array] = []
+            logm_list: List[mx.array] = []
+            dot_list: List[mx.array] = []
+            var_list: List[mx.array] = []
+            for bk in buckets:
+                log_m = mx.where(bk.m > 0.0, mx.log(mx.maximum(bk.m, 1.0)), -mx.inf)
+                logm_list.append(log_m)
+                val_list.append(bk.v_bar)
+                if self.inv_freqs is not None:
+                    w_b = phase_width(float(t_mid), bk.a, bk.z, self.cfg.l_knee, self.cfg.l_cap)
+                    delta_b = psi_lag(float(t_mid) - bk.p_bar, self.cfg.l_knee, self.cfg.l_cap)
+                    alpha_b, beta_b = dirichlet_damping(w_b, self.inv_freqs)
+                    ke_b = apply_dirichlet_d(bk.k_bar, alpha_b, interleaved=self.cfg.rope_interleaved)
+                    sg_b = so2_variance(bk.k_bar, bk.d2, alpha_b, beta_b, interleaved=self.cfg.rope_interleaved)
+                    q_rot = apply_rope(
+                        q_ret_grp,
+                        delta_b[:, :, None, None],
+                        self.inv_freqs,
+                        inverse=False,
+                        interleaved=self.cfg.rope_interleaved,
+                    )
+                    dot_list.append(scale * mx.sum(q_rot * ke_b[:, :, None, None, :], axis=-1))
+                    var_list.append((scale * scale) * mx.sum((q_rot * q_rot) * sg_b[:, :, None, None, :], axis=-1))
+                else:
+                    k_eff_list.append(bk.k_bar)
+                    sig2_list.append(bk.var_k if bk.var_k is not None else mx.maximum(bk.d2 - bk.k_bar * bk.k_bar, 0.0))
+            logm_all = mx.stack(logm_list, axis=-1)[:, :, None, None, :]  # (B, H_kv, 1, 1, N_b)
+            b_vals = mx.stack(val_list, axis=2)  # (B, H_kv, N_b, D_v)
+            if self.inv_freqs is not None:
+                dot_all = mx.stack(dot_list, axis=-1)
+                var_all = mx.stack(var_list, axis=-1)
+            else:
+                k_eff_all = mx.stack(k_eff_list, axis=2)  # (B, H_kv, N_b, D)
+                sig2_all = mx.stack(sig2_list, axis=2)  # (B, H_kv, N_b, D)
+                # One batched matmul each across all l_c queries in the sub-chunk.
+                dot_all = scale * mx.einsum("bhgld,bhnd->bhgln", q_ret_grp, k_eff_all)
+                var_all = (scale * scale) * mx.einsum("bhgld,bhnd->bhgln", q_ret_grp * q_ret_grp, sig2_all)
+            dlt_all = pade_delta(var_all, gain_grp, self.cfg.delta_max)
+            l_parts.append(dot_all + dlt_all + logm_all)
             v_parts.append(b_vals.astype(mx.float32))
 
         all_l = mx.concatenate(l_parts, axis=-1)
@@ -1505,7 +1545,7 @@ class DyadicKVCache(_BaseCache):
 
     @property
     def state(self):
-        t_tuples = [(n.level, n.m, n.s_p, n.a, n.z, n.s_k, n.s_v, n.s_k2) for n in self._tree.nodes]
+        t_tuples = [(n.level, n.m, n.s_p, n.a, n.z, n.mean_k, n.s_v, n.m2_k) for n in self._tree.nodes]
         slabs = (
             self._slab_cap,
             self._k_q_slab,
@@ -1647,15 +1687,13 @@ def calibrate_dyadic_gains(
     inv_freqs: Optional[mx.array] = None,
     steps: int = 100,
     lr: float = 0.05,
-    tune_gamma: bool = False,
 ) -> Tuple[mx.array, float]:
-    """Step 8A calibration: fit per-head ``g in [0, 2]`` minimizing KL(p_exact || p_dyadic)."""
+    """Step 8A calibration: fit per-head ``g in [0, 2]`` minimizing KL(p_exact || p_dyadic).
+
+    Router exploration ``gamma`` is discrete/non-differentiable wrt fixed-bucket KL and is returned unchanged.
+    """
     h_q = int(q_list[0].shape[1])
     params = {"raw_g": mx.zeros((h_q,), dtype=mx.float32)}
-    if tune_gamma:
-        # Map raw_gamma through 1.5 + 2.5 * sigmoid(.) so gamma stays in [1.5, 4.0].
-        init_sig = min(max((float(cfg.gamma) - 1.5) / 2.5, 1e-4), 1.0 - 1e-4)
-        params["raw_gamma"] = mx.array(math.log(init_sig / (1.0 - init_sig)), dtype=mx.float32)
 
     def loss_fn(p):
         g = 2.0 * mx.sigmoid(p["raw_g"])
@@ -1689,9 +1727,8 @@ def calibrate_dyadic_gains(
         params = opt.apply_gradients(grads, params)
         mx.eval(params, opt.state)
     g_out = 2.0 * mx.sigmoid(params["raw_g"])
-    gam_out = float((1.5 + 2.5 * mx.sigmoid(params["raw_gamma"])).item()) if tune_gamma else float(cfg.gamma)
     mx.eval(g_out)
-    return g_out, gam_out
+    return g_out, float(cfg.gamma)
 
 
 # ── Step 8B: Absorbed-MLA Dyadic Cache reference ─────────────────────────────────────────

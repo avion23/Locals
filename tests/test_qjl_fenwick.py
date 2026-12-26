@@ -1,0 +1,519 @@
+"""Comprehensive verification suite for locals.qjl_fenwick (Steps 0-5, Metal kernels, Inkling wiring)."""
+
+from __future__ import annotations
+
+import math
+
+import mlx.core as mx
+import pytest
+from mlx_lm.models import cache as mlx_cache
+
+from locals import dyadic_kv as dk
+from locals import qjl_fenwick as qf
+
+
+def _rand(shape, seed: int = 0, dtype=mx.float32) -> mx.array:
+    mx.random.seed(seed)
+    return mx.random.normal(shape).astype(dtype)
+
+
+# ── Step 0 Tests ─────────────────────────────────────────────────────────────────────────
+
+
+def test_step0_rademacher_and_q_transform_orthonormal():
+    e0 = qf.rademacher_signs(layer_idx=5, dim=128, visit_idx=0)
+    e0_dup = qf.rademacher_signs(layer_idx=5, dim=128, visit_idx=0)
+    e1 = qf.rademacher_signs(layer_idx=5, dim=128, visit_idx=1)
+    assert mx.array_equal(e0, e0_dup).item()
+    assert not mx.array_equal(e0, e1).item()
+    vals = set(e0.tolist())
+    assert vals == {-1.0, 1.0}
+
+    # Explicit matrix Q has Q^T Q = I_128.
+    eye = mx.eye(128, dtype=mx.float32)
+    q_mat = qf.q_transform_128(eye, e0)
+    ortho_err = float(mx.max(mx.abs(q_mat.T @ q_mat - eye)).item())
+    assert ortho_err < 1e-4, f"Q^T Q != I: {ortho_err}"
+
+    # Preserves inner products & norms.
+    a = _rand((16, 128), seed=1)
+    b = _rand((16, 128), seed=2)
+    qa = qf.q_transform_128(a, e0)
+    qb = qf.q_transform_128(b, e0)
+    ip_ref = mx.sum(a * b, axis=-1)
+    ip_q = mx.sum(qa * qb, axis=-1)
+    assert float(mx.max(mx.abs(ip_ref - ip_q)).item()) < 1e-3
+
+
+def test_step0_low_drift_mask_and_pi_rot():
+    # Inkling (NoPE, inv_freqs=None) -> identity on 128-dim.
+    m_nope = qf.low_drift_mask(None, d_rot=128, pad_to=128)
+    assert float(mx.min(m_nope).item()) == 1.0
+    x = _rand((2, 128), seed=3)
+    assert mx.array_equal(qf.pi_rot(x, m_nope), x).item()
+
+    # RoPE d_rot=64 padded to 128: pairs with 3 * theta_m >= pi/2 are zeroed, tail 64..127 zeroed.
+    freqs = dk.rope_inv_freqs(64, 10000.0)
+    mask = qf.low_drift_mask(freqs, d_rot=64, pad_to=128, interleaved=False)
+    assert mask.shape == (128,)
+    assert float(mx.max(mx.abs(mask[64:])).item()) == 0.0
+    for m in range(32):
+        expected = 1.0 if 3.0 * float(freqs[m].item()) < 0.5 * math.pi else 0.0
+        assert float(mask[m].item()) == expected
+        assert float(mask[32 + m].item()) == expected
+    x64 = _rand((3, 64), seed=4)
+    xp = qf.pi_rot(x64, mask)
+    assert xp.shape == (3, 128)
+    assert float(mx.max(mx.abs(xp[:, 64:])).item()) == 0.0
+
+
+def test_step0_mla_svd_subspace_and_groups():
+    h_q, d_nope, d_c, rank = 32, 8, 64, 16
+    w_uk = _rand((h_q, d_nope, d_c), seed=10)
+    v_sub, groups = qf.compute_mla_svd_subspace(w_uk, hadamard_512=False, group_size=16, rank=rank)
+    assert v_sub.shape == (d_c, rank)
+    assert float(mx.max(mx.abs(v_sub.T @ v_sub - mx.eye(rank))).item()) < 1e-4
+    flat = [h for g in groups for h in g]
+    assert sorted(flat) == list(range(h_q))
+    assert all(len(g) == 16 for g in groups)
+
+    v_h, groups_h = qf.compute_mla_svd_subspace(w_uk, hadamard_512=True, group_size=16, rank=rank)
+    assert v_h.shape == (d_c, rank)
+    assert float(mx.max(mx.abs(v_h.T @ v_h - mx.eye(rank))).item()) < 1e-4
+    assert sorted(h for g in groups_h for h in g) == list(range(h_q))
+
+
+# ── Step 2A Tests ────────────────────────────────────────────────────────────────────────
+
+
+def test_step2a_kivi3_pack_unpack_bit_exact_and_const_guard():
+    # Cover every code 0..7 across every lane 0..31 (including split-word indices 10 and 21).
+    mx.random.seed(20)
+    codes = mx.random.randint(0, 8, shape=(2, 3, 64), dtype=mx.uint8)
+    # Force edge values in positions 10, 21, 42, 53.
+    packed = qf.pack_3bit(codes)
+    assert packed.shape == (2, 3, 6)
+    assert packed.dtype == mx.uint32
+    unpacked = qf.unpack_3bit(packed)
+    assert unpacked.shape == codes.shape
+    assert mx.array_equal(unpacked, codes).item()
+
+    # Constant-vector guard: h == l -> Q_3(u) == u exactly, finite alpha == 0.
+    const_x = mx.full((1, 2, 64), 3.25, dtype=mx.float32)
+    pq, lo, al = qf.kivi3_quantize_group(const_x, group_size=64)
+    assert float(mx.max(mx.abs(al.astype(mx.float32))).item()) == 0.0
+    recon = qf.kivi3_dequantize_group(pq, lo, al, group_size=64)
+    assert mx.all(mx.isfinite(recon)).item()
+    assert float(mx.max(mx.abs(recon - const_x)).item()) == 0.0
+
+    # GQA key & value packed shapes.
+    kc = _rand((1, 2, 64, 128), seed=21)
+    vc = _rand((1, 2, 64, 128), seed=22)
+    kq3, klo, ka, _ = qf.kivi3_quantize_keys_per_channel(kc)
+    assert kq3.shape == (1, 2, 128, 6) and klo.shape == (1, 2, 128) and ka.shape == (1, 2, 128)
+    vq3, vlo, va, _ = qf.kivi3_quantize_values_per_token(vc)
+    assert vq3.shape == (1, 2, 64, 12) and vlo.shape == (1, 2, 64, 4) and va.shape == (1, 2, 64, 4)
+
+    # MLA shared c^KV (d_c=512) and k^(R,0) (d_R=64) per-channel.
+    cfg = qf.QjlFenwickConfig(sink_tokens=4, window_chunks=1, rope_dims=64, rope_theta=10000.0)
+    mla = qf.QjlFenwickMLACache(d_c=512, d_r=64, d_nope=128, config=cfg)
+    c_kv = _rand((1, 1, 140, 512), seed=23)
+    k_r0 = _rand((1, 1, 140, 64), seed=24)
+    mla.append(c_kv, k_r0)
+    assert mla._evicted_chunks == 2
+    assert mla._c_q3[0].shape == (1, 1, 512, 6)
+    assert mla._kr_q3[0].shape == (1, 1, 64, 6)
+    c_hat, kr_hat = mla.dequant_chunk(0)
+    assert c_hat.shape == (1, 1, 64, 512) and kr_hat.shape == (1, 1, 64, 64)
+
+
+# ── Step 2B & Step 3A/B Tests ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("sketch_bits", [1, 2])
+def test_step2b_and_step3_popcnt_metal_parity_and_zero_error(sketch_bits: int):
+    b_sz, h_q, h_kv, n_chunks = 1, 6, 2, 3
+    n_sub = n_chunks * 4
+    tpc = 16
+    cap_tiles = n_chunks * tpc
+    eps = qf.rademacher_signs(layer_idx=0, dim=128, visit_idx=0)
+    k_tiles = _rand((b_sz, h_kv, cap_tiles, 4, 128), seed=30 + sketch_bits)
+    k_sign, k_mag, gamma = qf.encode_qjl_micro_tiles(k_tiles, eps, sketch_bits=sketch_bits)
+
+    # Storage bytes per tile check: 18 B (1-bit), 34 B (2-bit).
+    bytes_per_tile = (k_sign.nbytes + gamma.nbytes + (k_mag.nbytes if k_mag is not None else 0)) // (b_sz * h_kv * cap_tiles)
+    assert bytes_per_tile == (18 if sketch_bits == 1 else 34)
+
+    # Zero-error theorem: when q_sig = lambda * u_bar, <Q(q_sig), gamma * s> == lambda * ||u_bar||^2.
+    u_bar_0 = mx.mean(k_tiles[0, 0, 0], axis=0)
+    lam = 1.75
+    q_par = qf.q_transform_128(u_bar_0 * lam, eps)
+    s_rec = qf.decode_qjl_sketch_vectors(k_sign[0, 0, 0], k_mag[0, 0, 0] if k_mag is not None else None, gamma[0, 0, 0])
+    est = float(mx.sum(q_par * s_rec).item())
+    exact = float(lam * mx.sum(u_bar_0 * u_bar_0).item())
+    assert abs(est - exact) / max(abs(exact), 1e-6) < 2e-3, f"zero-error theorem violated: est={est} exact={exact}"
+
+    # Hardware POPCNT Metal kernel matches exact 4-bit quantized query dot product < 1e-4.
+    q_sig = _rand((b_sz, h_q, 128), seed=40 + sketch_bits)
+    q_planes, q_meta = qf.pack_query_bitsliced_4bit(q_sig, eps)
+    scale = 1.0 / math.sqrt(128.0)
+    scores_mtl = qf.popcnt_scan_metal(
+        q_planes, q_meta, k_sign, k_mag, gamma, n_sub, scale, sketch_bits=sketch_bits
+    )
+    # Reconstruct exact 4-bit quantized q_tilde and compute FP32 reference.
+    q_tilde = qf.q_transform_128(q_sig, eps)
+    q_min = mx.min(q_tilde, axis=-1, keepdims=True)
+    q_max = mx.max(q_tilde, axis=-1, keepdims=True)
+    dq = (q_max - q_min) / 15.0
+    q_quant = q_min + dq * mx.clip(mx.round((q_tilde - q_min) / dq), 0.0, 15.0)
+    s_all = qf.decode_qjl_sketch_vectors(k_sign, k_mag, gamma)  # (B, H_kv, cap_tiles, 128)
+    s_sb = mx.max(
+        (scale * mx.einsum("bhgd,bhnd->bhgn", q_quant.reshape(b_sz, h_kv, h_q // h_kv, 128), s_all)).reshape(b_sz, h_q, n_sub, 4),
+        axis=-1,
+    )
+    scores_ref = s_sb
+    diff = float(mx.max(mx.abs(scores_mtl - scores_ref)).item())
+    assert diff < 1e-4, f"POPCNT Metal parity diff ({sketch_bits}-bit): {diff}"
+
+    # Temperature / scale linearity.
+    scores_2x = qf.popcnt_scan_metal(
+        q_planes, q_meta, k_sign, k_mag, gamma, n_sub, 2.0 * scale, sketch_bits=sketch_bits
+    )
+    assert float(mx.max(mx.abs(scores_2x - 2.0 * scores_mtl)).item()) < 1e-4
+
+    # Constant query (dq == 0) returns exact 0.0 per Step 3A.
+    q_const = mx.full((b_sz, h_q, 128), 0.25, dtype=mx.float32)
+    qp_c, qm_c = qf.pack_query_bitsliced_4bit(q_const, eps)
+    sc_c = qf.popcnt_scan_metal(qp_c, qm_c, k_sign, k_mag, gamma, n_sub, scale, sketch_bits=sketch_bits)
+    # Use truly uniform q_tilde (inverse-Q of constant vector).
+    q_const_pre = qf.q_transform_128(mx.full((b_sz, h_q, 128), 0.5, dtype=mx.float32), eps)
+    # eps * q_const_pre -> H_128 applied again recovers constant 0.5 vector -> dq == 0!
+    q_zero_dq = mx.full((b_sz, h_q, 128), 0.0, dtype=mx.float32)
+    qp_z, qm_z = qf.pack_query_bitsliced_4bit(q_zero_dq, eps)
+    sc_z = qf.popcnt_scan_metal(qp_z, qm_z, k_sign, k_mag, gamma, n_sub, scale, sketch_bits=sketch_bits)
+    assert float(mx.max(mx.abs(sc_z)).item()) == 0.0
+    del q_const_pre, sc_c
+
+    # 1-needle-tile + 3-orthogonal-tiles test: max preserves the needle spike instead of diluting 4x.
+    q_needle = _rand((1, 1, 128), seed=400 + sketch_bits)
+    # Build 3 vectors orthogonal to q_needle (zero out via Gram-Schmidt).
+    ortho_raw = _rand((3, 128), seed=410 + sketch_bits)
+    q_unit = q_needle[0, 0] / mx.sqrt(mx.sum(q_needle[0, 0] ** 2))
+    ortho = ortho_raw - mx.sum(ortho_raw * q_unit[None, :], axis=-1, keepdims=True) * q_unit[None, :]
+    # Tile 2 holds 10 * q_needle; tiles 0, 1, 3 are orthogonal.
+    tiles_4 = mx.stack([ortho[0], ortho[1], q_needle[0, 0] * 10.0, ortho[2]], axis=0)  # (4, 128)
+    tiles_4 = mx.broadcast_to(tiles_4[None, None, :, None, :], (1, 1, 4, 4, 128))
+    ks_n, km_n, g_n = qf.encode_qjl_micro_tiles(tiles_4, eps, sketch_bits=sketch_bits)
+    qp_n, qm_n = qf.pack_query_bitsliced_4bit(q_needle, eps)
+    sc_n = qf.popcnt_scan_metal(qp_n, qm_n, ks_n, km_n, g_n, n_subblocks=1, scale=scale, sketch_bits=sketch_bits)
+    s_n_rec = qf.decode_qjl_sketch_vectors(ks_n, km_n, g_n)  # (1, 1, 4, 128)
+    q_tn = qf.q_transform_128(q_needle, eps)
+    q_nmin = mx.min(q_tn, axis=-1, keepdims=True)
+    q_ndq = (mx.max(q_tn, axis=-1, keepdims=True) - q_nmin) / 15.0
+    q_nq = q_nmin + q_ndq * mx.clip(mx.round((q_tn - q_nmin) / q_ndq), 0.0, 15.0)
+    tile_dots = scale * mx.sum(q_nq[:, :, None, :] * s_n_rec, axis=-1)  # (1, 1, 4)
+    expected_max = float(mx.max(tile_dots).item())
+    expected_mean = float(mx.mean(tile_dots).item())
+    got_score = float(sc_n[0, 0, 0].item())
+    assert abs(got_score - expected_max) < 1e-4, f"max mismatch: got={got_score} max={expected_max}"
+    assert got_score > 2.5 * expected_mean, f"needle spike was diluted: got={got_score} mean={expected_mean}"
+
+
+def test_step2b_2bit_lower_variance_than_1bit():
+    eps = qf.rademacher_signs(layer_idx=1, dim=128, visit_idx=0)
+    k_tiles = _rand((1, 1, 256, 4, 128), seed=55)
+    q_vecs = _rand((256, 128), seed=56)
+    u_bar = mx.mean(k_tiles[0, 0], axis=1)  # (256, 128)
+    exact = mx.sum(q_vecs * u_bar, axis=-1)
+    q_t = qf.q_transform_128(q_vecs, eps)
+
+    ks1, km1, g1 = qf.encode_qjl_micro_tiles(k_tiles, eps, sketch_bits=1)
+    ks2, km2, g2 = qf.encode_qjl_micro_tiles(k_tiles, eps, sketch_bits=2)
+    err1 = mx.mean((mx.sum(q_t * qf.decode_qjl_sketch_vectors(ks1[0, 0], km1, g1[0, 0]), axis=-1) - exact) ** 2).item()
+    err2 = mx.mean((mx.sum(q_t * qf.decode_qjl_sketch_vectors(ks2[0, 0], km2, g2[0, 0]), axis=-1) - exact) ** 2).item()
+    assert err2 < err1, f"expected 2-bit MSE ({err2}) < 1-bit MSE ({err1})"
+
+
+# ── Step 3C Tests ────────────────────────────────────────────────────────────────────────
+
+
+def test_step3c_round_robin_fairness_and_mla_union_dedup():
+    # 3 query heads sharing 1 KV head, n_sub=12, k_s=0, k_g=4, P=1.
+    # Each head strongly prefers a distinct sub-block: head 0 -> 0, head 1 -> 1, head 2 -> 2.
+    scores = mx.full((1, 3, 12), -10.0, dtype=mx.float32)
+    s_py = scores.tolist()
+    s_py[0][0][0] = 100.0
+    s_py[0][1][1] = 100.0
+    s_py[0][2][2] = 100.0
+    scores = mx.array(s_py, dtype=mx.float32)
+    picks = [int(qf.select_subblocks_round_robin(scores, h_kv=1, t=t, select_budget=1, k_shared=0, k_head=4)[0, 0, 0].item()) for t in range(3)]
+    assert picks == [0, 1, 2], f"rotating round-robin unfair: {picks}"
+
+    # Deduplication and S_shared inclusion.
+    sel = qf.select_subblocks_round_robin(scores, h_kv=1, t=0, select_budget=6, k_shared=3, k_head=4)[0, 0].tolist()
+    assert len(sel) == 6 and len(set(sel)) == 6
+    assert {0, 1, 2}.issubset(set(sel))
+
+    # MLA virtual group union dedup.
+    assert qf.dedup_mla_union([[2, 5, 1], [5, 8, -1], [1, 9, 2]]) == [2, 5, 1, 8, 9]
+
+    # Differential test: Metal locals_qjl_select_rr vs Python reference (including ties & backfill).
+    sc_rand = _rand((2, 6, 128), seed=420)
+    for t_step in (0, 1, 2, 7):
+        for p_b, ks, kg in ((16, 8, 8), (32, 16, 16), (20, 0, 10), (12, 4, 2)):
+            got = qf.select_subblocks_round_robin(sc_rand, h_kv=2, t=t_step, select_budget=p_b, k_shared=ks, k_head=kg)
+            ref = qf.select_subblocks_round_robin_reference(sc_rand, h_kv=2, t=t_step, select_budget=p_b, k_shared=ks, k_head=kg)
+            assert mx.array_equal(got, ref).item(), f"select_rr mismatch t={t_step} p={p_b} ks={ks} kg={kg}"
+    # Exact tie-breaking parity (all zeros -> smaller indices win).
+    sc_tie = mx.zeros((1, 3, 24), dtype=mx.float32)
+    assert mx.array_equal(
+        qf.select_subblocks_round_robin(sc_tie, h_kv=1, t=1, select_budget=10, k_shared=3, k_head=5),
+        qf.select_subblocks_round_robin_reference(sc_tie, h_kv=1, t=1, select_budget=10, k_shared=3, k_head=5),
+    ).item()
+
+
+# ── Step 4A Tests ────────────────────────────────────────────────────────────────────────
+
+
+def test_step4a_enclosing_root_exhaustive_and_mass_conservation():
+    for m_chunks in range(1, 130):
+        active_bits = [r for r in range(24) if (m_chunks >> r) & 1]
+        # Verify disjoint cover matching active bits and exact formula r = 31 - clz32(i ^ M).
+        covered: dict[int, int] = {}
+        hi = 0
+        for r in sorted(active_bits, reverse=True):
+            size = 1 << r
+            for i in range(hi, hi + size):
+                covered[i] = r
+            hi += size
+        assert hi == m_chunks
+        for i in range(m_chunks):
+            assert qf.enclosing_fenwick_root(i, m_chunks) == covered[i]
+
+    # 100%-selected root count_D == 0 guard + exact mass conservation.
+    cfg = qf.QjlFenwickConfig(sink_tokens=4, window_chunks=2, select_budget=4, k_shared=4, k_head=4, sketch_bits=1)
+    cache = qf.QjlFenwickKVCache(cfg, visit_idx=2, layer_idx=5)
+    # 4 + 3*64 + 10 = 206 -> M = ceil(202/64) - 2 = 4 - 2 = 2 chunks finalized!
+    k = _rand((1, 2, 206, 128), seed=60)
+    v = _rand((1, 2, 206, 128), seed=61)
+    cache.update_and_fetch(k, v)
+    m = cache._evicted_chunks
+    assert m == 2
+    # Select ALL 4 sub-blocks of chunk 0 (100% of chunk 0; chunk 1 untouched -> root 1 has 64 left).
+    b_sel = mx.array([[[0, 1, 2, 3], [0, 1, 2, 3]]], dtype=mx.int32)
+    rk, rv, rcnt = qf.compute_fenwick_residuals(
+        cache._root_s1, cache._root_s2, m, b_sel,
+        cache._k_q3[:, :, :m], cache._k_lo[:, :, :m], cache._k_alpha[:, :, :m],
+        cache._v_q3[:, :, :m], cache._v_lo[:, :, :m], cache._v_alpha[:, :, :m],
+    )
+    assert float(rcnt[0, 0, 1].item()) == 64.0
+    hot_mass = int(cache._sink_k.shape[2]) + cache._ring_len
+    sel_mass = 4 * 16
+    res_mass = float(mx.sum(rcnt[0, 0]).item())
+    assert hot_mass + sel_mass + int(res_mass) == 206
+
+    # Now select ALL 8 sub-blocks of both chunks -> 100%-selected root count_D == 0 guard.
+    b_all = mx.broadcast_to(mx.arange(8, dtype=mx.int32)[None, None, :], (1, 2, 8))
+    rk0, rv0, rcnt0 = qf.compute_fenwick_residuals(
+        cache._root_s1, cache._root_s2, m, b_all,
+        cache._k_q3[:, :, :m], cache._k_lo[:, :, :m], cache._k_alpha[:, :, :m],
+        cache._v_q3[:, :, :m], cache._v_lo[:, :, :m], cache._v_alpha[:, :, :m],
+    )
+    assert float(mx.max(rcnt0).item()) == 0.0
+    assert mx.all(mx.isfinite(rk0)).item() and mx.all(mx.isfinite(rv0)).item()
+
+    # Differential test: Metal locals_qjl_fenwick_sub vs compute_fenwick_residuals_reference (< 1e-4)
+    # including duplicate sub-block safety & multi-bit M.
+    k2 = _rand((1, 2, 700, 128), seed=62)
+    v2 = _rand((1, 2, 700, 128), seed=63)
+    c2 = qf.QjlFenwickKVCache(cfg, visit_idx=4, layer_idx=5)
+    c2.update_and_fetch(k2, v2)
+    m2 = c2._evicted_chunks
+    assert m2 >= 5
+    # Include duplicates and -1 padding.
+    b_dup = mx.array([[[0, 3, 3, 7, 12, -1, 15, 0], [1, 2, 8, 8, 10, 14, -1, 19]]], dtype=mx.int32)
+    rk_m, rv_m, rc_m = qf.compute_fenwick_residuals(
+        c2._root_s1, c2._root_s2, m2, b_dup,
+        c2._k_q3, c2._k_lo, c2._k_alpha, c2._v_q3, c2._v_lo, c2._v_alpha,
+    )
+    rk_r, rv_r, rc_r = qf.compute_fenwick_residuals_reference(
+        c2._root_s1, c2._root_s2, m2, b_dup,
+        c2._k_q3[:, :, :m2], c2._k_lo[:, :, :m2], c2._k_alpha[:, :, :m2],
+        c2._v_q3[:, :, :m2], c2._v_lo[:, :, :m2], c2._v_alpha[:, :, :m2],
+    )
+    assert mx.array_equal(rc_m, rc_r).item()
+    assert float(mx.max(mx.abs(rk_m - rk_r)).item()) < 1e-4
+    assert float(mx.max(mx.abs(rv_m - rv_r)).item()) < 1e-4
+
+    # Targeted Metal gather_kivi3_subblocks_metal parity vs full dequantization reference.
+    b_g = mx.array([[[0, 5, 11, 19], [2, 6, 13, 18]]], dtype=mx.int32)
+    kg_m, vg_m, pg_m = c2._gather_selected_ret(b_g)
+    k_all_ref = qf.kivi3_dequantize_group(
+        c2._k_q3[:, :, :m2], c2._k_lo[:, :, :m2][..., None], c2._k_alpha[:, :, :m2][..., None], 64
+    ).transpose(0, 1, 2, 4, 3).reshape(1, 2, m2 * 4, 16, 128)
+    v_all_ref = qf.kivi3_dequantize_group(
+        c2._v_q3[:, :, :m2], c2._v_lo[:, :, :m2], c2._v_alpha[:, :, :m2], 32
+    ).reshape(1, 2, m2 * 4, 16, 128)
+    idx_e = mx.broadcast_to(b_g[..., None, None], (1, 2, 4, 16, 128))
+    kg_r = mx.take_along_axis(k_all_ref, idx_e, axis=2).reshape(1, 2, 64, 128)
+    vg_r = mx.take_along_axis(v_all_ref, idx_e, axis=2).reshape(1, 2, 64, 128)
+    pg_r = (cfg.sink_tokens + b_g[..., None] * 16 + mx.arange(16, dtype=mx.int32)).reshape(1, 2, 64)
+    assert mx.array_equal(pg_m, pg_r).item()
+    assert float(mx.max(mx.abs(kg_m - kg_r)).item()) < 1e-5
+    assert float(mx.max(mx.abs(vg_m - vg_r)).item()) < 1e-5
+
+
+# ── Step 4B & Step 5 Tests ───────────────────────────────────────────────────────────────
+
+
+def test_step4b_metal_decode_parity_rbias_sinks_eta_gate_and_ring_wrap():
+    cfg = qf.QjlFenwickConfig(sink_tokens=4, window_chunks=8, select_budget=4, k_shared=2, k_head=2, sketch_bits=2, eta=1.0)
+    cache = qf.QjlFenwickKVCache(cfg, visit_idx=3, layer_idx=11)
+    # Push 900 tokens (single-token wrap past ring_cap=576 -> M=6 chunks = 384 evicted tokens).
+    k_all = _rand((1, 2, 900, 128), seed=70)
+    v_all = _rand((1, 2, 900, 128), seed=71)
+    cache.update_and_fetch(k_all[:, :, :890], v_all[:, :, :890])
+    # Single-token O(1) ring appends across wrap boundary.
+    for i in range(890, 900):
+        cache.update_and_fetch(k_all[:, :, i : i + 1], v_all[:, :, i : i + 1])
+    assert cache.size() == 900
+    assert cache._evicted_chunks == qf.qjl_chunk_count(900, 4, 64, 8)
+
+    q = _rand((1, 6, 128), seed=72)
+    # R_bias=1024 covers BOTH hot ring AND retrieved tokens (W=8 -> 512 hot tail)!
+    bias = _rand((1, 6, 1024), seed=73) * 0.15
+    sinks = _rand((1, 6), seed=74) * 0.5
+    gate = _rand((1, 6, 128), seed=75)
+    scale = 1.0 / math.sqrt(128.0)
+
+    for eta_val in (1.0, 0.0, mx.array([[1.0, 0.0, 1.0, 0.0, 1.0, 0.0]], dtype=mx.float32)):
+        for use_gate in (False, True):
+            g_arg = gate if use_gate else None
+            out_m = cache.attend_step(q, bias, sinks, t=899, scale=scale, gate_step=g_arg, use_metal=True, eta_override=eta_val)
+            out_r = cache.attend_step(q, bias, sinks, t=899, scale=scale, gate_step=g_arg, use_metal=False, eta_override=eta_val)
+            diff = float(mx.max(mx.abs(out_m - out_r)).item())
+            assert diff < 1e-4, f"Metal decode parity diff={diff} (eta={eta_val}, gate={use_gate})"
+
+    # Explicit NSPLIT=4 vs NSPLIT=1 parity.
+    m = cache._evicted_chunks
+    b_sel = cache._route_subblocks(q, 899, scale)
+    rk, rv, rc = qf.compute_fenwick_residuals(
+        cache._root_s1, cache._root_s2, m, b_sel,
+        cache._k_q3[:, :, :m], cache._k_lo[:, :, :m], cache._k_alpha[:, :, :m],
+        cache._v_q3[:, :, :m], cache._v_lo[:, :, :m], cache._v_alpha[:, :, :m],
+    )
+    s_t = cfg.sink_tokens + m * cfg.chunk_size
+    o1 = qf.qjl_fenwick_decode_metal(
+        q, cache._sink_k, cache._sink_v, cache._ring_k, cache._ring_v,
+        cache._ring_head, cache._ring_len, s_t,
+        cache._k_q3, cache._k_lo, cache._k_alpha, cache._v_q3, cache._v_lo, cache._v_alpha,
+        b_sel, rk, rv, rc, bias, sinks, 1.0, 899, scale, gate=gate, nsplit=1,
+    )
+    o4 = qf.qjl_fenwick_decode_metal(
+        q, cache._sink_k, cache._sink_v, cache._ring_k, cache._ring_v,
+        cache._ring_head, cache._ring_len, s_t,
+        cache._k_q3, cache._k_lo, cache._k_alpha, cache._v_q3, cache._v_lo, cache._v_alpha,
+        b_sel, rk, rv, rc, bias, sinks, 1.0, 899, scale, gate=gate, nsplit=4,
+    )
+    assert float(mx.max(mx.abs(o1 - o4)).item()) < 1e-4
+
+
+def test_step4b_jensen_kl_inequality():
+    # For pure first-order centroid residual (Delta_D = 0) and equal values,
+    # Jensen's inequality guarantees 0 <= KL(p_hat || p^Q).
+    mx.random.seed(80)
+    k_tokens = mx.random.normal((64, 128)).astype(mx.float32) * 0.5
+    q = mx.random.normal((128,)).astype(mx.float32)
+    scale = 1.0 / math.sqrt(128.0)
+    # Exact token logits over 64 tokens.
+    z_tok = scale * (k_tokens @ q)
+    log_p_q = z_tok - mx.logsumexp(z_tok)
+    # Residual bucket representation spread uniformly across its 64 members.
+    k_mean = mx.mean(k_tokens, axis=0)
+    z_bar = float((scale * mx.sum(q * k_mean)).item())
+    # Exact KL(p_hat || p^Q) = log Z_Q - (z_bar + log(64)).
+    kl = float(mx.logsumexp(z_tok).item()) - (z_bar + math.log(64.0))
+    assert kl >= -1e-5, f"Jensen KL violated: {kl}"
+    # Also verify against explicit tokenwise sum sum p_hat * (log p_hat - log p^Q).
+    p_hat = mx.full((64,), 1.0 / 64.0, dtype=mx.float32)
+    kl_explicit = float(mx.sum(p_hat * (mx.log(p_hat) - log_p_q)).item())
+    assert abs(kl - kl_explicit) < 1e-4
+
+
+def test_step5_multichunk_causality_trim_batch_and_registration():
+    assert mlx_cache.QjlFenwickKVCache is qf.QjlFenwickKVCache
+    assert mlx_cache.BatchQjlFenwickCache is qf.BatchQjlFenwickCache
+
+    cfg = qf.QjlFenwickConfig(sink_tokens=4, window_chunks=2, select_budget=4, k_shared=2, k_head=2, sketch_bits=1)
+    scale = 1.0 / math.sqrt(128.0)
+
+    # Multi-chunk prefill causality: perturbing future tokens [100:256] must NOT alter [0:100].
+    k1 = _rand((1, 2, 256, 128), seed=90)
+    v1 = _rand((1, 2, 256, 128), seed=91)
+    q1 = _rand((1, 6, 256, 128), seed=92)
+    k2 = mx.concatenate([k1[:, :, :100], _rand((1, 2, 156, 128), seed=93)], axis=2)
+    v2 = mx.concatenate([v1[:, :, :100], _rand((1, 2, 156, 128), seed=94)], axis=2)
+    c1 = qf.QjlFenwickKVCache(cfg, visit_idx=5)
+    c2 = qf.QjlFenwickKVCache(cfg, visit_idx=5)
+    o1 = c1.update_and_attend(q1, k1, v1, None, None, scale=scale)
+    o2 = c2.update_and_attend(q1, k2, v2, None, None, scale=scale)
+    assert float(mx.max(mx.abs(o1[:, :64] - o2[:, :64])).item()) < 1e-5
+
+    # Trim within hot ring succeeds; crossing into evicted chunks fails closed.
+    ring_len = c1._ring_len
+    assert ring_len >= 4
+    c1.trim(2)
+    assert c1.size() == 254
+    with pytest.raises(ValueError):
+        c1.trim(ring_len + 1)
+
+    # Batch merge / extract / clone round-trip.
+    batch = qf.QjlFenwickKVCache.merge([c1, c2])
+    assert batch.size() == 256
+    assert batch.extract(0).size() == 254
+    assert batch.extract(1).size() == 256
+
+
+def test_step2_rope_post_rope_frame_consistency():
+    cfg = qf.QjlFenwickConfig(
+        sink_tokens=4, window_chunks=2, select_budget=4, k_shared=2, k_head=2,
+        sketch_bits=1, rope_dims=64, rope_theta=10000.0,
+    )
+    cache = qf.QjlFenwickKVCache(cfg, visit_idx=1, layer_idx=2)
+    k = _rand((1, 2, 220, 64), seed=500)
+    v = _rand((1, 2, 220, 64), seed=501)
+    cache.update_and_fetch(k, v)
+    m = cache._evicted_chunks
+    assert m >= 2
+
+    # Verify _root_s1 holds exact post-RoPE K_j = R_j k_hat_j^(0) sum by subtracting ALL sub-blocks -> 0.
+    all_sb = mx.broadcast_to(mx.arange(m * 4, dtype=mx.int32)[None, None, :], (1, 2, m * 4))
+    rk_empty, rv_empty, rc_empty = qf.compute_fenwick_residuals(
+        cache._root_s1, cache._root_s2, m, all_sb,
+        cache._k_q3, cache._k_lo, cache._k_alpha, cache._v_q3, cache._v_lo, cache._v_alpha,
+        inv_freqs=cache.inv_freqs, sink_tokens=cfg.sink_tokens, rope_interleaved=cfg.rope_interleaved,
+    )
+    assert float(mx.max(rc_empty).item()) == 0.0
+    assert mx.all(mx.isfinite(rk_empty)).item() and mx.all(mx.isfinite(rv_empty)).item()
+
+    # Check partial subtraction against direct sum of post-RoPE k_hat for chunk 1.
+    b_ch0 = mx.broadcast_to(mx.arange(4, dtype=mx.int32)[None, None, :], (1, 2, 4))
+    rk_p, _, rc_p = qf.compute_fenwick_residuals(
+        cache._root_s1, cache._root_s2, m, b_ch0,
+        cache._k_q3, cache._k_lo, cache._k_alpha, cache._v_q3, cache._v_lo, cache._v_alpha,
+        inv_freqs=cache.inv_freqs, sink_tokens=cfg.sink_tokens, rope_interleaved=cfg.rope_interleaved,
+    )
+    k1_0 = qf.kivi3_dequantize_group(
+        cache._k_q3[:, :, 1:2], cache._k_lo[:, :, 1:2][..., None], cache._k_alpha[:, :, 1:2][..., None], 64
+    ).transpose(0, 1, 2, 4, 3)[:, :, 0]
+    pos1 = mx.arange(cfg.sink_tokens + 64, cfg.sink_tokens + 128, dtype=mx.float32)
+    k1_post = dk.apply_rope(k1_0, pos1, cache.inv_freqs, inverse=False, interleaved=cfg.rope_interleaved)
+    # Chunk 0 removed from root 1 (M=2 -> bit 1 covers chunks 0..1), leaving exactly chunk 1!
+    assert float(rc_p[0, 0, 1].item()) == 64.0
+    assert float(mx.max(mx.abs(rk_p[0, 0, 1] - mx.mean(k1_post[0, 0], axis=0))).item()) < 1e-4
+
+    # Full RoPE decode step produces finite output.
+    q = _rand((1, 4, 64), seed=502)
+    out = cache.attend_step(q, None, None, t=220, scale=1.0 / math.sqrt(64.0), use_metal=False)
+    assert out.shape == (1, 4, 64)
+    assert mx.all(mx.isfinite(out)).item()

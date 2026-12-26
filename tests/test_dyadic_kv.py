@@ -336,3 +336,53 @@ def test_multichunk_prefill_no_double_hadamard_and_eviction_crossing():
         of = c_ev.attend(qf, None, None, scale=scale, seq=True)
         assert of.shape == (16, 6, 64)
         assert mx.all(mx.isfinite(of)).item()
+
+
+def test_part_a_p0_fixes():
+    # 1) Dead _QuantBlock deleted.
+    assert not hasattr(dk, "_QuantBlock")
+
+    # 2) calibrate_dyadic_gains has no dead tune_gamma parameter.
+    import inspect
+
+    assert "tune_gamma" not in inspect.signature(dk.calibrate_dyadic_gains).parameters
+
+    # 3) Chan's parallel Welford monoid avoids catastrophic cancellation on large offsets.
+    tree = dk.DyadicCarryTree()
+    base = 10000.0
+    blocks_k, blocks_v = [], []
+    for i in range(6):
+        noise = _rand((1, 1, 8, 16), seed=500 + i)
+        kh = base + noise
+        vh = _rand((1, 1, 8, 16), seed=600 + i)
+        blocks_k.append(kh)
+        blocks_v.append(vh)
+        tree.push_block(kh, vh, 4 + i * 8, 4 + i * 8 + 7)
+    sel_ids = mx.array([[[1, 4]]], dtype=mx.int32)
+    sk = mx.stack([blocks_k[1][:, 0], blocks_k[4][:, 0]], axis=1)[:, None]
+    sv = mx.stack([blocks_v[1][:, 0], blocks_v[4][:, 0]], axis=1)[:, None]
+    buckets = tree.subtract_selected_blocks(sel_ids, sk, sv, 8, 4)
+    # Compare node covering chunks 0..3 minus chunk 1 against exact variance of {0, 2, 3}.
+    rem_exact = mx.concatenate([blocks_k[0], blocks_k[2], blocks_k[3]], axis=2)[0, 0] - base
+    exact_var = mx.mean((rem_exact - mx.mean(rem_exact, axis=0, keepdims=True)) ** 2, axis=0)
+    bk0 = buckets[0]
+    assert bk0.var_k is not None
+    var_err = float(mx.max(mx.abs(bk0.var_k[0, 0] - exact_var)).item())
+    assert var_err < 1e-3, f"Chan Welford variance error under 1e4 offset: {var_err}"
+
+    # 4) _attend_subchunk_evicted computes distinct per-query bucket logits across l_c queries.
+    cfg = dk.DyadicConfig(sink_tokens=4, block_size=16, window_blocks=2, top_k_blocks=0, bits=8, group_size=32, l_ctx=4096)
+    cache = dk.DyadicKVCache(cfg, visit_idx=0)
+    k = _rand((1, 1, 160, 32), seed=700)
+    v = _rand((1, 1, 160, 32), seed=701)
+    cache._store_tokens(k, v)
+    # Give two queries in the sub-chunk opposite directions; with per-query bucket logits they must differ.
+    q0 = _rand((1, 2, 1, 32), seed=702)
+    q1 = -q0
+    q_pair = mx.concatenate([q0, q1], axis=2)
+    out = cache._attend_subchunk_evicted(q_pair, None, None, t0=160, scale=1.0 / math.sqrt(32.0))
+    # Compare against running each query individually through attend_step (no q_mid broadcast!).
+    o_single_0 = cache.attend_step(q0[:, :, 0], None, None, t=160, scale=1.0 / math.sqrt(32.0), use_metal=False)
+    o_single_1 = cache.attend_step(q1[:, :, 0], None, None, t=161, scale=1.0 / math.sqrt(32.0), use_metal=False)
+    assert float(mx.max(mx.abs(out[0, 0] - o_single_0[0])).item()) < 1e-4
+    assert float(mx.max(mx.abs(out[0, 1] - o_single_1[0])).item()) < 1e-4
