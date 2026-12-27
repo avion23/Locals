@@ -290,27 +290,13 @@ def _pack_32x3bit(codes: mx.array) -> mx.array:
     """Pack ``(..., 32)`` integer codes in ``[0, 7]`` into ``(..., 3)`` ``uint32`` words (96 bits exact)."""
     if codes.shape[-1] != 32:
         raise ValueError(f"_pack_32x3bit requires last dim == 32 (got {codes.shape[-1]})")
-    u7 = mx.array(7, dtype=mx.uint32)
-    c = codes.astype(mx.uint32) & u7
-    w0 = mx.zeros(c.shape[:-1], dtype=mx.uint32)
-    w1 = mx.zeros(c.shape[:-1], dtype=mx.uint32)
-    w2 = mx.zeros(c.shape[:-1], dtype=mx.uint32)
-    for i in range(32):
-        bit = 3 * i
-        wi = bit >> 5
-        sh = bit & 31
-        val = c[..., i]
-        lo = val << mx.array(sh, dtype=mx.uint32)
-        if wi == 0:
-            w0 = w0 | lo
-            if sh > 29:
-                w1 = w1 | (val >> mx.array(32 - sh, dtype=mx.uint32))
-        elif wi == 1:
-            w1 = w1 | lo
-            if sh > 29:
-                w2 = w2 | (val >> mx.array(32 - sh, dtype=mx.uint32))
-        else:
-            w2 = w2 | lo
+    c = codes.astype(mx.uint32) & mx.array(7, dtype=mx.uint32)
+    s0 = mx.array([0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30], dtype=mx.uint32)
+    s1 = mx.array([1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31], dtype=mx.uint32)
+    s2 = mx.array([2, 5, 8, 11, 14, 17, 20, 23, 26, 29], dtype=mx.uint32)
+    w0 = mx.sum(c[..., 0:11] << s0, axis=-1).astype(mx.uint32)
+    w1 = (c[..., 10] >> mx.array(2, dtype=mx.uint32)) | mx.sum(c[..., 11:22] << s1, axis=-1).astype(mx.uint32)
+    w2 = (c[..., 21] >> mx.array(1, dtype=mx.uint32)) | mx.sum(c[..., 22:32] << s2, axis=-1).astype(mx.uint32)
     return mx.stack([w0, w1, w2], axis=-1)
 
 
@@ -318,21 +304,16 @@ def _unpack_32x3bit(words: mx.array) -> mx.array:
     """Unpack ``(..., 3)`` ``uint32`` words back into ``(..., 32)`` ``uint8`` codes in ``[0, 7]``."""
     if words.shape[-1] != 3:
         raise ValueError(f"_unpack_32x3bit requires last dim == 3 (got {words.shape[-1]})")
-    w0 = words[..., 0]
-    w1 = words[..., 1]
-    w2 = words[..., 2]
-    ws = (w0, w1, w2)
     u7 = mx.array(7, dtype=mx.uint32)
-    out = []
-    for i in range(32):
-        bit = 3 * i
-        wi = bit >> 5
-        sh = bit & 31
-        v = ws[wi] >> mx.array(sh, dtype=mx.uint32)
-        if sh > 29:
-            v = v | (ws[wi + 1] << mx.array(32 - sh, dtype=mx.uint32))
-        out.append((v & u7).astype(mx.uint8))
-    return mx.stack(out, axis=-1)
+    w0 = words[..., 0:1]
+    w1 = words[..., 1:2]
+    w2 = words[..., 2:3]
+    p0 = (w0 >> mx.array([0, 3, 6, 9, 12, 15, 18, 21, 24, 27], dtype=mx.uint32)) & u7
+    c10 = ((w0 >> mx.array(30, dtype=mx.uint32)) | (w1 << mx.array(2, dtype=mx.uint32))) & u7
+    p1 = (w1 >> mx.array([1, 4, 7, 10, 13, 16, 19, 22, 25, 28], dtype=mx.uint32)) & u7
+    c21 = ((w1 >> mx.array(31, dtype=mx.uint32)) | (w2 << mx.array(1, dtype=mx.uint32))) & u7
+    p2 = (w2 >> mx.array([2, 5, 8, 11, 14, 17, 20, 23, 26, 29], dtype=mx.uint32)) & u7
+    return mx.concatenate([p0, c10, p1, c21, p2], axis=-1).astype(mx.uint8)
 
 
 def pack_3bit(codes: mx.array) -> mx.array:
@@ -355,11 +336,8 @@ def unpack_3bit(words: mx.array) -> mx.array:
     return _unpack_32x3bit(grouped).reshape(*words.shape[:-1], n_blk * 32)
 
 
-def kivi3_quantize_group(x: mx.array, group_size: int) -> Tuple[mx.array, mx.array, mx.array]:
-    """Asymmetric 3-bit KIVI quantization along last dim with ``h == l`` constant-vector guard.
-
-    Returns ``(packed_u32, lo_fp16, alpha_fp16)``.
-    """
+def _kivi3_quantize_group_with_hat(x: mx.array, group_size: int) -> Tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Quantize along last dim and return ``(packed_u32, lo_fp16, alpha_fp16, x_hat_fp32)`` without unpack."""
     d = x.shape[-1]
     if d % group_size != 0 or group_size % 32 != 0:
         raise ValueError(f"dim {d} and group_size {group_size} must be compatible multiples of 32")
@@ -370,9 +348,22 @@ def kivi3_quantize_group(x: mx.array, group_size: int) -> Tuple[mx.array, mx.arr
     const = hi == lo
     alpha = mx.where(const, 0.0, (hi - lo) / 7.0)
     safe_alpha = mx.where(const, 1.0, alpha)
-    codes = mx.where(const, 0.0, mx.clip(mx.floor((xf - lo) / safe_alpha + 0.5), 0.0, 7.0)).astype(mx.uint8)
+    codes_f = mx.where(const, 0.0, mx.clip(mx.floor((xf - lo) / safe_alpha + 0.5), 0.0, 7.0))
+    codes = codes_f.astype(mx.uint8)
     packed = pack_3bit(codes.reshape(*x.shape[:-1], d))
-    return packed, lo.squeeze(-1).astype(mx.float16), alpha.squeeze(-1).astype(mx.float16)
+    lo_f16 = lo.squeeze(-1).astype(mx.float16)
+    alpha_f16 = alpha.squeeze(-1).astype(mx.float16)
+    x_hat = (lo_f16.astype(mx.float32)[..., None] + alpha_f16.astype(mx.float32)[..., None] * codes_f).reshape(*x.shape[:-1], d)
+    return packed, lo_f16, alpha_f16, x_hat
+
+
+def kivi3_quantize_group(x: mx.array, group_size: int) -> Tuple[mx.array, mx.array, mx.array]:
+    """Asymmetric 3-bit KIVI quantization along last dim with ``h == l`` constant-vector guard.
+
+    Returns ``(packed_u32, lo_fp16, alpha_fp16)``.
+    """
+    packed, lo_f16, alpha_f16, _ = _kivi3_quantize_group_with_hat(x, group_size)
+    return packed, lo_f16, alpha_f16
 
 
 def kivi3_dequantize_group(packed: mx.array, lo: mx.array, alpha: mx.array, group_size: int) -> mx.array:
@@ -397,9 +388,17 @@ def kivi3_quantize_keys_per_channel(k_chunk: mx.array) -> Tuple[mx.array, mx.arr
     if k_chunk.shape[2] != 64:
         raise ValueError(f"expected chunk len 64 (got {k_chunk.shape[2]})")
     kt = k_chunk.transpose(0, 1, 3, 2)  # (B, H_kv, D, 64)
-    k_q3, k_lo, k_alpha = kivi3_quantize_group(kt, group_size=64)
-    k_hat = kivi3_dequantize_group(k_q3, k_lo, k_alpha, group_size=64).transpose(0, 1, 3, 2)
-    return k_q3, k_lo.squeeze(-1), k_alpha.squeeze(-1), k_hat
+    k_q3, k_lo, k_alpha, k_hat_t = _kivi3_quantize_group_with_hat(kt, group_size=64)
+    return k_q3, k_lo.squeeze(-1), k_alpha.squeeze(-1), k_hat_t.transpose(0, 1, 3, 2)
+
+
+def kivi3_quantize_keys_per_channel_batch(k_chunks: mx.array) -> Tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Batched per-channel KIVI-3 key quantize for ``(B, H_kv, N_c, 64, D)`` without unpack."""
+    if k_chunks.shape[3] != 64:
+        raise ValueError(f"expected chunk len 64 (got {k_chunks.shape[3]})")
+    kt = k_chunks.transpose(0, 1, 2, 4, 3)  # (B, H_kv, N_c, D, 64)
+    k_q3, k_lo, k_alpha, k_hat_t = _kivi3_quantize_group_with_hat(kt, group_size=64)
+    return k_q3, k_lo.squeeze(-1), k_alpha.squeeze(-1), k_hat_t.transpose(0, 1, 2, 4, 3)
 
 
 def kivi3_quantize_values_per_token(v_chunk: mx.array) -> Tuple[mx.array, mx.array, mx.array, mx.array]:
@@ -410,9 +409,12 @@ def kivi3_quantize_values_per_token(v_chunk: mx.array) -> Tuple[mx.array, mx.arr
       - ``v_lo, v_alpha``: ``(B, H_kv, 64, D/32)`` float16
       - ``v_hat``: ``(B, H_kv, 64, D)`` float32
     """
-    v_q3, v_lo, v_alpha = kivi3_quantize_group(v_chunk, group_size=32)
-    v_hat = kivi3_dequantize_group(v_q3, v_lo, v_alpha, group_size=32)
-    return v_q3, v_lo, v_alpha, v_hat
+    return _kivi3_quantize_group_with_hat(v_chunk, group_size=32)
+
+
+def kivi3_quantize_values_per_token_batch(v_chunks: mx.array) -> Tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Batched per-token group-32 KIVI-3 value quantize for ``(B, H_kv, N_c, 64, D)`` without unpack."""
+    return _kivi3_quantize_group_with_hat(v_chunks, group_size=32)
 
 
 # ── Step 2B: 18-Byte (1-bit) / 34-Byte (2-bit) QJL Micro-Tile Sketch ─────────────────────
@@ -2631,52 +2633,86 @@ class QjlFenwickKVCache(_BaseCache):
             self._ring_v[:, :, 0 : l_in - first, :] = v_new[:, :, first:, :].astype(self._ring_v.dtype)
         self._ring_len += l_in
 
-    def _finalize_chunk(self, k_ch: mx.array, v_ch: mx.array) -> None:
-        """Finalize one 64-token chunk into KIVI-3 slab, QJL micro-tile slab, and Fenwick carry-stack."""
-        b_sz, h_kv, _, d = k_ch.shape
+    def _finalize_chunks(self, k_ch_all: mx.array, v_ch_all: mx.array) -> None:
+        """Finalize ``n_c`` contiguous 64-token chunks into KIVI-3, QJL, and Fenwick slabs in one batched pass."""
+        c_sz = self.cfg.chunk_size
+        if k_ch_all.ndim == 4:
+            b_sz, h_kv, total_l, d = k_ch_all.shape
+            if total_l % c_sz != 0:
+                raise ValueError(f"expected length multiple of {c_sz} (got {total_l})")
+            n_c = total_l // c_sz
+            k_c = k_ch_all.reshape(b_sz, h_kv, n_c, c_sz, d)
+            v_c = v_ch_all.reshape(b_sz, h_kv, n_c, c_sz, d)
+        else:
+            b_sz, h_kv, n_c, _, d = k_ch_all.shape
+            k_c = k_ch_all
+            v_c = v_ch_all
+        if n_c == 0:
+            return
         ci = self._evicted_chunks
-        self._ensure_slab_cap(ci + 1, b_sz, h_kv, d)
-        k_q3, k_lo, k_alpha, k_hat_0 = kivi3_quantize_keys_per_channel(k_ch)
-        v_q3, v_lo, v_alpha, v_hat = kivi3_quantize_values_per_token(v_ch)
-        self._k_q3[:, :, ci] = k_q3
-        self._k_lo[:, :, ci] = k_lo
-        self._k_alpha[:, :, ci] = k_alpha
-        self._v_q3[:, :, ci] = v_q3
-        self._v_lo[:, :, ci] = v_lo
-        self._v_alpha[:, :, ci] = v_alpha
+        self._ensure_slab_cap(ci + n_c, b_sz, h_kv, d)
+        k_q3, k_lo, k_alpha, k_hat_0 = kivi3_quantize_keys_per_channel_batch(k_c)
+        v_q3, v_lo, v_alpha, v_hat = kivi3_quantize_values_per_token_batch(v_c)
+        self._k_q3[:, :, ci : ci + n_c] = k_q3
+        self._k_lo[:, :, ci : ci + n_c] = k_lo
+        self._k_alpha[:, :, ci : ci + n_c] = k_alpha
+        self._v_q3[:, :, ci : ci + n_c] = v_q3
+        self._v_lo[:, :, ci : ci + n_c] = v_lo
+        self._v_alpha[:, :, ci : ci + n_c] = v_alpha
 
         # Step 2B/2C use post-RoPE K_j = R_j k_hat_j^(0) when RoPE is active (no-op on NoPE Inkling).
         if self.inv_freqs is not None:
-            start = self.cfg.sink_tokens + ci * self.cfg.chunk_size
-            pos = mx.arange(start, start + self.cfg.chunk_size, dtype=mx.float32)
-            k_eff = apply_rope(k_hat_0, pos, self.inv_freqs, inverse=False, interleaved=self.cfg.rope_interleaved)
+            start = self.cfg.sink_tokens + ci * c_sz
+            pos = mx.arange(start, start + n_c * c_sz, dtype=mx.float32)
+            k_flat = k_hat_0.reshape(b_sz, h_kv, n_c * c_sz, d)
+            k_eff = apply_rope(k_flat, pos, self.inv_freqs, inverse=False, interleaved=self.cfg.rope_interleaved).reshape(b_sz, h_kv, n_c, c_sz, d)
         else:
             k_eff = k_hat_0
 
-        # Step 2B: 16 QJL micro-tiles (4 tokens each).
+        # Step 2B: Batched QJL micro-tiles (n_c * 16 tiles, 4 tokens each).
         tpc = self.cfg.tiles_per_chunk
-        k_tiles = k_eff.reshape(b_sz, h_kv, tpc, self.cfg.tile_size, d)
+        n_t = n_c * tpc
+        k_tiles = k_eff.reshape(b_sz, h_kv, n_t, self.cfg.tile_size, d)
         ks, km, gam = encode_qjl_micro_tiles(k_tiles, self.eps, self.rot_mask, sketch_bits=self.cfg.sketch_bits)
         t0 = ci * tpc
-        self._k_sign[:, :, t0 : t0 + tpc] = ks
+        self._k_sign[:, :, t0 : t0 + n_t] = ks
         if self.cfg.sketch_bits == 2 and km is not None:
-            self._k_mag[:, :, t0 : t0 + tpc] = km
-        self._gamma[:, :, t0 : t0 + tpc] = gam
+            self._k_mag[:, :, t0 : t0 + n_t] = km
+        self._gamma[:, :, t0 : t0 + n_t] = gam
 
-        # Step 2C: Binary-carry Fenwick push into contiguous GPU root tensors.
-        s1_acc = mx.sum(k_eff, axis=2)  # (B, H_kv, D)
-        s2_acc = mx.sum(v_hat, axis=2)  # (B, H_kv, D)
-        carry = 0
-        m_cur = ci
-        while ((m_cur >> carry) & 1) == 1:
-            s1_acc = s1_acc + self._root_s1[:, :, carry, :]
-            s2_acc = s2_acc + self._root_s2[:, :, carry, :]
-            self._root_s1[:, :, carry, :] = 0.0
-            self._root_s2[:, :, carry, :] = 0.0
-            carry += 1
-        self._root_s1[:, :, carry, :] = s1_acc
-        self._root_s2[:, :, carry, :] = s2_acc
-        self._evicted_chunks = ci + 1
+        # Step 2C: Binary-carry Fenwick push buffered per touched bit (one write per modified bit).
+        s1_all = mx.sum(k_eff, axis=3)  # (B, H_kv, n_c, D)
+        s2_all = mx.sum(v_hat, axis=3)  # (B, H_kv, n_c, D)
+        pending_s1: dict[int, mx.array] = {}
+        pending_s2: dict[int, mx.array] = {}
+        zero_root = mx.zeros((b_sz, h_kv, d), dtype=mx.float32)
+        for j in range(n_c):
+            s1_acc = s1_all[:, :, j, :]
+            s2_acc = s2_all[:, :, j, :]
+            carry = 0
+            m_cur = ci + j
+            while ((m_cur >> carry) & 1) == 1:
+                r1 = pending_s1.get(carry)
+                if r1 is None:
+                    r1 = self._root_s1[:, :, carry, :]
+                    r2 = self._root_s2[:, :, carry, :]
+                else:
+                    r2 = pending_s2[carry]
+                s1_acc = s1_acc + r1
+                s2_acc = s2_acc + r2
+                pending_s1[carry] = zero_root
+                pending_s2[carry] = zero_root
+                carry += 1
+            pending_s1[carry] = s1_acc
+            pending_s2[carry] = s2_acc
+        for bit, val in pending_s1.items():
+            self._root_s1[:, :, bit, :] = val
+            self._root_s2[:, :, bit, :] = pending_s2[bit]
+        self._evicted_chunks = ci + n_c
+
+    def _finalize_chunk(self, k_ch: mx.array, v_ch: mx.array) -> None:
+        """Finalize one 64-token chunk into KIVI-3 slab, QJL micro-tile slab, and Fenwick carry-stack."""
+        self._finalize_chunks(k_ch[:, :, None, :, :], v_ch[:, :, None, :, :])
 
     def _store_tokens(self, k: mx.array, v: mx.array) -> None:
         b_sz, h_kv, l_in, d = k.shape
@@ -2714,21 +2750,26 @@ class QjlFenwickKVCache(_BaseCache):
         while pos_rem < rem_len:
             space = self.cfg.ring_capacity - self._ring_len
             if space == 0:
-                k_ch, v_ch = self._read_ring_prefix(c_sz)
-                self._ring_head = (self._ring_head + c_sz) % self.cfg.ring_capacity
-                self._ring_len -= c_sz
-                self._finalize_chunk(k_ch, v_ch)
-                space = c_sz
+                need = rem_len - pos_rem
+                n_evict = min(self._ring_len // c_sz, max(1, (need + c_sz - 1) // c_sz))
+                ev_len = n_evict * c_sz
+                k_chs, v_chs = self._read_ring_prefix(ev_len)
+                self._ring_head = (self._ring_head + ev_len) % self.cfg.ring_capacity
+                self._ring_len -= ev_len
+                self._finalize_chunks(k_chs, v_chs)
+                space = ev_len
             take = min(space, rem_len - pos_rem)
             self._push_ring_inplace(rem_k[:, :, pos_rem : pos_rem + take, :], rem_v[:, :, pos_rem : pos_rem + take, :])
             pos_rem += take
 
         target_m = qjl_chunk_count(self.offset, s_tok, c_sz, self.cfg.window_chunks)
-        while self._evicted_chunks < target_m and self._ring_len >= c_sz:
-            k_ch, v_ch = self._read_ring_prefix(c_sz)
-            self._ring_head = (self._ring_head + c_sz) % self.cfg.ring_capacity
-            self._ring_len -= c_sz
-            self._finalize_chunk(k_ch, v_ch)
+        n_evict = min(target_m - self._evicted_chunks, self._ring_len // c_sz)
+        if n_evict > 0:
+            ev_len = n_evict * c_sz
+            k_chs, v_chs = self._read_ring_prefix(ev_len)
+            self._ring_head = (self._ring_head + ev_len) % self.cfg.ring_capacity
+            self._ring_len -= ev_len
+            self._finalize_chunks(k_chs, v_chs)
 
     def _hot_kv_dense(self) -> Tuple[mx.array, mx.array, mx.array]:
         """Contiguous hot keys, values, and logical positions (used when M == 0 or reference path)."""
@@ -2907,50 +2948,55 @@ class QjlFenwickKVCache(_BaseCache):
             res_k = res_v = res_cnt = None
 
         q_pos = mx.arange(t0, t0 + l_c, dtype=mx.int32)[:, None]
-        q_grp = q_chunk.astype(mx.float32).reshape(b_sz, h_kv, g_rep, l_c, d)
+        q_f32 = q_chunk.astype(mx.float32)
         dist_h = q_pos - hpos[None, :]
         vis_h = dist_h >= 0
-        lh = scale * mx.einsum("bhgld,bhkd->bhglk", q_grp, k_hot.astype(mx.float32))
-        if bias_chunk is not None:
-            r_b = int(bias_chunk.shape[-1])
-            bf = bias_chunk.astype(mx.float32).transpose(0, 2, 1, 3).reshape(b_sz, h_kv, g_rep, l_c, r_b)
-            by_d = mx.take_along_axis(bf, mx.broadcast_to(mx.clip(dist_h, 0, r_b - 1)[None, None, None], (b_sz, h_kv, g_rep, l_c, hpos.shape[0])), axis=-1)
-            lh = lh + mx.where((dist_h < r_b)[None, None, None], by_d, 0.0)
-        lh = mx.where(vis_h[None, None, None], lh, -mx.inf)
-        l_parts = [lh]
+        bf = (
+            bias_chunk.astype(mx.float32).transpose(0, 2, 1, 3).reshape(b_sz, h_kv, g_rep, l_c, int(bias_chunk.shape[-1]))
+            if bias_chunk is not None
+            else None
+        )
+        r_b = int(bias_chunk.shape[-1]) if bias_chunk is not None else 0
+
+        if bf is not None:
+            idx_h = mx.broadcast_to(mx.clip(dist_h, 0, r_b - 1)[None, None, None], (b_sz, h_kv, g_rep, l_c, hpos.shape[0]))
+            m_h = mx.where((dist_h < r_b)[None, None, None], mx.take_along_axis(bf, idx_h, axis=-1), 0.0)
+            m_h = mx.where(vis_h[None, None, None], m_h, -mx.inf)
+        else:
+            m_h = mx.broadcast_to(mx.where(vis_h, 0.0, -mx.inf)[None, None, None].astype(mx.float32), (b_sz, h_kv, g_rep, l_c, hpos.shape[0]))
+
+        k_parts = [k_hot.astype(mx.float32)]
         v_parts = [v_hot.astype(mx.float32)]
+        m_parts = [m_h]
 
         if k_ret.shape[2] > 0:
-            lr = scale * mx.einsum("bhgld,bhkd->bhglk", q_grp, k_ret.astype(mx.float32))
-            if bias_chunk is not None:
-                r_b = int(bias_chunk.shape[-1])
-                bf = bias_chunk.astype(mx.float32).transpose(0, 2, 1, 3).reshape(b_sz, h_kv, g_rep, l_c, r_b)
+            k_parts.append(k_ret.astype(mx.float32))
+            v_parts.append(v_ret.astype(mx.float32))
+            if bf is not None:
                 dist_r = q_pos[None, None, :, :] - rpos[:, :, None, :]  # (B, H_kv, l_c, n_ret)
                 idx_r = mx.broadcast_to(mx.clip(dist_r, 0, r_b - 1)[:, :, None, :, :], (b_sz, h_kv, g_rep, l_c, rpos.shape[-1]))
-                by_dr = mx.take_along_axis(bf, idx_r, axis=-1)
-                lr = lr + mx.where(((dist_r >= 0) & (dist_r < r_b))[:, :, None, :, :], by_dr, 0.0)
-            l_parts.append(lr)
-            v_parts.append(v_ret.astype(mx.float32))
+                m_r = mx.where(((dist_r >= 0) & (dist_r < r_b))[:, :, None, :, :], mx.take_along_axis(bf, idx_r, axis=-1), 0.0)
+            else:
+                m_r = mx.zeros((b_sz, h_kv, g_rep, l_c, int(k_ret.shape[2])), dtype=mx.float32)
+            m_parts.append(m_r)
 
         if res_cnt is not None and res_k is not None and res_v is not None and self.cfg.eta > 0.0:
-            lb = scale * mx.einsum("bhgld,bhnd->bhgln", q_grp, res_k.astype(mx.float32))
-            ln_c = mx.where(res_cnt > 0.0, mx.log(mx.maximum(res_cnt, 1.0)), -mx.inf)[:, :, None, None, :]
-            l_parts.append(lb + ln_c)
+            k_parts.append(res_k.astype(mx.float32))
             v_parts.append(res_v.astype(mx.float32))
+            ln_c = mx.where(res_cnt > 0.0, mx.log(mx.maximum(res_cnt, 1.0)), -mx.inf)[:, :, None, None, :]
+            m_parts.append(mx.broadcast_to(ln_c, (b_sz, h_kv, g_rep, l_c, int(res_cnt.shape[-1]))))
 
-        all_l = mx.concatenate(l_parts, axis=-1)
-        all_v = mx.concatenate(v_parts, axis=2)
         if sinks_chunk is not None:
+            k_parts.append(mx.zeros((b_sz, h_kv, 1, d), dtype=mx.float32))
+            v_parts.append(mx.zeros((b_sz, h_kv, 1, d), dtype=mx.float32))
             sk = sinks_chunk.astype(mx.float32).transpose(0, 2, 1).reshape(b_sz, h_kv, g_rep, l_c, 1)
-            m_max = mx.maximum(mx.max(all_l, axis=-1, keepdims=True), sk)
-            p = mx.exp(all_l - m_max)
-            den = mx.sum(p, axis=-1, keepdims=True) + mx.exp(sk - m_max)
-        else:
-            m_max = mx.max(all_l, axis=-1, keepdims=True)
-            p = mx.exp(all_l - m_max)
-            den = mx.sum(p, axis=-1, keepdims=True)
-        out = mx.einsum("bhglk,bhkd->bhgld", p, all_v) / mx.maximum(den, 1e-30)
-        return out.reshape(b_sz, h_q, l_c, d).transpose(0, 2, 1, 3).astype(q_chunk.dtype)
+            m_parts.append(sk)
+
+        all_k = mx.concatenate(k_parts, axis=2) if len(k_parts) > 1 else k_parts[0]
+        all_v = mx.concatenate(v_parts, axis=2) if len(v_parts) > 1 else v_parts[0]
+        all_m = (mx.concatenate(m_parts, axis=-1) if len(m_parts) > 1 else m_parts[0]).reshape(b_sz, h_q, l_c, -1)
+        out = mx.fast.scaled_dot_product_attention(q_f32, all_k, all_v, scale=scale, mask=all_m)
+        return out.transpose(0, 2, 1, 3).astype(q_chunk.dtype)
 
     def update_and_attend(
         self,

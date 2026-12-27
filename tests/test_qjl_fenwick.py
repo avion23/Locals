@@ -772,3 +772,84 @@ def test_fused_text_qjl_fenwick_steps_and_decode_parity(dtype, tol):
         assert diff_s < tol * 2, f"FusedText QJL seq parity diff={diff_s}"
     else:
         assert diff_s <= 0.15, f"FusedText QJL BF16 seq diff={diff_s}"
+
+
+@pytest.mark.parametrize("chunk_sz", [128, 512])
+@pytest.mark.parametrize("total_len", [512, 2048])
+def test_multichunk_prefill_parity_vs_reference(chunk_sz: int, total_len: int):
+    cfg = qf.QjlFenwickConfig(
+        sink_tokens=4, window_chunks=4, select_budget=8, k_shared=4, k_head=4, sketch_bits=1, eta=1.0
+    )
+    b_sz, h_q, h_kv, d, r_b = 1, 8, 2, 128, 64
+    scale = 1.0 / math.sqrt(float(d))
+    q_all = _rand((b_sz, h_q, total_len, d), seed=101 + total_len + chunk_sz)
+    k_all = _rand((b_sz, h_kv, total_len, d), seed=201 + total_len + chunk_sz)
+    v_all = _rand((b_sz, h_kv, total_len, d), seed=301 + total_len + chunk_sz)
+    bias_all = _rand((b_sz, total_len, h_q, r_b), seed=401 + total_len) * 0.1
+    sinks_all = _rand((b_sz, total_len, h_q), seed=501 + total_len) * 0.2
+
+    # Reference cache populated strictly 64 tokens at a time with explicit reference attention.
+    c_ref = qf.QjlFenwickKVCache(cfg, visit_idx=3, layer_idx=1)
+    c_bat = qf.QjlFenwickKVCache(cfg, visit_idx=3, layer_idx=1)
+
+    for a in range(0, total_len, 64):
+        b = min(total_len, a + 64)
+        c_ref.update_and_fetch(k_all[:, :, a:b, :], v_all[:, :, a:b, :])
+
+    for a in range(0, total_len, chunk_sz):
+        b = min(total_len, a + chunk_sz)
+        c_bat.update_and_fetch(k_all[:, :, a:b, :], v_all[:, :, a:b, :])
+
+    assert c_bat._evicted_chunks == c_ref._evicted_chunks
+    m = c_bat._evicted_chunks
+    assert m > 0
+    assert int(mx.max(mx.abs(c_bat._k_q3[:, :, :m].astype(mx.int64) - c_ref._k_q3[:, :, :m].astype(mx.int64))).item()) == 0
+    assert int(mx.max(mx.abs(c_bat._v_q3[:, :, :m].astype(mx.int64) - c_ref._v_q3[:, :, :m].astype(mx.int64))).item()) == 0
+    assert int(mx.max(mx.abs(c_bat._k_sign[:, :, : m * 16].astype(mx.int64) - c_ref._k_sign[:, :, : m * 16].astype(mx.int64))).item()) == 0
+    assert float(mx.max(mx.abs(c_bat._gamma[:, :, : m * 16].astype(mx.float32) - c_ref._gamma[:, :, : m * 16].astype(mx.float32))).item()) == 0.0
+    assert float(mx.max(mx.abs(c_bat._root_s1 - c_ref._root_s1)).item()) < 1e-4
+    assert float(mx.max(mx.abs(c_bat._root_s2 - c_ref._root_s2)).item()) < 1e-4
+
+    # Verify _attend_subchunk_evicted (SDPA path) matches exact FP32 einsum reference (< 1e-4).
+    l_c = chunk_sz
+    t0 = total_len - l_c
+    qo = q_all[:, :, t0:, :][0].transpose(1, 0, 2)  # (l_c, H_q, D)
+    bi = bias_all[0, t0:, :, :]
+    sk = sinks_all[0, t0:, :]
+    out_fast = c_bat.attend(qo, bi, sk, scale=scale, seq=True)
+
+    # Exact einsum reference on the same cache state.
+    q_chunk = qo.transpose(1, 0, 2)[None]
+    k_hot, v_hot, hpos = c_ref._hot_kv_dense()
+    g_rep = h_q // h_kv
+    b_sel = c_ref._route_subblocks(q_chunk[:, :, l_c // 2, :], t0 + l_c // 2, scale)
+    k_ret, v_ret, rpos = c_ref._gather_selected_ret(b_sel)
+    res_k, res_v, res_cnt = qf.compute_fenwick_residuals(
+        c_ref._root_s1, c_ref._root_s2, m, b_sel,
+        c_ref._k_q3, c_ref._k_lo, c_ref._k_alpha,
+        c_ref._v_q3, c_ref._v_lo, c_ref._v_alpha,
+        inv_freqs=c_ref.inv_freqs, sink_tokens=c_ref.cfg.sink_tokens,
+    )
+    q_pos = mx.arange(t0, t0 + l_c, dtype=mx.int32)[:, None]
+    q_grp = q_chunk.astype(mx.float32).reshape(b_sz, h_kv, g_rep, l_c, d)
+    bf = bi[None].astype(mx.float32).transpose(0, 2, 1, 3).reshape(b_sz, h_kv, g_rep, l_c, r_b)
+    dist_h = q_pos - hpos[None, :]
+    lh = scale * mx.einsum("bhgld,bhkd->bhglk", q_grp, k_hot.astype(mx.float32))
+    by_dh = mx.take_along_axis(bf, mx.broadcast_to(mx.clip(dist_h, 0, r_b - 1)[None, None, None], (b_sz, h_kv, g_rep, l_c, hpos.shape[0])), axis=-1)
+    lh = mx.where((dist_h >= 0)[None, None, None], lh + mx.where((dist_h < r_b)[None, None, None], by_dh, 0.0), -mx.inf)
+    lr = scale * mx.einsum("bhgld,bhkd->bhglk", q_grp, k_ret.astype(mx.float32))
+    dist_r = q_pos[None, None, :, :] - rpos[:, :, None, :]
+    by_dr = mx.take_along_axis(bf, mx.broadcast_to(mx.clip(dist_r, 0, r_b - 1)[:, :, None, :, :], (b_sz, h_kv, g_rep, l_c, rpos.shape[-1])), axis=-1)
+    lr = lr + mx.where(((dist_r >= 0) & (dist_r < r_b))[:, :, None, :, :], by_dr, 0.0)
+    lb = scale * mx.einsum("bhgld,bhnd->bhgln", q_grp, res_k.astype(mx.float32))
+    ln_c = mx.where(res_cnt > 0.0, mx.log(mx.maximum(res_cnt, 1.0)), -mx.inf)[:, :, None, None, :]
+    all_l = mx.concatenate([lh, lr, lb + ln_c], axis=-1)
+    all_v = mx.concatenate([v_hot.astype(mx.float32), v_ret.astype(mx.float32), res_v.astype(mx.float32)], axis=2)
+    sk_f = sk[None].astype(mx.float32).transpose(0, 2, 1).reshape(b_sz, h_kv, g_rep, l_c, 1)
+    m_max = mx.maximum(mx.max(all_l, axis=-1, keepdims=True), sk_f)
+    p = mx.exp(all_l - m_max)
+    den = mx.sum(p, axis=-1, keepdims=True) + mx.exp(sk_f - m_max)
+    out_ref = (mx.einsum("bhglk,bhkd->bhgld", p, all_v) / mx.maximum(den, 1e-30)).reshape(b_sz, h_q, l_c, d).transpose(0, 2, 1, 3)[0]
+
+    max_diff = float(mx.max(mx.abs(out_fast.astype(mx.float32) - out_ref)).item())
+    assert max_diff < 1e-4, f"chunk={chunk_sz} L={total_len} max_abs_diff={max_diff}"
