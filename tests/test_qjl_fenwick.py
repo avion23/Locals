@@ -853,3 +853,46 @@ def test_multichunk_prefill_parity_vs_reference(chunk_sz: int, total_len: int):
 
     max_diff = float(mx.max(mx.abs(out_fast.astype(mx.float32) - out_ref)).item())
     assert max_diff < 1e-4, f"chunk={chunk_sz} L={total_len} max_abs_diff={max_diff}"
+
+
+def test_qjl_pin_recent_validation(monkeypatch):
+    with pytest.raises(ValueError):
+        qf.QjlFenwickConfig(pin_recent=-1)
+    monkeypatch.delenv("LOCALS_QJL_PIN_RECENT", raising=False)
+    assert qf.QjlFenwickConfig.from_env().pin_recent == 0
+    monkeypatch.setenv("LOCALS_QJL_PIN_RECENT", "32")
+    assert qf.QjlFenwickConfig.from_env().pin_recent == 32
+
+
+def test_qjl_pin_recent_routing_and_metal_parity():
+    mx.random.seed(7)
+    b_sz, h_q, h_kv, d = 1, 8, 2, 128
+    l_tok = 4 + 24 * 64  # 24 chunks -> 16 evicted chunks (64 sub-blocks) at W=8
+    cfg = qf.QjlFenwickConfig(
+        sink_tokens=4, window_chunks=8, select_budget=64,
+        k_shared=16, k_head=16, pin_recent=32, sketch_bits=1, eta=1.0,
+    )
+    cache = qf.QjlFenwickKVCache(config=cfg, layer_idx=0)
+    k = mx.random.normal((b_sz, h_kv, l_tok, d)).astype(mx.bfloat16)
+    v = mx.random.normal((b_sz, h_kv, l_tok, d)).astype(mx.bfloat16)
+    cache.update_and_fetch(k, v)
+    mx.eval(cache._ring_k, cache._ring_v, cache._k_sign, cache._gamma)
+
+    n_sub = cache._evicted_chunks * 4
+    assert n_sub == 64
+    q_step = mx.random.normal((b_sz, h_q, d)).astype(mx.bfloat16)
+    scale = 1.0 / (d ** 0.5)
+    b_sel = cache._route_subblocks(q_step, l_tok - 1, scale)
+    assert b_sel.shape == (b_sz, h_kv, 64)
+    sel_list = b_sel.tolist()[0]
+    expected_tail = list(range(n_sub - 32, n_sub))
+    for h in range(h_kv):
+        head_sel = sel_list[h]
+        assert head_sel[32:] == expected_tail
+        assert all(idx < n_sub - 32 for idx in head_sel[:32])
+        assert len(set(head_sel)) == 64
+
+    out_metal = cache.attend_step(q_step, None, None, l_tok - 1, scale, use_metal=True)
+    out_ref = cache.attend_step(q_step, None, None, l_tok - 1, scale, use_metal=False)
+    diff = float(mx.max(mx.abs(out_metal.astype(mx.float32) - out_ref.astype(mx.float32))).item())
+    assert diff < 1e-2, f"pin_recent Metal vs ref max_diff={diff}"

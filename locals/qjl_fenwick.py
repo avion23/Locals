@@ -56,6 +56,7 @@ class QjlFenwickConfig:
     select_budget: int = 32  # P (max selected sub-blocks per KV head)
     k_shared: int = 16  # k_s
     k_head: int = 16  # k_g
+    pin_recent: int = 0  # pinned most-recent evicted sub-blocks inside select_budget
     sketch_bits: int = 1  # 1 (18 B/tile) or 2 (34 B/tile)
     eta: float = 1.0  # Fenwick residual inclusion weight (0.0 or 1.0)
     rope_dims: int = 0
@@ -77,6 +78,8 @@ class QjlFenwickConfig:
             raise ValueError(f"select_budget must be >= 0 (got {self.select_budget})")
         if self.k_shared < 0 or self.k_head < 0:
             raise ValueError("k_shared and k_head must be >= 0")
+        if self.pin_recent < 0:
+            raise ValueError(f"pin_recent must be >= 0 (got {self.pin_recent})")
         if self.sketch_bits not in (1, 2):
             raise ValueError(f"sketch_bits must be 1 or 2 (got {self.sketch_bits})")
         if self.eta not in (0.0, 1.0):
@@ -109,6 +112,7 @@ class QjlFenwickConfig:
             select_budget=int(env.get("LOCALS_QJL_P", "32")),
             k_shared=int(env.get("LOCALS_QJL_KS", "16")),
             k_head=int(env.get("LOCALS_QJL_KG", "16")),
+            pin_recent=int(env.get("LOCALS_QJL_PIN_RECENT", "0")),
             sketch_bits=int(env.get("LOCALS_QJL_SKETCH_BITS", "1")),
             eta=float(env.get("LOCALS_QJL_ETA", "1.0")),
         )
@@ -2814,9 +2818,28 @@ class QjlFenwickKVCache(_BaseCache):
         scores = popcnt_scan_metal(
             q_planes, q_meta, self._k_sign, self._k_mag, self._gamma, n_sub, scale, sketch_bits=self.cfg.sketch_bits
         )
-        return select_subblocks_round_robin(
-            scores, h_kv, t, self.cfg.select_budget, self.cfg.k_shared, self.cfg.k_head
+        r_pin = self.cfg.pin_recent
+        if r_pin <= 0:
+            return select_subblocks_round_robin(
+                scores, h_kv, t, self.cfg.select_budget, self.cfg.k_shared, self.cfg.k_head
+            )
+        p_tot = self.cfg.select_budget
+        r_eff = min(r_pin, p_tot, n_sub)
+        if r_eff <= 0:
+            return select_subblocks_round_robin(
+                scores, h_kv, t, p_tot, self.cfg.k_shared, self.cfg.k_head
+            )
+        n_old = n_sub - r_eff
+        p_old = p_tot - r_eff
+        pin_idx = mx.broadcast_to(
+            mx.arange(n_old, n_sub, dtype=mx.int32)[None, None, :], (b_sz, h_kv, r_eff)
         )
+        if p_old <= 0 or n_old <= 0:
+            return pin_idx
+        ks_old = min(self.cfg.k_shared, p_old)
+        kg_old = min(self.cfg.k_head, n_old)
+        old_sel = select_subblocks_round_robin(scores[:, :, :n_old], h_kv, t, p_old, ks_old, kg_old)
+        return mx.concatenate([old_sel, pin_idx], axis=-1)
 
     def attend_step(
         self,
