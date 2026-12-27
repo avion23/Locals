@@ -454,6 +454,106 @@ def test_step4b_metal_decode_parity_rbias_sinks_eta_gate_and_ring_wrap():
     assert float(mx.max(mx.abs(o1 - o4)).item()) < 1e-4
 
 
+def test_step4b_fused_fenwick_parity_matrix():
+    """Differential parity for FUSED_FENWICK across NSPLIT, gate, eta, m_chunks, dups/-1, and count_D==0."""
+    b_sz, h_q, h_kv, d = 1, 6, 2, 128
+    cap_chunks = 8
+    n_sink = 4
+    ring_cap = 128
+    ring_len = 64
+    ring_head = 17
+    max_bits = 24
+    r_bias = 64
+    scale = 1.0 / math.sqrt(float(d))
+
+    # Build synthetic KIVI-3 chunks (0..cap_chunks-1) and matching root sums.
+    k_chunks = _rand((b_sz, h_kv, cap_chunks, 64, d), seed=101)
+    v_chunks = _rand((b_sz, h_kv, cap_chunks, 64, d), seed=102)
+    k_q3, k_lo, k_alpha = qf.kivi3_quantize_group(k_chunks.transpose(0, 1, 2, 4, 3), group_size=64)
+    k_lo = k_lo.squeeze(-1).astype(mx.float16)
+    k_alpha = k_alpha.squeeze(-1).astype(mx.float16)
+    v_q3, v_lo, v_alpha = qf.kivi3_quantize_group(v_chunks, group_size=32)
+    v_lo = v_lo.astype(mx.float16)
+    v_alpha = v_alpha.astype(mx.float16)
+
+    k_sink = _rand((b_sz, h_kv, n_sink, d), seed=103).astype(mx.bfloat16)
+    v_sink = _rand((b_sz, h_kv, n_sink, d), seed=104).astype(mx.bfloat16)
+    k_ring = _rand((b_sz, h_kv, ring_cap, d), seed=105).astype(mx.bfloat16)
+    v_ring = _rand((b_sz, h_kv, ring_cap, d), seed=106).astype(mx.bfloat16)
+    q = _rand((b_sz, h_q, d), seed=107)
+    sinks = _rand((b_sz, h_q), seed=108) * 0.5
+    gate = _rand((b_sz, h_q, d), seed=109)
+
+    for m_chunks in (1, 5, 241, 65535):
+        # Populate root_s1/root_s2 with valid finite sums on all active bits of m_chunks.
+        root_s1 = _rand((b_sz, h_kv, max_bits, d), seed=110 + m_chunks) * 10.0
+        root_s2 = _rand((b_sz, h_kv, max_bits, d), seed=210 + m_chunks) * 10.0
+        if m_chunks == 1:
+            # 100%-selected small Fenwick root (bit 0 = chunk 0 -> 4 sub-blocks 0,1,2,3 -> count_D == 0),
+            # plus duplicate (1) and invalid (-1, 999) entries.
+            b_list = [[[0, 1, 2, 3, 1, -1, 999, 0] for _ in range(h_kv)]]
+            # Match root_s1/s2 exactly to dequantized chunk 0 sum so count_D==0 has exact zero residual.
+            k_dq = qf.kivi3_dequantize_group(k_q3[:, :, :1], k_lo[:, :, :1, :, None], k_alpha[:, :, :1, :, None], group_size=64).transpose(0, 1, 2, 4, 3)
+            v_dq = qf.kivi3_dequantize_group(v_q3[:, :, :1], v_lo[:, :, :1], v_alpha[:, :, :1], group_size=32)
+            r0_k = mx.sum(k_dq, axis=3)
+            r0_v = mx.sum(v_dq, axis=3)
+            root_s1 = mx.concatenate([r0_k, root_s1[:, :, 1:, :]], axis=2)
+            root_s2 = mx.concatenate([r0_v, root_s2[:, :, 1:, :]], axis=2)
+        elif m_chunks == 5:
+            # m_chunks=5 (bits 0 and 2): chunk 4 maps to bit 0 (64 tokens), chunks 0..3 map to bit 2.
+            # Test duplicate + -1 + partial selection from chunks 0..3 (only allocated chunks 0..7 used).
+            b_list = [[[0, 1, 2, 3, 16, 17, 18, 19, 16, -1, 4, 5] for _ in range(h_kv)]]
+            k_dq = qf.kivi3_dequantize_group(k_q3[:, :, 4:5], k_lo[:, :, 4:5, :, None], k_alpha[:, :, 4:5, :, None], group_size=64).transpose(0, 1, 2, 4, 3)
+            v_dq = qf.kivi3_dequantize_group(v_q3[:, :, 4:5], v_lo[:, :, 4:5], v_alpha[:, :, 4:5], group_size=32)
+            r0_k = mx.sum(k_dq, axis=3)
+            r0_v = mx.sum(v_dq, axis=3)
+            root_s1 = mx.concatenate([r0_k, root_s1[:, :, 1:, :]], axis=2)
+            root_s2 = mx.concatenate([r0_v, root_s2[:, :, 1:, :]], axis=2)
+        else:
+            # Select sub-blocks from chunks 0..7 with a duplicate and -1.
+            b_list = [[[0, 2, 5, 9, 12, 16, 20, 27, 5, -1, 31] for _ in range(h_kv)]]
+        b_sel = mx.array(b_list, dtype=mx.int32)
+
+        s_t = n_sink + m_chunks * 64
+        t_pos = s_t + ring_len - 1
+        bias = _rand((b_sz, h_q, r_bias), seed=120) * 0.15
+
+        # Reference path: dense hot + gather_kivi3 + reference Fenwick subtraction.
+        k_hot = mx.concatenate([k_sink.astype(mx.float32), mx.take(k_ring, mx.array([(ring_head + i) % ring_cap for i in range(ring_len)], dtype=mx.int32), axis=2).astype(mx.float32)], axis=2)
+        v_hot = mx.concatenate([v_sink.astype(mx.float32), mx.take(v_ring, mx.array([(ring_head + i) % ring_cap for i in range(ring_len)], dtype=mx.int32), axis=2).astype(mx.float32)], axis=2)
+        hpos = mx.broadcast_to(mx.array(list(range(n_sink)) + [s_t + i for i in range(ring_len)], dtype=mx.int32)[None, None, :], (b_sz, h_kv, n_sink + ring_len))
+        b_valid = mx.array([[[sb for sb in row if 0 <= sb < 4 * m_chunks] for row in b_list[0]]], dtype=mx.int32)
+        k_ret, v_ret, rpos = qf.gather_kivi3_subblocks_metal(b_valid, k_q3, k_lo, k_alpha, v_q3, v_lo, v_alpha, m_chunks, n_sink)
+        res_k, res_v, res_cnt = qf.compute_fenwick_residuals_reference(
+            root_s1, root_s2, m_chunks, b_sel, k_q3, k_lo, k_alpha, v_q3, v_lo, v_alpha
+        )
+
+        for nsplit in (1, 3, 4):
+            for use_gate in (False, True):
+                g_arg = gate if use_gate else None
+                for eta_val in (0.0, 1.0):
+                    out_ref = qf.attend_qjl_fenwick_reference(
+                        q, k_hot, v_hot, hpos, k_ret, v_ret, rpos, res_k, res_v, res_cnt,
+                        bias, sinks, eta_val, t_pos, scale, gate=g_arg,
+                    )
+                    out_fused = qf.qjl_fenwick_decode_metal(
+                        q, k_sink, v_sink, k_ring, v_ring, ring_head, ring_len, s_t,
+                        k_q3, k_lo, k_alpha, v_q3, v_lo, v_alpha,
+                        b_sel, None, None, None,
+                        bias, sinks, eta_val, t_pos, scale,
+                        gate=g_arg,
+                        nsplit=nsplit,
+                        root_s1=root_s1,
+                        root_s2=root_s2,
+                        m_chunks=m_chunks,
+                    )
+                    diff = float(mx.max(mx.abs(out_fused - out_ref)).item())
+                    assert diff < 1e-4, (
+                        f"FUSED_FENWICK diff={diff} "
+                        f"(m={m_chunks}, nsplit={nsplit}, gate={use_gate}, eta={eta_val})"
+                    )
+
+
 def test_step4b_jensen_kl_inequality():
     # For pure first-order centroid residual (Delta_D = 0) and equal values,
     # Jensen's inequality guarantees 0 <= KL(p_hat || p^Q).

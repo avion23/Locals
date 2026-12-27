@@ -1689,6 +1689,7 @@ _QJL_DECODE_PASS1_SRC = """
     const int R_bias = meta[7];
     const int t_pos = meta[8];
     const int cap_chunks = meta[9];
+    const int m_chunks = meta[10];
     const float scale = prm[0];
 
     float qv[G][VPT];
@@ -1709,11 +1710,6 @@ _QJL_DECODE_PASS1_SRC = """
     }
 
     const int n_hot = n_sink + ring_len;
-    const int total = n_hot + n_ret;
-    const int chunk = (total + NSPLIT - 1) / NSPLIT;
-    const int k_beg = int(sp) * chunk;
-    const int k_end = min(total, k_beg + chunk);
-
     const size_t kv_sink_base = (size_t(b) * H_KV + h_kv) * size_t(max(n_sink, 1));
     const size_t kv_ring_base = (size_t(b) * H_KV + h_kv) * size_t(max(ring_cap, 1));
     const size_t kq_base = (size_t(b) * H_KV + h_kv) * size_t(max(cap_chunks, 1)) * D;
@@ -1722,123 +1718,380 @@ _QJL_DECODE_PASS1_SRC = """
     const size_t vp_base = (size_t(b) * H_KV + h_kv) * size_t(max(cap_chunks, 1)) * 64;
     const size_t sel_base = (size_t(b) * H_KV + h_kv) * size_t(max(n_sel, 1));
 
-    for (int idx = k_beg + int(sg); idx < k_end; idx += int(NSG)) {
-        float kk[VPT];
-        float vv[VPT];
-        int tok_pos = -1;
-        if (idx < n_hot) {
-            if (idx < n_sink) {
-                const size_t r = (kv_sink_base + size_t(idx)) * D;
-                tok_pos = idx;
-                for (uint i = 0; i < VPT; ++i) {
-                    const uint d = lane + i * 32;
-                    kk[i] = d < D ? float(k_sink[r + d]) : 0.0f;
-                    vv[i] = d < D ? float(v_sink[r + d]) : 0.0f;
-                }
-            } else {
-                const int ri = idx - n_sink;
-                const int slot = (ring_head + ri) % ring_cap;
-                const size_t r = (kv_ring_base + size_t(slot)) * D;
-                tok_pos = s_t + ri;
-                for (uint i = 0; i < VPT; ++i) {
-                    const uint d = lane + i * 32;
-                    kk[i] = d < D ? float(k_ring[r + d]) : 0.0f;
-                    vv[i] = d < D ? float(v_ring[r + d]) : 0.0f;
-                }
+    if constexpr (FUSED_FENWICK) {
+        // Split layout: NSPLIT==1 runs hot+ret+residual on sp==0; NSPLIT>1 runs ALL ret+residual on sp==0
+        // and splits n_hot evenly across sp=1..NSPLIT-1.
+        if (NSPLIT == 1 || sp > 0) {
+            int h_beg = 0;
+            int h_end = n_hot;
+            if constexpr (NSPLIT > 1) {
+                const int hot_splits = int(NSPLIT) - 1;
+                const int hot_chunk = (n_hot + hot_splits - 1) / hot_splits;
+                h_beg = (int(sp) - 1) * hot_chunk;
+                h_end = min(n_hot, h_beg + hot_chunk);
             }
-        } else {
-            const int r_off = idx - n_hot;
-            const int s_i = r_off >> 4;
-            const int j_in_sb = r_off & 15;
-            const int sb = b_sel[sel_base + size_t(s_i)];
-            if (sb < 0) continue;
-            const int ch = sb >> 2;
-            const int j = (sb & 3) * 16 + j_in_sb;
-            tok_pos = n_sink + sb * 16 + j_in_sb;
-            // Key KIVI-3 in-register unpack (per-channel across 64 tokens).
-            const uint k_wgrp = uint(j) >> 5;
-            const uint k_bit = (uint(j) & 31u) * 3u;
-            const uint k_wi = k_bit >> 5;
-            const uint k_sh = k_bit & 31u;
-            const size_t k_wrow = kq_base + size_t(ch) * D;
-            const size_t k_prow = kp_base + size_t(ch) * D;
-            for (uint i = 0; i < VPT; ++i) {
-                const uint d = lane + i * 32;
-                if (d < D) {
-                    const size_t wo = (k_wrow + d) * 6 + size_t(k_wgrp * 3u + k_wi);
-                    uint code = k_q3[wo] >> k_sh;
-                    if (k_sh > 29u) code |= k_q3[wo + 1] << (32u - k_sh);
-                    code &= 7u;
-                    const size_t po = k_prow + d;
-                    kk[i] = float(k_lo[po]) + float(k_alpha[po]) * float(code);
+            for (int idx = h_beg + int(sg); idx < h_end; idx += int(NSG)) {
+                float kk[VPT];
+                float vv[VPT];
+                int tok_pos = -1;
+                if (idx < n_sink) {
+                    const size_t r = (kv_sink_base + size_t(idx)) * D;
+                    tok_pos = idx;
+                    for (uint i = 0; i < VPT; ++i) {
+                        const uint d = lane + i * 32;
+                        kk[i] = d < D ? float(k_sink[r + d]) : 0.0f;
+                        vv[i] = d < D ? float(v_sink[r + d]) : 0.0f;
+                    }
                 } else {
-                    kk[i] = 0.0f;
+                    const int ri = idx - n_sink;
+                    const int slot = (ring_head + ri) % ring_cap;
+                    const size_t r = (kv_ring_base + size_t(slot)) * D;
+                    tok_pos = s_t + ri;
+                    for (uint i = 0; i < VPT; ++i) {
+                        const uint d = lane + i * 32;
+                        kk[i] = d < D ? float(k_ring[r + d]) : 0.0f;
+                        vv[i] = d < D ? float(v_ring[r + d]) : 0.0f;
+                    }
                 }
-            }
-            // Value KIVI-3 in-register unpack (per-token group size 32).
-            const size_t v_tok_idx = vq_base + size_t(ch) * 64 + size_t(j);
-            const size_t v_ptok_idx = vp_base + size_t(ch) * 64 + size_t(j);
-            for (uint i = 0; i < VPT; ++i) {
-                const uint d = lane + i * 32;
-                if (d < D) {
-                    const uint vg = d >> 5;
-                    const uint v_bit = (d & 31u) * 3u;
-                    const uint v_wi = v_bit >> 5;
-                    const uint v_sh = v_bit & 31u;
-                    const size_t wo = v_tok_idx * V_WORDS + size_t(vg * 3u + v_wi);
-                    uint code = v_q3[wo] >> v_sh;
-                    if (v_sh > 29u) code |= v_q3[wo + 1] << (32u - v_sh);
-                    code &= 7u;
-                    const size_t po = v_ptok_idx * V_GROUPS + vg;
-                    vv[i] = float(v_lo[po]) + float(v_alpha[po]) * float(code);
-                } else {
-                    vv[i] = 0.0f;
+                const int dist = t_pos - tok_pos;
+                for (uint g = 0; g < G; ++g) {
+                    float dot = 0.0f;
+                    for (uint i = 0; i < VPT; ++i) dot += qv[g][i] * kk[i];
+                    float s = simd_sum(dot);
+                    if (R_bias > 0 && dist >= 0 && dist < R_bias) {
+                        const size_t hq = size_t(h_kv) * G + g;
+                        s += float(bias[(size_t(b) * H_Q + hq) * size_t(R_bias) + size_t(dist)]);
+                    }
+                    if (s > mc[g]) {
+                        const float corr = mc[g] == -INFINITY ? 0.0f : fast::exp(mc[g] - s);
+                        lc[g] = fma(lc[g], corr, 1.0f);
+                        for (uint i = 0; i < VPT; ++i) oc[g][i] = fma(oc[g][i], corr, vv[i]);
+                        mc[g] = s;
+                    } else {
+                        const float p = fast::exp(s - mc[g]);
+                        lc[g] += p;
+                        for (uint i = 0; i < VPT; ++i) oc[g][i] = fma(vv[i], p, oc[g][i]);
+                    }
                 }
             }
         }
 
-        const int dist = t_pos - tok_pos;
-        for (uint g = 0; g < G; ++g) {
-            float dot = 0.0f;
-            for (uint i = 0; i < VPT; ++i) dot += qv[g][i] * kk[i];
-            float s = simd_sum(dot);
-            if (R_bias > 0 && dist >= 0 && dist < R_bias) {
-                const size_t hq = size_t(h_kv) * G + g;
-                s += float(bias[(size_t(b) * H_Q + hq) * size_t(R_bias) + size_t(dist)]);
+        constexpr uint MAX_SLOTS = 16;
+        threadgroup float tg_sub_k[MAX_SLOTS][D];
+        threadgroup float tg_sub_v[MAX_SLOTS][D];
+        threadgroup float tg_sub_c[MAX_SLOTS];
+        threadgroup float tg_sb_buf[NSG][D];
+        threadgroup int tg_sb_slot[NSG];
+        threadgroup float tg_sb_cnt[NSG];
+        threadgroup int tg_bit_to_slot[32];
+        threadgroup int tg_slot_to_bit[MAX_SLOTS];
+        threadgroup uint tg_n_slots;
+
+        if (sp == 0) {
+            const uint tid = sg * 32u + lane;
+            if (tid == 0) {
+                uint ns_cnt = 0u;
+                for (uint r = 0u; r < 32u; ++r) {
+                    if (((uint(m_chunks) >> r) & 1u) != 0u && ns_cnt < MAX_SLOTS) {
+                        tg_bit_to_slot[r] = int(ns_cnt);
+                        tg_slot_to_bit[ns_cnt] = int(r);
+                        tg_sub_c[ns_cnt] = 0.0f;
+                        ns_cnt++;
+                    } else {
+                        tg_bit_to_slot[r] = -1;
+                    }
+                }
+                tg_n_slots = ns_cnt;
             }
-            if (s > mc[g]) {
-                const float corr = mc[g] == -INFINITY ? 0.0f : fast::exp(mc[g] - s);
-                lc[g] = fma(lc[g], corr, 1.0f);
-                for (uint i = 0; i < VPT; ++i) oc[g][i] = fma(oc[g][i], corr, vv[i]);
-                mc[g] = s;
-            } else {
-                const float p = fast::exp(s - mc[g]);
-                lc[g] += p;
-                for (uint i = 0; i < VPT; ++i) oc[g][i] = fma(vv[i], p, oc[g][i]);
+            for (uint idx = tid; idx < MAX_SLOTS * D; idx += NSG * 32u) {
+                const uint sl = idx / D;
+                const uint dd = idx % D;
+                tg_sub_k[sl][dd] = 0.0f;
+                tg_sub_v[sl][dd] = 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const int waves = (n_sel + int(NSG) - 1) / int(NSG);
+            for (int w = 0; w < waves; ++w) {
+                const int s_i = w * int(NSG) + int(sg);
+                int sb = -1;
+                bool valid = (s_i < n_sel);
+                bool dup = false;
+                if (valid) {
+                    sb = b_sel[sel_base + size_t(s_i)];
+                    valid = (sb >= 0 && sb < 4 * m_chunks);
+                }
+                if (valid) {
+                    for (int j_p = 0; j_p < s_i; ++j_p) {
+                        if (b_sel[sel_base + size_t(j_p)] == sb) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                }
+
+                float k_l[VPT];
+                float k_a[VPT];
+                uint k_code_sum[VPT];
+                float sb_v[VPT];
+                int sub_slot = -1;
+                for (uint i = 0; i < VPT; ++i) {
+                    k_l[i] = 0.0f;
+                    k_a[i] = 0.0f;
+                    k_code_sum[i] = 0u;
+                    sb_v[i] = 0.0f;
+                }
+
+                if (valid) {
+                    const uint ch = uint(sb) >> 2;
+                    const uint j0 = uint((sb & 3) * 16);
+                    const size_t k_wrow = kq_base + size_t(ch) * D;
+                    const size_t k_prow = kp_base + size_t(ch) * D;
+                    for (uint i = 0; i < VPT; ++i) {
+                        const uint d = lane + i * 32u;
+                        if (d < D) {
+                            const size_t po = k_prow + d;
+                            k_l[i] = float(k_lo[po]);
+                            k_a[i] = float(k_alpha[po]);
+                        }
+                    }
+                    if (!dup) {
+                        const uint r = 31u - clz(ch ^ uint(m_chunks));
+                        sub_slot = tg_bit_to_slot[r];
+                    }
+
+                    for (uint jj = 0; jj < 16u; ++jj) {
+                        const uint j = j0 + jj;
+                        const int tok_pos = n_sink + sb * 16 + int(jj);
+                        const uint k_wgrp = j >> 5;
+                        const uint k_bit = (j & 31u) * 3u;
+                        const uint k_wi = k_bit >> 5;
+                        const uint k_sh = k_bit & 31u;
+                        float kk[VPT];
+                        float vv[VPT];
+                        const size_t v_tok_idx = vq_base + size_t(ch) * 64 + size_t(j);
+                        const size_t v_ptok_idx = vp_base + size_t(ch) * 64 + size_t(j);
+                        for (uint i = 0; i < VPT; ++i) {
+                            const uint d = lane + i * 32u;
+                            if (d < D) {
+                                const size_t k_wo = (k_wrow + d) * 6 + size_t(k_wgrp * 3u + k_wi);
+                                uint kc = k_q3[k_wo] >> k_sh;
+                                if (k_sh > 29u) kc |= k_q3[k_wo + 1] << (32u - k_sh);
+                                kc &= 7u;
+                                k_code_sum[i] += kc;
+                                kk[i] = k_l[i] + k_a[i] * float(kc);
+
+                                const uint vg = d >> 5;
+                                const uint v_bit = (d & 31u) * 3u;
+                                const uint v_wi = v_bit >> 5;
+                                const uint v_sh = v_bit & 31u;
+                                const size_t v_wo = v_tok_idx * V_WORDS + size_t(vg * 3u + v_wi);
+                                uint vc = v_q3[v_wo] >> v_sh;
+                                if (v_sh > 29u) vc |= v_q3[v_wo + 1] << (32u - v_sh);
+                                vc &= 7u;
+                                const size_t v_po = v_ptok_idx * V_GROUPS + vg;
+                                vv[i] = float(v_lo[v_po]) + float(v_alpha[v_po]) * float(vc);
+                                sb_v[i] += vv[i];
+                            } else {
+                                kk[i] = 0.0f;
+                                vv[i] = 0.0f;
+                            }
+                        }
+                        const int dist = t_pos - tok_pos;
+                        for (uint g = 0; g < G; ++g) {
+                            float dot = 0.0f;
+                            for (uint i = 0; i < VPT; ++i) dot += qv[g][i] * kk[i];
+                            float s = simd_sum(dot);
+                            if (R_bias > 0 && dist >= 0 && dist < R_bias) {
+                                const size_t hq = size_t(h_kv) * G + g;
+                                s += float(bias[(size_t(b) * H_Q + hq) * size_t(R_bias) + size_t(dist)]);
+                            }
+                            if (s > mc[g]) {
+                                const float corr = mc[g] == -INFINITY ? 0.0f : fast::exp(mc[g] - s);
+                                lc[g] = fma(lc[g], corr, 1.0f);
+                                for (uint i = 0; i < VPT; ++i) oc[g][i] = fma(oc[g][i], corr, vv[i]);
+                                mc[g] = s;
+                            } else {
+                                const float p = fast::exp(s - mc[g]);
+                                lc[g] += p;
+                                for (uint i = 0; i < VPT; ++i) oc[g][i] = fma(vv[i], p, oc[g][i]);
+                            }
+                        }
+                    }
+                }
+
+                // Cooperative fold of this wave's unique sub-block sums into tg_sub_k/v/c (zero atomics).
+                const bool sub_active = (valid && !dup && sub_slot >= 0);
+                for (uint i = 0; i < VPT; ++i) {
+                    const uint d = lane + i * 32u;
+                    if (d < D) {
+                        tg_sb_buf[sg][d] = sub_active ? (16.0f * k_l[i] + k_a[i] * float(k_code_sum[i])) : 0.0f;
+                    }
+                }
+                if (lane == 0) {
+                    tg_sb_slot[sg] = sub_active ? sub_slot : -1;
+                    tg_sb_cnt[sg] = sub_active ? 16.0f : 0.0f;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint u = 0; u < NSG; ++u) {
+                    const int sl = tg_sb_slot[u];
+                    if (sl >= 0) {
+                        for (uint dd = tid; dd < D; dd += NSG * 32u) {
+                            tg_sub_k[sl][dd] += tg_sb_buf[u][dd];
+                        }
+                    }
+                }
+                if (tid == 0) {
+                    for (uint u = 0; u < NSG; ++u) {
+                        const int sl = tg_sb_slot[u];
+                        if (sl >= 0) tg_sub_c[sl] += tg_sb_cnt[u];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint i = 0; i < VPT; ++i) {
+                    const uint d = lane + i * 32u;
+                    if (d < D) {
+                        tg_sb_buf[sg][d] = sub_active ? sb_v[i] : 0.0f;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint u = 0; u < NSG; ++u) {
+                    const int sl = tg_sb_slot[u];
+                    if (sl >= 0) {
+                        for (uint dd = tid; dd < D; dd += NSG * 32u) {
+                            tg_sub_v[sl][dd] += tg_sb_buf[u][dd];
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            // Stream active Fenwick residual buckets directly from root - tg_sub (zero DRAM round-trip).
+            const size_t root_base = (size_t(b) * H_KV + h_kv) * size_t(MAX_BITS) * D;
+            const uint n_slots = tg_n_slots;
+            for (uint sl = sg; sl < n_slots; sl += NSG) {
+                const uint r = uint(tg_slot_to_bit[sl]);
+                if (r >= MAX_BITS) continue;
+                const float c_d = max(float(64u << r) - tg_sub_c[sl], 0.0f);
+                if (c_d <= 0.0f) continue;
+                const float inv_c = 1.0f / c_d;
+                const float ln_c = metal::log(c_d);
+                const size_t rv_off = root_base + size_t(r) * D;
+                float kk[VPT];
+                float vv[VPT];
+                for (uint i = 0; i < VPT; ++i) {
+                    const uint d = lane + i * 32u;
+                    kk[i] = d < D ? (root_s1[rv_off + d] - tg_sub_k[sl][d]) * inv_c : 0.0f;
+                    vv[i] = d < D ? (root_s2[rv_off + d] - tg_sub_v[sl][d]) * inv_c : 0.0f;
+                }
+                for (uint g = 0; g < G; ++g) {
+                    if (eta_g[g] <= 0.0f) continue;
+                    float dot = 0.0f;
+                    for (uint i = 0; i < VPT; ++i) dot += qv[g][i] * kk[i];
+                    const float s = simd_sum(dot) + ln_c;
+                    if (s > mc[g]) {
+                        const float corr = mc[g] == -INFINITY ? 0.0f : fast::exp(mc[g] - s);
+                        lc[g] = fma(lc[g], corr, 1.0f);
+                        for (uint i = 0; i < VPT; ++i) oc[g][i] = fma(oc[g][i], corr, vv[i]);
+                        mc[g] = s;
+                    } else {
+                        const float p = fast::exp(s - mc[g]);
+                        lc[g] += p;
+                        for (uint i = 0; i < VPT; ++i) oc[g][i] = fma(vv[i], p, oc[g][i]);
+                    }
+                }
             }
         }
-    }
+    } else {
+        const int total = n_hot + n_ret;
+        const int chunk = (total + NSPLIT - 1) / NSPLIT;
+        const int k_beg = int(sp) * chunk;
+        const int k_end = min(total, k_beg + chunk);
 
-    // Stream Fenwick residual buckets on split 0 only (<= 24 buckets, Delta_D = 0).
-    if (sp == 0 && n_buck > 0) {
-        const size_t rb_base = (size_t(b) * H_KV + h_kv) * size_t(n_buck);
-        for (int r_i = int(sg); r_i < n_buck; r_i += int(NSG)) {
-            const float c_d = res_cnt[rb_base + size_t(r_i)];
-            if (c_d <= 0.0f) continue;
-            const float ln_c = metal::log(c_d);
-            const size_t rv_off = (rb_base + size_t(r_i)) * D;
+        for (int idx = k_beg + int(sg); idx < k_end; idx += int(NSG)) {
             float kk[VPT];
             float vv[VPT];
-            for (uint i = 0; i < VPT; ++i) {
-                const uint d = lane + i * 32;
-                kk[i] = d < D ? res_k[rv_off + d] : 0.0f;
-                vv[i] = d < D ? res_v[rv_off + d] : 0.0f;
+            int tok_pos = -1;
+            if (idx < n_hot) {
+                if (idx < n_sink) {
+                    const size_t r = (kv_sink_base + size_t(idx)) * D;
+                    tok_pos = idx;
+                    for (uint i = 0; i < VPT; ++i) {
+                        const uint d = lane + i * 32;
+                        kk[i] = d < D ? float(k_sink[r + d]) : 0.0f;
+                        vv[i] = d < D ? float(v_sink[r + d]) : 0.0f;
+                    }
+                } else {
+                    const int ri = idx - n_sink;
+                    const int slot = (ring_head + ri) % ring_cap;
+                    const size_t r = (kv_ring_base + size_t(slot)) * D;
+                    tok_pos = s_t + ri;
+                    for (uint i = 0; i < VPT; ++i) {
+                        const uint d = lane + i * 32;
+                        kk[i] = d < D ? float(k_ring[r + d]) : 0.0f;
+                        vv[i] = d < D ? float(v_ring[r + d]) : 0.0f;
+                    }
+                }
+            } else {
+                const int r_off = idx - n_hot;
+                const int s_i = r_off >> 4;
+                const int j_in_sb = r_off & 15;
+                const int sb = b_sel[sel_base + size_t(s_i)];
+                if (sb < 0) continue;
+                const int ch = sb >> 2;
+                const int j = (sb & 3) * 16 + j_in_sb;
+                tok_pos = n_sink + sb * 16 + j_in_sb;
+                // Key KIVI-3 in-register unpack (per-channel across 64 tokens).
+                const uint k_wgrp = uint(j) >> 5;
+                const uint k_bit = (uint(j) & 31u) * 3u;
+                const uint k_wi = k_bit >> 5;
+                const uint k_sh = k_bit & 31u;
+                const size_t k_wrow = kq_base + size_t(ch) * D;
+                const size_t k_prow = kp_base + size_t(ch) * D;
+                for (uint i = 0; i < VPT; ++i) {
+                    const uint d = lane + i * 32;
+                    if (d < D) {
+                        const size_t wo = (k_wrow + d) * 6 + size_t(k_wgrp * 3u + k_wi);
+                        uint code = k_q3[wo] >> k_sh;
+                        if (k_sh > 29u) code |= k_q3[wo + 1] << (32u - k_sh);
+                        code &= 7u;
+                        const size_t po = k_prow + d;
+                        kk[i] = float(k_lo[po]) + float(k_alpha[po]) * float(code);
+                    } else {
+                        kk[i] = 0.0f;
+                    }
+                }
+                // Value KIVI-3 in-register unpack (per-token group size 32).
+                const size_t v_tok_idx = vq_base + size_t(ch) * 64 + size_t(j);
+                const size_t v_ptok_idx = vp_base + size_t(ch) * 64 + size_t(j);
+                for (uint i = 0; i < VPT; ++i) {
+                    const uint d = lane + i * 32;
+                    if (d < D) {
+                        const uint vg = d >> 5;
+                        const uint v_bit = (d & 31u) * 3u;
+                        const uint v_wi = v_bit >> 5;
+                        const uint v_sh = v_bit & 31u;
+                        const size_t wo = v_tok_idx * V_WORDS + size_t(vg * 3u + v_wi);
+                        uint code = v_q3[wo] >> v_sh;
+                        if (v_sh > 29u) code |= v_q3[wo + 1] << (32u - v_sh);
+                        code &= 7u;
+                        const size_t po = v_ptok_idx * V_GROUPS + vg;
+                        vv[i] = float(v_lo[po]) + float(v_alpha[po]) * float(code);
+                    } else {
+                        vv[i] = 0.0f;
+                    }
+                }
             }
+
+            const int dist = t_pos - tok_pos;
             for (uint g = 0; g < G; ++g) {
-                if (eta_g[g] <= 0.0f) continue;
                 float dot = 0.0f;
                 for (uint i = 0; i < VPT; ++i) dot += qv[g][i] * kk[i];
-                const float s = simd_sum(dot) + ln_c;
+                float s = simd_sum(dot);
+                if (R_bias > 0 && dist >= 0 && dist < R_bias) {
+                    const size_t hq = size_t(h_kv) * G + g;
+                    s += float(bias[(size_t(b) * H_Q + hq) * size_t(R_bias) + size_t(dist)]);
+                }
                 if (s > mc[g]) {
                     const float corr = mc[g] == -INFINITY ? 0.0f : fast::exp(mc[g] - s);
                     lc[g] = fma(lc[g], corr, 1.0f);
@@ -1848,6 +2101,40 @@ _QJL_DECODE_PASS1_SRC = """
                     const float p = fast::exp(s - mc[g]);
                     lc[g] += p;
                     for (uint i = 0; i < VPT; ++i) oc[g][i] = fma(vv[i], p, oc[g][i]);
+                }
+            }
+        }
+
+        // Stream Fenwick residual buckets on split 0 only (<= 24 buckets, Delta_D = 0).
+        if (sp == 0 && n_buck > 0) {
+            const size_t rb_base = (size_t(b) * H_KV + h_kv) * size_t(n_buck);
+            for (int r_i = int(sg); r_i < n_buck; r_i += int(NSG)) {
+                const float c_d = res_cnt[rb_base + size_t(r_i)];
+                if (c_d <= 0.0f) continue;
+                const float ln_c = metal::log(c_d);
+                const size_t rv_off = (rb_base + size_t(r_i)) * D;
+                float kk[VPT];
+                float vv[VPT];
+                for (uint i = 0; i < VPT; ++i) {
+                    const uint d = lane + i * 32;
+                    kk[i] = d < D ? res_k[rv_off + d] : 0.0f;
+                    vv[i] = d < D ? res_v[rv_off + d] : 0.0f;
+                }
+                for (uint g = 0; g < G; ++g) {
+                    if (eta_g[g] <= 0.0f) continue;
+                    float dot = 0.0f;
+                    for (uint i = 0; i < VPT; ++i) dot += qv[g][i] * kk[i];
+                    const float s = simd_sum(dot) + ln_c;
+                    if (s > mc[g]) {
+                        const float corr = mc[g] == -INFINITY ? 0.0f : fast::exp(mc[g] - s);
+                        lc[g] = fma(lc[g], corr, 1.0f);
+                        for (uint i = 0; i < VPT; ++i) oc[g][i] = fma(oc[g][i], corr, vv[i]);
+                        mc[g] = s;
+                    } else {
+                        const float p = fast::exp(s - mc[g]);
+                        lc[g] += p;
+                        for (uint i = 0; i < VPT; ++i) oc[g][i] = fma(vv[i], p, oc[g][i]);
+                    }
                 }
             }
         }
@@ -1982,6 +2269,7 @@ def _get_qjl_decode_kernels():
             "q", "k_sink", "v_sink", "k_ring", "v_ring",
             "k_q3", "k_lo", "k_alpha", "v_q3", "v_lo", "v_alpha",
             "b_sel", "res_k", "res_v", "res_cnt",
+            "root_s1", "root_s2",
             "bias", "sinks", "eta", "gate", "meta", "prm",
         ]
         _QJL_P1_S1 = mx.fast.metal_kernel(
@@ -2032,6 +2320,9 @@ def qjl_fenwick_decode_metal(
     *,
     gate: Optional[mx.array] = None,
     nsplit: int = _DEFAULT_NSPLIT,
+    root_s1: Optional[mx.array] = None,
+    root_s2: Optional[mx.array] = None,
+    m_chunks: int = 0,
 ) -> mx.array:
     """Launch fused GQA-shared Split-K ``locals_qjl_fenwick_decode`` returning ``(B, H_q, D)`` FP32."""
     b_sz, h_q, d = q.shape
@@ -2073,7 +2364,23 @@ def qjl_fenwick_decode_metal(
         else mx.full((b_sz, h_q), float(eta), dtype=mx.float32)
     )
     gt_in = mx.contiguous(gate.astype(mx.float32).reshape(b_sz, h_q, d)) if has_gate else dummy_f32
-    meta = mx.array([n_sink, ring_head, ring_len, ring_cap, s_t, n_sel, n_buck, r_bias, t_pos, cap_chunks], dtype=mx.int32)
+    fused_fenwick = (
+        root_s1 is not None
+        and root_s2 is not None
+        and int(m_chunks) > 0
+        and int(m_chunks).bit_count() <= 16
+        and n_sel > 0
+        and (h_q // h_kv) <= 4
+        and d <= 128
+        and d % 32 == 0
+    )
+    max_bits = int(root_s1.shape[2]) if fused_fenwick else 1
+    r1_in = mx.contiguous(root_s1.astype(mx.float32)) if fused_fenwick else dummy_f32
+    r2_in = mx.contiguous(root_s2.astype(mx.float32)) if fused_fenwick else dummy_f32
+    meta = mx.array(
+        [n_sink, ring_head, ring_len, ring_cap, s_t, n_sel, n_buck, r_bias, t_pos, cap_chunks, int(m_chunks)],
+        dtype=mx.int32,
+    )
     prm = mx.array([float(scale)], dtype=mx.float32)
 
     ns = max(1, int(nsplit))
@@ -2085,9 +2392,18 @@ def qjl_fenwick_decode_metal(
         ks_in, vs_in, kr_in, vr_in,
         kq_in, kl_in, ka_in, vq_in, vl_in, va_in,
         bs_in, rk_in, rv_in, rc_in,
+        r1_in, r2_in,
         bi_in, sk_in, eta_in, gt_in, meta, prm,
     ]
-    tmpl = [("H_Q", h_q), ("H_KV", h_kv), ("D", d), ("NSPLIT", ns), ("HAS_GATE", has_gate)]
+    tmpl = [
+        ("H_Q", h_q),
+        ("H_KV", h_kv),
+        ("D", d),
+        ("NSPLIT", ns),
+        ("HAS_GATE", has_gate),
+        ("FUSED_FENWICK", fused_fenwick),
+        ("MAX_BITS", max_bits),
+    ]
     if ns == 1:
         (out,) = p1_s1(
             inputs=inputs,
@@ -2500,6 +2816,30 @@ class QjlFenwickKVCache(_BaseCache):
         m = self._evicted_chunks
         # Route and dot in post-RoPE frame (Step 2B/2C store post-RoPE K_j = R_j k_hat_j^(0)).
         b_sel = self._route_subblocks(q_step, t, scale)
+        n_sel = int(b_sel.shape[-1])
+        h_kv = int(self._k_q3.shape[1])
+        if (
+            use_metal
+            and self.inv_freqs is None
+            and d % 32 == 0
+            and d <= 128
+            and (h_q // h_kv) <= 4
+            and m > 0
+            and m.bit_count() <= 16
+            and n_sel > 0
+        ):
+            out = qjl_fenwick_decode_metal(
+                q_step, self._sink_k, self._sink_v, self._ring_k, self._ring_v,
+                self._ring_head, self._ring_len, s_t,
+                self._k_q3, self._k_lo, self._k_alpha, self._v_q3, self._v_lo, self._v_alpha,
+                b_sel, None, None, None,
+                bias_step, sink_step, eta_val, t, scale,
+                gate=gate_step,
+                root_s1=self._root_s1,
+                root_s2=self._root_s2,
+                m_chunks=m,
+            )
+            return out.astype(q_step.dtype)
         res_k, res_v, res_cnt = compute_fenwick_residuals(
             self._root_s1, self._root_s2, m, b_sel,
             self._k_q3, self._k_lo, self._k_alpha,
